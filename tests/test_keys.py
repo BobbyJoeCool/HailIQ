@@ -12,6 +12,7 @@ def test_new_key_stores_only_hash_and_verifies(tmp_path):
     assert key not in text
     app = AppRegistry.from_file(path).find(key)
     assert app is not None and app.name == "localdeviq" and app.enabled
+    assert (app.default_mode, app.default_privacy, app.paid_allowed) == ("free", "no-train", False)
 
 
 def test_existing_app_needs_rotate(tmp_path, capsys):

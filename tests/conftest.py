@@ -1,13 +1,41 @@
+import litellm
 import pytest
 from fastapi.testclient import TestClient
 
 from hailiq.apps import App, AppRegistry, hash_key
+from hailiq.catalog import Catalog, ModelEntry
 from hailiq.config import Settings
+from hailiq.cooldown import Cooldowns
+from hailiq.db import Ledger
 from hailiq.main import create_app
 
 GOOD_KEY = "hq_test-good-key"
+SCRIBE_KEY = "hq_test-scribe-key"
 DISABLED_KEY = "hq_test-disabled-key"
-MODEL = "openrouter/test/model:free"
+
+GROQ = ModelEntry("groq/fast-a", "free", "no-train")
+OPENROUTER = ModelEntry("openrouter/vendor/fast-b:free", "free", "may-train")
+GEMINI = ModelEntry("gemini/fast-c", "free", "may-train")
+OPENAI = ModelEntry("openai/gpt-paid", "paid", "no-train")
+
+CATALOG = Catalog(
+    aliases={
+        "fast": (GROQ, OPENROUTER, GEMINI, OPENAI),
+        "open-only": (OPENROUTER,),
+        "paid-only": (OPENAI,),
+    },
+    cooldown_seconds=300,
+    request_timeout_seconds=30,
+    monthly_paid_cap_usd=1.0,
+)
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
 
 
 @pytest.fixture
@@ -15,8 +43,11 @@ def settings(tmp_path):
     return Settings(
         _env_file=None,
         openrouter_api_key="sk-or-test",
-        hailiq_phase1_model=MODEL,
+        groq_api_key="gsk-test",
+        gemini_api_key="gem-test",
+        openai_api_key="sk-openai-test",
         hailiq_config_dir=tmp_path,
+        hailiq_db_path=tmp_path / "hailiq.db",
     )
 
 
@@ -24,15 +55,72 @@ def settings(tmp_path):
 def registry():
     return AppRegistry(
         [
-            App("localdeviq", hash_key(GOOD_KEY)),
+            App("localdeviq", hash_key(GOOD_KEY), default_mode="free", default_privacy="open"),
+            App(
+                "scribeiq",
+                hash_key(SCRIBE_KEY),
+                default_mode="free-first",
+                default_privacy="no-train",
+                paid_allowed=True,
+            ),
             App("oldapp", hash_key(DISABLED_KEY), enabled=False),
         ]
     )
 
 
 @pytest.fixture
-def client(settings, registry):
-    return TestClient(create_app(settings, registry))
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def ledger(settings):
+    return Ledger(settings.hailiq_db_path)
+
+
+@pytest.fixture
+def client(settings, registry, ledger, clock):
+    app = create_app(settings, registry, CATALOG, ledger, Cooldowns(clock))
+    return TestClient(app)
+
+
+class Provider:
+    """Stands in for the providers. Real LiteLLM builds the responses (mock_response)."""
+
+    def __init__(self, real):
+        self.real = real
+        self.calls: list[dict] = []
+        self.script: dict[str, Exception] = {}
+
+    def fail(self, model: str, exc: Exception):
+        self.script[model] = exc
+
+    @property
+    def models(self) -> list[str]:
+        return [c["model"] for c in self.calls]
+
+    async def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        model = kwargs["model"]
+        if model in self.script:
+            raise self.script[model]
+        return await self.real(
+            model=model,
+            messages=kwargs["messages"],
+            stream=kwargs.get("stream", False),
+            mock_response=f"Hi from {model}",
+        )
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    fake = Provider(litellm.acompletion)
+    monkeypatch.setattr(litellm, "acompletion", fake)
+    return fake
+
+
+def err(cls, model="m", **extra):
+    return cls(message="upstream said no", llm_provider=model.split("/")[0], model=model, **extra)
 
 
 def auth(key: str = GOOD_KEY) -> dict[str, str]:

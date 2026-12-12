@@ -30,6 +30,9 @@ def add_app(path: Path, name: str, rotate: bool = False) -> str:
     entry = apps.get(name) or {}
     entry["key_sha256"] = hash_key(key)
     entry.setdefault("enabled", True)
+    entry.setdefault("default_mode", "free")
+    entry.setdefault("default_privacy", "no-train")
+    entry.setdefault("paid_allowed", False)
     apps[name] = entry
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(data, sort_keys=False))
@@ -49,7 +52,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"Key for '{args.app}' (shown once; only its hash is stored in {path}):\n\n  {key}\n")
-    print("Restart HailIQ to load it: docker compose restart hailiq")
+    print("Defaults: mode free, privacy no-train, paid not allowed. Edit apps.yaml to change them.")
+    print("Load it without a restart: docker compose kill -s HUP hailiq")
     return 0
 
 

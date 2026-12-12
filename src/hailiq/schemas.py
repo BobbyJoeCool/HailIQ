@@ -18,6 +18,8 @@ PASSTHROUGH_PARAMS = (
     "response_format",
     "tools",
     "tool_choice",
+    "parallel_tool_calls",
+    "reasoning_effort",
     "user",
 )
 
@@ -28,7 +30,7 @@ class ChatCompletionRequest(BaseModel):
     model: str = Field(min_length=1)
     messages: list[dict[str, Any]] = Field(min_length=1)
     stream: bool = False
-    # HailIQ-specific; accepted now, acted on from Phase 2.
+    # HailIQ-specific. Fall back to the X-HailIQ-* headers, then the app's defaults.
     mode: Literal["free", "free-first", "paid"] | None = None
     privacy: Literal["open", "no-train"] | None = None
 

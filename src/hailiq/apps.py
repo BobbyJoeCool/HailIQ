@@ -10,6 +10,9 @@ import yaml
 
 log = logging.getLogger(__name__)
 
+MODES = ("free", "free-first", "paid")
+PRIVACY_LEVELS = ("open", "no-train")
+
 
 def hash_key(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
@@ -20,6 +23,9 @@ class App:
     name: str
     key_sha256: str
     enabled: bool = True
+    default_mode: str = "free"
+    default_privacy: str = "no-train"  # the safe default when apps.yaml doesn't say
+    paid_allowed: bool = False
 
 
 class AppRegistry:
@@ -38,8 +44,23 @@ class AppRegistry:
             key_hash = str(entry.get("key_sha256", "")).lower()
             if len(key_hash) != 64:
                 raise ValueError(f"apps.yaml: app {name!r} has no valid key_sha256")
+            mode = entry.get("default_mode", "free")
+            privacy = entry.get("default_privacy", "no-train")
+            if mode not in MODES:
+                raise ValueError(f"apps.yaml: app {name!r} default_mode must be one of {MODES}")
+            if privacy not in PRIVACY_LEVELS:
+                raise ValueError(
+                    f"apps.yaml: app {name!r} default_privacy must be one of {PRIVACY_LEVELS}"
+                )
             apps.append(
-                App(name=name, key_sha256=key_hash, enabled=bool(entry.get("enabled", True)))
+                App(
+                    name=name,
+                    key_sha256=key_hash,
+                    enabled=bool(entry.get("enabled", True)),
+                    default_mode=mode,
+                    default_privacy=privacy,
+                    paid_allowed=bool(entry.get("paid_allowed", False)),
+                )
             )
         return cls(apps)
 

@@ -1,0 +1,288 @@
+import litellm
+import pytest
+
+from tests.conftest import GEMINI, GROQ, OPENAI, OPENROUTER, SCRIBE_KEY, auth, err
+
+BODY = {"model": "fast", "messages": [{"role": "user", "content": "hi"}]}
+
+
+def post(client, key=None, **extra):
+    return client.post(
+        "/v1/chat/completions", json=BODY | extra, headers=auth(key) if key else auth()
+    )
+
+
+# --- fallback ---------------------------------------------------------------
+
+
+def test_rate_limit_falls_back_to_next_model(client, provider):
+    provider.fail(GROQ.model, err(litellm.RateLimitError, GROQ.model))
+    r = post(client)
+    assert r.status_code == 200
+    assert r.headers["x-hailiq-model"] == OPENROUTER.model
+    assert r.headers["x-hailiq-attempts"] == "2"
+    assert provider.models == [GROQ.model, OPENROUTER.model]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        err(litellm.Timeout, GROQ.model),
+        err(litellm.APIConnectionError, GROQ.model),
+        err(litellm.ServiceUnavailableError, GROQ.model),
+        err(litellm.InternalServerError, GROQ.model),
+        err(litellm.NotFoundError, GROQ.model),
+        err(litellm.AuthenticationError, GROQ.model),
+    ],
+)
+def test_retryable_errors_fall_back(client, provider, exc):
+    provider.fail(GROQ.model, exc)
+    assert post(client).headers["x-hailiq-model"] == OPENROUTER.model
+
+
+@pytest.mark.parametrize(
+    ("exc", "code"),
+    [
+        (err(litellm.BadRequestError, GROQ.model), "provider_bad_request"),
+        (err(litellm.ContextWindowExceededError, GROQ.model), "context_length_exceeded"),
+        (err(litellm.ContentPolicyViolationError, GROQ.model), "content_policy_violation"),
+    ],
+)
+def test_request_errors_return_at_once(client, provider, exc, code):
+    provider.fail(GROQ.model, exc)
+    r = post(client)
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == code
+    assert provider.models == [GROQ.model]
+
+
+def test_all_failing_is_503_listing_attempts(client, provider):
+    for m in (GROQ, OPENROUTER, GEMINI):
+        provider.fail(m.model, err(litellm.RateLimitError, m.model))
+    r = post(client)
+    assert r.status_code == 503
+    error = r.json()["error"]
+    assert error["code"] == "all_models_failed"
+    assert [a["model"] for a in error["attempts"]] == [GROQ.model, OPENROUTER.model, GEMINI.model]
+    assert OPENAI.model not in provider.models  # localdeviq has mode free
+
+
+def test_errors_never_leak_provider_keys(client, provider):
+    provider.fail(GROQ.model, err(litellm.AuthenticationError, GROQ.model))
+    provider.fail(OPENROUTER.model, err(litellm.RateLimitError, OPENROUTER.model))
+    provider.fail(GEMINI.model, err(litellm.APIError, GEMINI.model, status_code=500))
+    r = post(client)
+    for secret in ("gsk-test", "sk-or-test", "gem-test", "sk-openai-test"):
+        assert secret not in r.text
+
+
+def test_model_without_key_is_skipped(settings, registry, ledger, provider):
+    from fastapi.testclient import TestClient
+
+    from hailiq.main import create_app
+    from tests.conftest import CATALOG
+
+    settings.groq_api_key = None
+    r = TestClient(create_app(settings, registry, CATALOG, ledger)).post(
+        "/v1/chat/completions", json=BODY, headers=auth()
+    )
+    assert r.headers["x-hailiq-model"] == OPENROUTER.model
+    assert r.headers["x-hailiq-attempts"] == "1"
+    assert GROQ.model not in provider.models
+
+
+# --- cooldown ---------------------------------------------------------------
+
+
+def test_cooldown_skips_model_without_calling_it(client, provider, clock):
+    provider.fail(GROQ.model, err(litellm.RateLimitError, GROQ.model))
+    post(client)
+    provider.calls.clear()
+    r = post(client)
+    assert r.headers["x-hailiq-model"] == OPENROUTER.model
+    assert GROQ.model not in provider.models
+    assert r.headers["x-hailiq-attempts"] == "1"
+
+    clock.now += 301  # cooldown over: groq is tried again
+    del provider.script[GROQ.model]
+    provider.calls.clear()
+    assert post(client).headers["x-hailiq-model"] == GROQ.model
+
+
+def test_rate_limit_cools_down_only_that_model(client, provider):
+    provider.fail(OPENROUTER.model, err(litellm.RateLimitError, OPENROUTER.model))
+    post(client, mode="free", privacy="open")  # groq answers; openrouter never tried
+    assert provider.models == [GROQ.model]
+
+
+def test_auth_failure_cools_down_whole_provider(client, provider, clock):
+    provider.fail(GROQ.model, err(litellm.AuthenticationError, GROQ.model))
+    post(client)
+    from hailiq.cooldown import provider_key
+
+    assert client.app.state.gateway.cooldowns.blocked(provider_key("groq"))
+
+
+# --- modes ------------------------------------------------------------------
+
+
+def test_free_mode_never_calls_paid(client, provider):
+    for m in (GROQ, OPENROUTER, GEMINI):
+        provider.fail(m.model, err(litellm.RateLimitError, m.model))
+    r = post(client, SCRIBE_KEY, mode="free", privacy="open")
+    assert r.status_code == 503
+    assert OPENAI.model not in provider.models
+
+
+def test_free_first_falls_through_to_paid(client, provider):
+    for m in (GROQ, OPENROUTER, GEMINI):
+        provider.fail(m.model, err(litellm.RateLimitError, m.model))
+    r = post(client, SCRIBE_KEY, mode="free-first", privacy="open")
+    assert r.status_code == 200
+    assert r.headers["x-hailiq-model"] == OPENAI.model
+
+
+def test_paid_mode_goes_straight_to_paid(client, provider):
+    r = post(client, SCRIBE_KEY, mode="paid")
+    assert r.headers["x-hailiq-model"] == OPENAI.model
+    assert provider.models == [OPENAI.model]
+
+
+def test_paid_needs_permission(client, provider):
+    r = post(client, mode="paid")  # localdeviq: paid_allowed false
+    assert r.status_code == 403
+    assert r.json()["error"]["code"] == "paid_not_allowed"
+    assert provider.calls == []
+
+
+def test_free_first_without_permission_stops_at_free(client, provider):
+    for m in (GROQ, OPENROUTER, GEMINI):
+        provider.fail(m.model, err(litellm.RateLimitError, m.model))
+    r = post(client, mode="free-first")
+    assert r.status_code == 503
+    assert OPENAI.model not in provider.models
+
+
+def test_app_default_mode_and_header_override(client, provider):
+    for m in (GROQ, OPENROUTER, GEMINI):
+        provider.fail(m.model, err(litellm.RateLimitError, m.model))
+    # scribeiq defaults to free-first + no-train: groq fails, then paid openai answers
+    r = post(client, SCRIBE_KEY)
+    assert r.headers["x-hailiq-model"] == OPENAI.model
+    # header says free: paid is off-limits
+    r = client.post(
+        "/v1/chat/completions", json=BODY, headers=auth(SCRIBE_KEY) | {"X-HailIQ-Mode": "free"}
+    )
+    assert r.status_code == 503
+
+
+# --- spending cap -----------------------------------------------------------
+
+
+async def _spend(ledger, usd):
+    from hailiq.db import RequestRecord
+
+    await ledger.record(
+        RequestRecord(
+            app="x",
+            endpoint="chat",
+            alias="fast",
+            mode="paid",
+            privacy="open",
+            status="ok",
+            cost_usd=usd,
+        )
+    )
+
+
+def test_cap_reached_blocks_paid_mode(client, provider, ledger):
+    import asyncio
+
+    asyncio.run(_spend(ledger, 1.5))
+    r = post(client, SCRIBE_KEY, mode="paid")
+    assert r.status_code == 402
+    assert r.json()["error"]["code"] == "paid_cap_reached"
+    assert provider.calls == []
+
+
+def test_cap_reached_free_first_stops_after_free(client, provider, ledger):
+    import asyncio
+
+    asyncio.run(_spend(ledger, 1.5))
+    for m in (GROQ, OPENROUTER, GEMINI):
+        provider.fail(m.model, err(litellm.RateLimitError, m.model))
+    r = post(client, SCRIBE_KEY, mode="free-first", privacy="open")
+    assert r.status_code == 503
+    assert OPENAI.model not in provider.models
+
+
+def test_paid_spend_is_recorded(client, provider, ledger, monkeypatch):
+    import asyncio
+
+    from hailiq import providers
+
+    monkeypatch.setattr(providers.litellm, "cost_per_token", lambda **_: (0.25, 0.5))
+    post(client, SCRIBE_KEY, mode="paid")
+    assert asyncio.run(ledger.month_spend()) == pytest.approx(0.75)
+
+
+# --- privacy ----------------------------------------------------------------
+
+
+def test_no_train_never_reaches_may_train(client, provider):
+    for m in (GROQ, OPENAI):
+        provider.fail(m.model, err(litellm.RateLimitError, m.model))
+    r = post(client, SCRIBE_KEY, privacy="no-train", mode="free-first")
+    assert r.status_code == 503
+    assert provider.models == [GROQ.model, OPENAI.model]  # openrouter and gemini skipped
+
+
+def test_privacy_excluding_everything_says_so(client, provider):
+    r = post(client, model="open-only", privacy="no-train")
+    assert r.status_code == 503
+    error = r.json()["error"]
+    assert error["code"] == "privacy_excluded_all"
+    assert "no-train" in error["message"]
+    assert provider.calls == []
+
+
+def test_privacy_header_and_app_default(client, provider):
+    provider.fail(GROQ.model, err(litellm.RateLimitError, GROQ.model))
+    # scribeiq default privacy is no-train: openrouter/gemini are never tried
+    post(client, SCRIBE_KEY, mode="free")
+    assert provider.models == [GROQ.model]
+    provider.calls.clear()
+    r = client.post(
+        "/v1/chat/completions",
+        json=BODY | {"model": "open-only"},
+        headers=auth(SCRIBE_KEY) | {"X-HailIQ-Privacy": "open", "X-HailIQ-Mode": "free"},
+    )
+    assert r.status_code == 200
+
+
+# --- logging ----------------------------------------------------------------
+
+
+def test_requests_and_attempts_are_logged_without_content(client, provider, settings):
+    import sqlite3
+
+    provider.fail(GROQ.model, err(litellm.RateLimitError, GROQ.model))
+    private_prompt = "zebra-umbrella-7731"
+    post(client, messages=[{"role": "user", "content": private_prompt}])
+    conn = sqlite3.connect(settings.hailiq_db_path)
+    req = conn.execute(
+        "SELECT app, alias, mode, privacy, model_used, attempts, status FROM requests"
+    ).fetchall()
+    assert req == [("localdeviq", "fast", "free", "open", OPENROUTER.model, 2, "ok")]
+    att = conn.execute("SELECT model, outcome FROM attempts ORDER BY rowid").fetchall()
+    assert att == [(GROQ.model, "rate_limited"), (OPENROUTER.model, "ok")]
+    dump = "\n".join(conn.iterdump())
+    assert private_prompt not in dump and "Hi from" not in dump
+
+
+def test_failure_reason_is_logged(client, provider, caplog):
+    provider.fail(GROQ.model, err(litellm.RateLimitError, GROQ.model))
+    with caplog.at_level("WARNING", logger="hailiq.router"):
+        post(client)
+    line = next(r.getMessage() for r in caplog.records if "rate_limited" in r.getMessage())
+    assert GROQ.model in line and "upstream said no" in line

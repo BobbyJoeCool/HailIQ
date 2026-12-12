@@ -1,0 +1,48 @@
+# HailIQ model catalog. Edit, then reload: docker compose kill -s HUP hailiq
+# Test every model from Voyager with: docker compose exec hailiq hailiq-check-models
+#
+# tier: free | paid      (paid needs paid_allowed on the app, and stays under the monthly cap)
+# data: no-train | may-train
+#   no-train  = the provider's API terms say it does not train on or keep your prompts
+#   may-train = it might (free tiers often do). When unsure, use may-train.
+# Requests with privacy: no-train never reach a may-train model, even during fallback.
+
+cooldown_seconds: 300          # skip a model this long after a rate limit, quota error or timeout
+request_timeout_seconds: 60
+monthly_paid_cap_usd: 10.00
+
+# Default data policy per provider; a model entry can override it.
+# VERIFY each provider's current API data policy before trusting a no-train tag.
+providers:
+  groq:       { data: no-train }
+  openai:     { data: no-train }    # API data is not used for training by default
+  cerebras:   { data: may-train }
+  gemini:     { data: may-train }   # free tier may be used to improve Google products
+  mistral:    { data: may-train }   # free Experiment plan
+  nvidia_nim: { data: may-train }
+  openrouter: { data: may-train }   # :free models are served by many hosts; some log prompts
+
+# Order matters: HailIQ tries each model in turn. Model IDs change often:
+# run hailiq-check-models after editing.
+aliases:
+  fast:
+    - { model: cerebras/llama-3.3-70b,                   tier: free }
+    - { model: groq/qwen/qwen3.8-27b,                    tier: free }
+    - { model: gemini/gemini-3.5-flash-lite,             tier: free }
+    - { model: openrouter/google/gemma-4-31b-it:free,    tier: free }
+    - { model: mistral/mistral-small-latest,             tier: free }
+    - { model: openai/gpt-mini-latest,                   tier: paid }
+
+  smart:
+    - { model: groq/openai/gpt-oss-120b,                 tier: free }
+    - { model: cerebras/gpt-oss-120b,                    tier: free }
+    - { model: gemini/gemini-3.5-flash,                  tier: free }
+    - { model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, tier: free }
+    - { model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b,      tier: free }
+    - { model: mistral/mistral-large-latest,             tier: free }
+    - { model: openai/gpt-sol-latest,                    tier: paid }
+
+  cheap:
+    - { model: cerebras/llama-3.1-8b,                    tier: free }
+    - { model: groq/openai/gpt-oss-20b,                  tier: free }
+    - { model: openrouter/liquid/lfm-3-1.7b:free,        tier: free }

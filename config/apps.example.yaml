@@ -1,6 +1,19 @@
 # Copy to config/apps.yaml, or let `hailiq-new-key <app>` create it.
 # apps.yaml is gitignored because it is server state; only key hashes are stored.
+#
+# default_mode:    free | free-first | paid   (used when a request sends no mode)
+# default_privacy: open | no-train            (used when a request sends no privacy)
+# paid_allowed:    may this app ever use paid models?
 apps:
   localdeviq:
     key_sha256: "replace-with-hash-from-hailiq-new-key"
     enabled: true
+    default_mode: free
+    default_privacy: open
+    paid_allowed: false
+  scribeiq:
+    key_sha256: "replace-with-hash-from-hailiq-new-key"
+    enabled: true
+    default_mode: free-first
+    default_privacy: no-train
+    paid_allowed: true

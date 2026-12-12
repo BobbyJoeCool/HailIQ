@@ -1,5 +1,7 @@
 """Errors in OpenAI's shape, so OpenAI SDKs in the apps report them properly."""
 
+from typing import Any
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -14,6 +16,7 @@ class GatewayError(Exception):
         type_: str,
         code: str | None = None,
         headers: dict[str, str] | None = None,
+        extra: dict[str, Any] | None = None,
     ):
         super().__init__(message)
         self.status = status
@@ -21,18 +24,28 @@ class GatewayError(Exception):
         self.type = type_
         self.code = code
         self.headers = headers or {}
+        self.extra = extra or {}
+
+    def body(self) -> dict[str, Any]:
+        return error_body(self.message, self.type, self.code, extra=self.extra)
 
 
-def error_body(message: str, type_: str, code: str | None = None, param: str | None = None):
-    return {"error": {"message": message, "type": type_, "code": code, "param": param}}
+def error_body(
+    message: str,
+    type_: str,
+    code: str | None = None,
+    param: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    error = {"message": message, "type": type_, "code": code, "param": param}
+    error.update(extra or {})
+    return {"error": error}
 
 
 def install_handlers(app: FastAPI) -> None:
     @app.exception_handler(GatewayError)
     async def _gateway(_: Request, exc: GatewayError):
-        return JSONResponse(
-            error_body(exc.message, exc.type, exc.code), status_code=exc.status, headers=exc.headers
-        )
+        return JSONResponse(exc.body(), status_code=exc.status, headers=exc.headers)
 
     @app.exception_handler(RequestValidationError)
     async def _validation(_: Request, exc: RequestValidationError):

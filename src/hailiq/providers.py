@@ -1,82 +1,179 @@
-"""Provider calls through LiteLLM, with its errors mapped to gateway errors."""
+"""Provider calls through LiteLLM: error classification, cost, and response cleanup."""
 
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 import litellm
 
-from .errors import GatewayError
+from .catalog import ModelEntry
 
 log = logging.getLogger(__name__)
 litellm.telemetry = False
 litellm.suppress_debug_info = True
 
 
-def provider_of(model: str) -> str:
-    return model.split("/", 1)[0]
+@dataclass(frozen=True)
+class Failure:
+    outcome: str  # short label for logs and the attempts table
+    retryable: bool  # try the next model?
+    cooldown: str | None  # "model", "provider" or None
+    status: int  # HTTP status to return if this is the final answer
+    code: str
+    message: str
+    http_status: int | None  # what the provider returned, if anything
+    reason: str  # provider's own message, shortened, for the log
 
 
-async def chat(
-    model: str,
+def classify(exc: Exception, entry: ModelEntry) -> Failure:
+    """Decide what a provider error means: fall back (and cool down), or return it to the app."""
+    who = entry.provider
+    http = getattr(exc, "status_code", None)
+    http = http if isinstance(http, int) else None
+    reason = short(exc)
+
+    def fail(outcome, retryable, cooldown, status, code, message):
+        return Failure(outcome, retryable, cooldown, status, code, message, http, reason)
+
+    # Errors another model would hit too: return them straight away.
+    if isinstance(exc, litellm.ContextWindowExceededError):
+        return fail(
+            "context_too_long",
+            False,
+            None,
+            400,
+            "context_length_exceeded",
+            "The messages are too long for the model.",
+        )
+    if isinstance(exc, litellm.ContentPolicyViolationError):
+        return fail(
+            "content_policy",
+            False,
+            None,
+            400,
+            "content_policy_violation",
+            "The provider refused the content.",
+        )
+    if isinstance(exc, litellm.BadRequestError):
+        return fail(
+            "bad_request",
+            False,
+            None,
+            400,
+            "provider_bad_request",
+            f"The provider rejected the request: {reason}",
+        )
+
+    # Errors that mean "try somewhere else".
+    if isinstance(exc, litellm.RateLimitError):
+        return fail(
+            "rate_limited",
+            True,
+            "model",
+            429,
+            "provider_rate_limited",
+            f"{who} is rate-limiting requests.",
+        )
+    if isinstance(exc, litellm.Timeout):
+        return fail(
+            "timeout", True, "model", 504, "provider_timeout", f"{who} did not answer in time."
+        )
+    if isinstance(exc, litellm.AuthenticationError | litellm.PermissionDeniedError):
+        log.error("Gateway key for %s was rejected: check .env", who)
+        return fail(
+            "auth_failed",
+            True,
+            "provider",
+            502,
+            "provider_auth_failed",
+            f"The gateway's key for {who} was rejected.",
+        )
+    if isinstance(exc, litellm.NotFoundError):
+        log.error("Model %s not found at %s: update models.yaml", entry.model, who)
+        return fail(
+            "not_found",
+            True,
+            "model",
+            502,
+            "model_not_found",
+            f"{entry.model} no longer exists at {who}.",
+        )
+    if isinstance(exc, litellm.APIError | litellm.APIConnectionError):
+        return fail(
+            "provider_error", True, "model", 502, "provider_error", f"{who} returned an error."
+        )
+    log.exception("Unexpected error calling %s", entry.model)
+    return fail("unexpected", True, "model", 502, "provider_error", f"Calling {who} failed.")
+
+
+async def complete(
+    entry: ModelEntry,
     messages: list[dict[str, Any]],
     params: dict[str, Any],
     api_key: str,
     timeout_s: float,
-) -> dict[str, Any]:
+    stream: bool = False,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "model": entry.model,
+        "messages": messages,
+        "api_key": api_key,
+        "timeout": timeout_s,
+        "num_retries": 0,
+        **params,
+    }
+    if stream:
+        kwargs["stream"] = True
+        kwargs["stream_options"] = {"include_usage": True}
+    return await litellm.acompletion(**kwargs)
+
+
+def cost_usd(entry: ModelEntry, usage: dict[str, Any] | None) -> float:
+    """Cost of one call. Free models cost nothing; paid ones use LiteLLM's price table."""
+    if entry.tier == "free" or not usage:
+        return 0.0
+    if isinstance(usage.get("cost"), int | float):  # OpenRouter reports the real cost
+        return float(usage["cost"])
     try:
-        response = await litellm.acompletion(
-            model=model,
-            messages=messages,
-            api_key=api_key,
-            timeout=timeout_s,
-            num_retries=0,
-            **params,
+        prompt, completion = litellm.cost_per_token(
+            model=entry.model,
+            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            completion_tokens=int(usage.get("completion_tokens") or 0),
         )
-    except litellm.RateLimitError as exc:
-        raise GatewayError(
-            429,
-            f"{provider_of(model)} is rate-limiting requests. Try again later.",
-            "rate_limit_error",
-            "provider_rate_limited",
-        ) from exc
-    except litellm.Timeout as exc:
-        raise GatewayError(
-            504,
-            f"{provider_of(model)} did not answer within {timeout_s:g} seconds.",
-            "timeout_error",
-            "provider_timeout",
-        ) from exc
-    except litellm.ContextWindowExceededError as exc:
-        raise GatewayError(
-            400,
-            "The messages are too long for the model.",
-            "invalid_request_error",
-            "context_length_exceeded",
-        ) from exc
-    except litellm.BadRequestError as exc:
-        raise GatewayError(
-            400,
-            f"The provider rejected the request: {_short(exc)}",
-            "invalid_request_error",
-            "provider_bad_request",
-        ) from exc
-    except litellm.AuthenticationError as exc:
-        # The gateway's own provider key is wrong: the app can't fix that, so don't blame it.
-        log.error("Provider authentication failed for %s", provider_of(model))
-        raise GatewayError(
-            502,
-            "The gateway's key for this provider was rejected.",
-            "api_error",
-            "provider_auth_failed",
-        ) from exc
-    except litellm.APIError as exc:
-        log.warning("Provider error from %s: %s", provider_of(model), _short(exc))
-        raise GatewayError(
-            502, f"{provider_of(model)} returned an error.", "api_error", "provider_error"
-        ) from exc
-    return response.model_dump()
+        return float(prompt + completion)
+    except Exception:  # noqa: BLE001 - unknown price must not break the reply
+        log.error("No price known for paid model %s: spend cap cannot count this call", entry.model)
+        return 0.0
 
 
-def _short(exc: Exception, limit: int = 300) -> str:
-    text = str(getattr(exc, "message", None) or exc)
+_DROP_IF_NONE = (
+    "function_call",
+    "tool_calls",
+    "audio",
+    "refusal",
+    "reasoning_content",
+    "thinking_blocks",
+    "annotations",
+)
+
+
+def clean(data: dict[str, Any], model: str) -> dict[str, Any]:
+    """Strip provider-specific extras so every reply has the same OpenAI shape."""
+    data.pop("provider", None)
+    data.pop("provider_specific_fields", None)
+    data["model"] = model
+    for choice in data.get("choices") or []:
+        choice.pop("provider_specific_fields", None)
+        for key in ("message", "delta"):
+            msg = choice.get(key)
+            if isinstance(msg, dict):
+                msg.pop("provider_specific_fields", None)
+                for field in _DROP_IF_NONE:
+                    if msg.get(field) is None:
+                        msg.pop(field, None)
+    return data
+
+
+def short(exc: Exception, limit: int = 200) -> str:
+    text = " ".join(str(getattr(exc, "message", None) or exc).split())
     return text if len(text) <= limit else text[:limit] + "…"

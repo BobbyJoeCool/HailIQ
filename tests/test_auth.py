@@ -2,7 +2,7 @@ import pytest
 
 from tests.conftest import DISABLED_KEY, auth
 
-BODY = {"model": "smart", "messages": [{"role": "user", "content": "hi"}]}
+BODY = {"model": "fast", "messages": [{"role": "user", "content": "hi"}]}
 
 
 def _error(r):
@@ -30,11 +30,12 @@ def test_disabled_app_is_403(client):
     assert "oldapp" in _error(r)["message"]
 
 
-def test_empty_registry_rejects_everyone(settings):
+def test_empty_registry_rejects_everyone(settings, ledger):
     from fastapi.testclient import TestClient
 
     from hailiq.main import create_app
+    from tests.conftest import CATALOG
 
-    client = TestClient(create_app(settings))  # tmp config dir has no apps.yaml
+    client = TestClient(create_app(settings, catalog=CATALOG, ledger=ledger))  # no apps.yaml
     r = client.post("/v1/chat/completions", json=BODY, headers=auth())
     assert r.status_code == 401

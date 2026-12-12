@@ -8,9 +8,9 @@ HailIQ is a small self-hosted service that every one of my apps calls for AI ins
 
 | | |
 | --- | --- |
-| **Implemented** | Phase 1 core: `POST /v1/chat/completions` (non-streaming) to one configured OpenRouter free model, per-app keys stored as hashes, OpenAI-format errors, `GET /health`, the `hailiq-new-key` command, and a Docker image. Not yet deployed to Voyager. |
-| **Tested** | 26 pytest tests with the provider mocked, including a call through the official OpenAI Python SDK; the Docker image checked locally (health, auth, non-root user). No real provider call yet. |
-| **Planned** | 1. Deploy to Voyager and point the first app at it. 2. Model aliases, fallback, cost modes and privacy levels. 3. Transcription endpoint, then ScribeIQ and Voicewright updated to use it. 4. Request logging, usage report, health check and remote access over Tailscale. |
+| **Implemented** | Chat endpoint with streaming; model aliases from `config/models.yaml`; fallback with per-model cooldowns; cost modes (`free`, `free-first`, `paid`) with a monthly cap; privacy levels (`open`, `no-train`); per-app keys and defaults; `GET /v1/models`; a SQLite log of every request and attempt (no content); config reload on SIGHUP; the `hailiq-new-key` and `hailiq-check-models` commands. Phase 1 runs on Voyager over Tailscale. |
+| **Tested** | 67 pytest tests with providers mocked (real LiteLLM response objects), covering fallback order, cooldowns, every mode, the cap, the privacy filter, streaming, and the OpenAI Python SDK in both normal and streaming use. A real request through OpenRouter answered on Voyager. |
+| **Planned** | 3. Transcription endpoint, then ScribeIQ and Voicewright updated to use it. 4. Request logging, usage report, health check and remote access over Tailscale. |
 
 There is no web UI planned. HailIQ is an API that other apps use.
 
@@ -46,7 +46,7 @@ HailIQ runs as a single Docker container on Voyager, a home server running Ubunt
 
 Built with Python, FastAPI, the [LiteLLM](https://github.com/BerriAI/litellm) SDK for provider calls, and SQLite for the request log. LiteLLM also ships a ready-made proxy server that does much of this. I'm writing my own routing, modes and logging on top of the SDK on purpose, because that logic is the part of the project I want to build and understand.
 
-## Features (planned)
+## Features
 
 **Model aliases.** Apps ask for `fast`, `smart` or `cheap`, not a provider's model name. Each alias maps to an ordered list of real models in `config/models.yaml`.
 
@@ -69,25 +69,25 @@ Paid calls stop when the monthly cap is reached.
 
 For anything truly private, an app doesn't call HailIQ at all and keeps the work on the device. ScribeIQ and Voicewright already run fully on-device, and that stays the default. The update to those apps adds a choice per job: **On this Mac** (private, the default), **Free cloud** (through HailIQ, not private), or **Paid cloud** (through HailIQ).
 
-**Fallback.** A rate limit (HTTP 429), quota error, server error or timeout moves the request to the next model in the list. The provider that failed is skipped for a cooldown period so later requests don't waste time on it. Errors that another model would also hit, like a bad request, come back to the app straight away.
+**Fallback.** A rate limit (HTTP 429), quota error, server error, timeout or retired model moves the request to the next model in the list. A model that failed is skipped for a cooldown period so later requests don't waste time on it, and a provider whose key is rejected is skipped entirely. When streaming, fallback happens before the first token. Errors that another model would also hit, like a bad request, come back to the app straight away.
 
-**Transcription.** A second endpoint takes audio and returns text with segment and word timestamps: Groq's hosted Whisper first (free tier), then ElevenLabs (paid, if the app is allowed). ScribeIQ lines the timestamps up with its own on-device speaker labels.
+**Transcription (planned).** A second endpoint takes audio and returns text with segment and word timestamps: Groq's hosted Whisper first (free tier), then ElevenLabs (paid, if the app is allowed). ScribeIQ lines the timestamps up with its own on-device speaker labels.
 
-**Logging.** One row per request: app, alias, mode, model used, attempts, tokens, response time, result and cost. Prompt and response text are not logged.
+**Logging.** One SQLite row per request, plus one per model tried: app, alias, mode, model used, attempts, tokens, response time, result and cost. Prompt and response text are not logged.
 
 **App keys.** Each app has its own key, stored only as a hash. One app can be turned off, or have its usage checked, without touching the others.
 
-## API (planned)
+## API
 
 HailIQ speaks the OpenAI request format, so an app using an OpenAI SDK only changes its base URL and key.
 
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /v1/chat/completions` | Chat and text generation |
-| `POST /v1/audio/transcriptions` | Audio in, text plus timestamps out |
+| `POST /v1/audio/transcriptions` | Audio in, text plus timestamps out (planned) |
 | `GET /v1/models` | The aliases and the models behind each one |
 | `GET /health` | Up/down check |
-| `GET /usage` | Requests, errors and spend per app and provider (admin key) |
+| `GET /usage` | Requests, errors and spend per app and provider (admin key, planned) |
 
 The HailIQ-specific fields `mode` and `privacy` go in the request body or in the `X-HailIQ-Mode` and `X-HailIQ-Privacy` headers. The response's `model` field names the model that actually answered, and the `X-HailIQ-Provider` and `X-HailIQ-Attempts` headers say where it went and how many tries it took.
 
@@ -110,13 +110,14 @@ Needs [uv](https://docs.astral.sh/uv/); it installs Python 3.12 itself.
 
 ```bash
 uv sync
-cp .env.example .env                    # add OPENROUTER_API_KEY; set HAILIQ_CONFIG_DIR=config
+cp .env.example .env                    # add provider keys; set HAILIQ_CONFIG_DIR=config
 uv run hailiq-new-key myapp --file config/apps.yaml   # prints the app key once
+uv run hailiq-check-models              # which models in models.yaml answer
 uv run uvicorn hailiq.main:app_factory --factory --port 8080
 uv run pytest
 ```
 
-With Docker: `docker compose up -d --build`. Port 8080 is published on `HAILIQ_BIND` (localhost by default; Voyager's Tailscale IP in production).
+With Docker: `docker compose up -d --build`. Port 8080 is published on `HAILIQ_BIND` (localhost by default; Voyager's Tailscale IP in production). After editing `config/*.yaml`, reload without a restart: `docker compose kill -s HUP hailiq`.
 
 ## Security
 

@@ -1,0 +1,88 @@
+from pathlib import Path
+
+import pytest
+import yaml
+
+from hailiq.catalog import CatalogError, load_catalog, parse_catalog
+
+REPO_MODELS = Path(__file__).parent.parent / "config" / "models.yaml"
+
+
+def test_repo_models_yaml_is_valid():
+    catalog = load_catalog(REPO_MODELS)
+    assert {"fast", "smart", "cheap"} <= set(catalog.aliases)
+    for entries in catalog.aliases.values():
+        for e in entries:
+            assert e.tier in ("free", "paid") and e.data in ("no-train", "may-train")
+    # OpenRouter free models must never be trusted as no-train
+    assert all(e.data == "may-train" for e in catalog.models() if e.provider == "openrouter")
+
+
+def test_provider_default_and_override():
+    c = parse_catalog(
+        {
+            "providers": {"groq": {"data": "no-train"}},
+            "aliases": {
+                "fast": [
+                    {"model": "groq/a", "tier": "free"},
+                    {"model": "groq/b", "tier": "free", "data": "may-train"},
+                ]
+            },
+        }
+    )
+    assert [e.data for e in c.aliases["fast"]] == ["no-train", "may-train"]
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        ({"aliases": {}}, "no aliases"),
+        ({"aliases": {"fast": []}}, "has no models"),
+        ({"aliases": {"fast": [{"model": "groq/a", "tier": "cheap", "data": "no-train"}]}}, "tier"),
+        ({"aliases": {"fast": [{"model": "groq/a", "tier": "free"}]}}, "needs a data tag"),
+        (
+            {"aliases": {"fast": [{"model": "noprovider", "tier": "free", "data": "no-train"}]}},
+            "<provider>/<name>",
+        ),
+        ({"providers": {"groq": {"data": "never"}}, "aliases": {"f": []}}, "provider 'groq'"),
+        (
+            {
+                "monthly_paid_cap_usd": -1,
+                "aliases": {"f": [{"model": "a/b", "tier": "free", "data": "no-train"}]},
+            },
+            "cap",
+        ),
+    ],
+)
+def test_invalid_catalog_rejected(data, message):
+    with pytest.raises(CatalogError, match=message):
+        parse_catalog(data)
+
+
+def test_reload_keeps_old_config_on_error(settings, registry, ledger, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from hailiq.main import create_app
+
+    good = {"aliases": {"fast": [{"model": "groq/a", "tier": "free", "data": "no-train"}]}}
+    (tmp_path / "models.yaml").write_text(yaml.safe_dump(good))
+    app = create_app(settings, registry, ledger=ledger)
+    client = TestClient(app)
+
+    good["aliases"]["smart"] = [{"model": "groq/b", "tier": "free", "data": "no-train"}]
+    (tmp_path / "models.yaml").write_text(yaml.safe_dump(good))
+    assert app.state.reload() is True
+    assert set(app.state.gateway.catalog.aliases) == {"fast", "smart"}
+
+    (tmp_path / "models.yaml").write_text("aliases: {fast: [{model: groq/a, tier: nope}]}")
+    assert app.state.reload() is False
+    assert set(app.state.gateway.catalog.aliases) == {"fast", "smart"}
+    assert client.get("/health").status_code == 200
+
+
+def test_startup_fails_on_bad_catalog(settings, registry, ledger, tmp_path):
+    from hailiq.main import create_app
+
+    (tmp_path / "models.yaml").write_text("aliases: {}")
+    with pytest.raises(CatalogError):
+        create_app(settings, registry, ledger=ledger)
