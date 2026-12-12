@@ -8,9 +8,9 @@ HailIQ is a small self-hosted service that every one of my apps calls for AI ins
 
 | | |
 | --- | --- |
-| **Implemented** | Nothing yet. This README describes the design the build follows. |
-| **Tested** | Nothing yet. Each phase below ships with tests that prove its "done when" check. |
-| **Planned** | 1. Chat endpoint with app keys, deployed on my home server. 2. Model aliases, fallback, cost modes and privacy levels. 3. Transcription endpoint, then ScribeIQ and Voicewright updated to use it. 4. Request logging, usage report, health check and remote access over Tailscale. |
+| **Implemented** | Phase 1 core: `POST /v1/chat/completions` (non-streaming) to one configured OpenRouter free model, per-app keys stored as hashes, OpenAI-format errors, `GET /health`, the `hailiq-new-key` command, and a Docker image. Not yet deployed to Voyager. |
+| **Tested** | 26 pytest tests with the provider mocked, including a call through the official OpenAI Python SDK; the Docker image checked locally (health, auth, non-root user). No real provider call yet. |
+| **Planned** | 1. Deploy to Voyager and point the first app at it. 2. Model aliases, fallback, cost modes and privacy levels. 3. Transcription endpoint, then ScribeIQ and Voicewright updated to use it. 4. Request logging, usage report, health check and remote access over Tailscale. |
 
 There is no web UI planned. HailIQ is an API that other apps use.
 
@@ -103,6 +103,20 @@ reply = client.chat.completions.create(
 )
 print(reply.model, reply.choices[0].message.content)
 ```
+
+## Run it locally
+
+Needs [uv](https://docs.astral.sh/uv/); it installs Python 3.12 itself.
+
+```bash
+uv sync
+cp .env.example .env                    # add OPENROUTER_API_KEY; set HAILIQ_CONFIG_DIR=config
+uv run hailiq-new-key myapp --file config/apps.yaml   # prints the app key once
+uv run uvicorn hailiq.main:app_factory --factory --port 8080
+uv run pytest
+```
+
+With Docker: `docker compose up -d --build`. Port 8080 is published on `HAILIQ_BIND` (localhost by default; Voyager's Tailscale IP in production).
 
 ## Security
 

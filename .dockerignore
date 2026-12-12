@@ -1,0 +1,12 @@
+.git
+.venv
+.env
+.env.*
+data
+config/apps.yaml
+DevNotes
+CLAUDE.md
+tests
+**/__pycache__
+.pytest_cache
+.ruff_cache

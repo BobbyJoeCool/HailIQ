@@ -39,3 +39,6 @@ node_modules/
 # Private notes and agent instructions
 DevNotes/
 CLAUDE.md
+
+# Server state: app key hashes live on Voyager only
+config/apps.yaml

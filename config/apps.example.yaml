@@ -1,0 +1,6 @@
+# Copy to config/apps.yaml, or let `hailiq-new-key <app>` create it.
+# apps.yaml is gitignored because it is server state; only key hashes are stored.
+apps:
+  localdeviq:
+    key_sha256: "replace-with-hash-from-hailiq-new-key"
+    enabled: true
