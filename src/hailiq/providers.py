@@ -78,7 +78,24 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
         return fail(
             "timeout", True, "model", 504, "provider_timeout", f"{who} did not answer in time."
         )
-    if isinstance(exc, litellm.AuthenticationError | litellm.PermissionDeniedError):
+    # 403: the key is valid but may not use this model (Mistral's free plan refuses
+    # mistral-large with tier_not_allowed). Other models from the provider may still answer,
+    # so cool down only this one. A 401 means the key itself is bad: see below.
+    if isinstance(exc, litellm.PermissionDeniedError):
+        log.error(
+            "Model %s is not available to the gateway's %s key: check the plan or models.yaml",
+            entry.model,
+            who,
+        )
+        return fail(
+            "not_permitted",
+            True,
+            "model",
+            502,
+            "provider_model_not_permitted",
+            f"The gateway's {who} key may not use {entry.model}.",
+        )
+    if isinstance(exc, litellm.AuthenticationError):
         log.error("Gateway key for %s was rejected: check .env", who)
         return fail(
             "auth_failed",

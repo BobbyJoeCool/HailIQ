@@ -1,7 +1,8 @@
+import httpx
 import litellm
 import pytest
 
-from tests.conftest import GEMINI, GROQ, OPENAI, OPENROUTER, SCRIBE_KEY, auth, err
+from tests.conftest import GEMINI, GROQ, GROQ_B, OPENAI, OPENROUTER, SCRIBE_KEY, auth, err
 
 BODY = {"model": "fast", "messages": [{"role": "user", "content": "hi"}]}
 
@@ -121,6 +122,35 @@ def test_auth_failure_cools_down_whole_provider(client, provider, clock):
     from hailiq.cooldown import provider_key
 
     assert client.app.state.gateway.cooldowns.blocked(provider_key("groq"))
+
+
+def forbidden(model: str) -> litellm.PermissionDeniedError:
+    """A 403 like Mistral's tier_not_allowed: the key is fine, this model is not on its plan."""
+    response = httpx.Response(403, request=httpx.Request("POST", "https://provider.test"))
+    return err(litellm.PermissionDeniedError, model, response=response)
+
+
+def test_model_not_permitted_cools_down_only_that_model(client, provider):
+    provider.fail(GROQ.model, forbidden(GROQ.model))
+    r = post(client, model="two-groq")
+    assert r.status_code == 200
+    assert r.headers["x-hailiq-model"] == GROQ_B.model  # same provider still answers
+    from hailiq.cooldown import model_key, provider_key
+
+    cooldowns = client.app.state.gateway.cooldowns
+    assert cooldowns.blocked(model_key(GROQ.model))
+    assert not cooldowns.blocked(provider_key("groq"))
+
+    provider.calls.clear()  # next request skips the refused model, keeps the other
+    assert post(client, model="two-groq").headers["x-hailiq-model"] == GROQ_B.model
+    assert provider.models == [GROQ_B.model]
+
+
+def test_bad_key_blocks_the_providers_other_models(client, provider):
+    provider.fail(GROQ.model, err(litellm.AuthenticationError, GROQ.model))
+    r = post(client, model="two-groq")
+    assert r.status_code == 503
+    assert provider.models == [GROQ.model]  # groq/fast-d was never called
 
 
 # --- modes ------------------------------------------------------------------
