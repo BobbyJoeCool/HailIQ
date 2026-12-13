@@ -26,7 +26,7 @@ providers:
 # run hailiq-check-models after editing.
 aliases:
   fast:
-    - { model: cerebras/llama-3.3-70b,                   tier: free }
+    - { model: cerebras/qwen-3.8-27b,                    tier: free }
     - { model: groq/qwen/qwen3.8-27b,                    tier: free }
     - { model: gemini/gemini-3.5-flash-lite,             tier: free }
     - { model: openrouter/google/gemma-4-31b-it:free,    tier: free }
@@ -39,10 +39,10 @@ aliases:
     - { model: gemini/gemini-3.5-flash,                  tier: free }
     - { model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, tier: free }
     - { model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b,      tier: free }
-    - { model: mistral/mistral-large-latest,             tier: free }
+    - { model: mistral/mistral-medium-latest,            tier: free }
     - { model: openai/gpt-sol-latest,                    tier: paid }
 
   cheap:
-    - { model: cerebras/llama-3.1-8b,                    tier: free }
+    - { model: cerebras/inkling-2-small,                 tier: free }
     - { model: groq/openai/gpt-oss-20b,                  tier: free }
     - { model: openrouter/liquid/lfm-3-1.7b:free,        tier: free }
