@@ -8,9 +8,9 @@ HailIQ is a small self-hosted service that every one of my apps calls for AI ins
 
 | | |
 | --- | --- |
-| **Implemented** | Chat endpoint with streaming; model aliases from `config/models.yaml`; fallback with per-model cooldowns; cost modes (`free`, `free-first`, `paid`) with a monthly cap; privacy levels (`open`, `no-train`); per-app keys and defaults; `GET /v1/models`; a SQLite log of every request and attempt (no content); config reload on SIGHUP; the `hailiq-new-key` and `hailiq-check-models` commands. Phase 1 runs on Voyager over Tailscale. |
-| **Tested** | 67 pytest tests with providers mocked (real LiteLLM response objects), covering fallback order, cooldowns, every mode, the cap, the privacy filter, streaming, and the OpenAI Python SDK in both normal and streaming use. A real request through OpenRouter answered on Voyager. |
-| **Planned** | 3. Transcription endpoint, then ScribeIQ and Voicewright updated to use it. 4. Request logging, usage report, health check and remote access over Tailscale. |
+| **Implemented** | Chat endpoint with streaming; model aliases from `config/models.yaml`; fallback with per-model cooldowns; cost modes (`free`, `free-first`, `paid`) with a monthly cap; privacy levels (`open`, `no-train`); per-app keys and defaults; `GET /v1/models`; a SQLite log of every request and attempt (no content); config reload on SIGHUP; the `hailiq-new-key` and `hailiq-check-models` commands. All of this runs on Voyager over Tailscale. |
+| **Tested** | 69 pytest tests with providers mocked (real LiteLLM response objects), covering fallback order, cooldowns, every mode, the cap, the privacy filter, streaming, and the OpenAI Python SDK in both normal and streaming use. On Voyager, `hailiq-check-models` reached models at Groq, Cerebras, Gemini, OpenRouter, NVIDIA and OpenAI, and with a missing model first in `fast` a real request still answered from the next model. |
+| **Planned** | 2b. Routing tool-calling requests only to models that support tools, for agent apps. 3. Transcription endpoint, then ScribeIQ and Voicewright updated to use it. 4. Usage report, a fuller health check, alerts and backups. |
 
 There is no web UI planned. HailIQ is an API that other apps use.
 
