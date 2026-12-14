@@ -386,3 +386,29 @@ def test_privacy_still_wins_with_tools(client, provider):
     r = post(client, model="tools", privacy="no-train", tools=TOOLS)
     assert r.status_code == 503
     assert GEMINI_TOOLS.model not in provider.models
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Incorrect API key provided: sk-proj-abc123****wxyz. You can find your key at ...",
+        "Invalid API Key gsk_abcdefghijklmnop",
+        "API key not valid: AIzaSyD-abcdefghijklmnop",
+        "header was Bearer hq_secret-app-key-1234",
+        "bad key csk-1234567890abcdef and nvapi-abcdefghij",
+    ],
+)
+def test_logged_provider_messages_never_carry_keys(message):
+    from hailiq.providers import short
+
+    text = short(Exception(message))
+    assert "[redacted]" in text
+    for fragment in ("abc123", "gsk_abc", "AIzaSy", "hq_secret", "csk-123", "nvapi-abc"):
+        assert fragment not in text
+
+
+def test_redaction_leaves_ordinary_errors_alone():
+    from hailiq.providers import short
+
+    msg = "Rate limit reached for model openai/gpt-oss-120b in organization on tokens per minute"
+    assert short(Exception(msg)) == msg

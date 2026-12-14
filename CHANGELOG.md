@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (v1.0.0)
+## 1.0.0 (unreleased: tagged after the Voyager checks)
 
 ### Added
 - `GET /usage` behind an admin key (`HAILIQ_ADMIN_KEY`, made with `hailiq-new-key --admin`):
@@ -17,6 +17,11 @@
   `data: may-train`), and never edits `models.yaml`.
 - `deploy/`: crontab for Voyager, a launchd job that copies backups to the Mac, and a runbook.
 - CI: ruff and pytest on every push.
+- MIT license.
+
+### Changed
+- Mistral removed (its free plan was never turned on).
+- Key-shaped strings in provider error messages are redacted before they are logged or put in a probe report.
 
 ## 0.2.0 (Dec 2026)
 

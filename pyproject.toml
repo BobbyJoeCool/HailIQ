@@ -1,8 +1,10 @@
 [project]
 name = "hailiq"
-version = "0.2.0"
+version = "1.0.0"
 description = "Self-hosted AI gateway: apps hail one endpoint; HailIQ routes to the right model and handles fallbacks."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.160",

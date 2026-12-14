@@ -1,6 +1,7 @@
 """Provider calls through LiteLLM: error classification, cost, and response cleanup."""
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -192,6 +193,19 @@ def clean(data: dict[str, Any], model: str) -> dict[str, Any]:
     return data
 
 
+# Key-shaped strings (sk-..., gsk_..., csk-..., nvapi-..., AIza..., hq_..., Bearer ...).
+# Some providers echo part of a rejected key in their error; keep it out of logs and reports.
+_KEYLIKE = re.compile(
+    r"(?i)\b(?:bearer\s+\S+|(?:sk|gsk|csk|nvapi|hqa?|xai|key)[-_][A-Za-z0-9_\-*.]{6,}"
+    r"|AIza[A-Za-z0-9_\-]{10,})"
+)
+
+
+def redact(text: str) -> str:
+    return _KEYLIKE.sub("[redacted]", text)
+
+
 def short(exc: Exception, limit: int = 200) -> str:
-    text = " ".join(str(getattr(exc, "message", None) or exc).split())
+    """The provider's own message, one line, keys redacted, for logs and probe reports."""
+    text = redact(" ".join(str(getattr(exc, "message", None) or exc).split()))
     return text if len(text) <= limit else text[:limit] + "…"
