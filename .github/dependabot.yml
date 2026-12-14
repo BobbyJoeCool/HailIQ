@@ -11,6 +11,10 @@ updates:
     directory: "/"
     schedule: { interval: "weekly" }
     cooldown: { default-days: 7 }
+    ignore:
+      # HailIQ requires Python 3.12 (pyproject: <3.13): only digest updates of 3.12-slim.
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule: { interval: "weekly" }
