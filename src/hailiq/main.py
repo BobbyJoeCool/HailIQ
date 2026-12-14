@@ -88,7 +88,10 @@ def create_app(
                     "id": alias,
                     "object": "model",
                     "owned_by": "hailiq",
-                    "models": [{"model": e.model, "tier": e.tier, "data": e.data} for e in entries],
+                    "models": [
+                        {"model": e.model, "tier": e.tier, "data": e.data, "tools": e.tools}
+                        for e in entries
+                    ],
                 }
                 for alias, entries in gw.catalog.aliases.items()
             ],

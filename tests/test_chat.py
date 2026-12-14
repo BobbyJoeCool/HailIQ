@@ -74,4 +74,11 @@ def test_models_endpoint_lists_aliases(client):
     data = client.get("/v1/models", headers=auth()).json()
     assert data["object"] == "list"
     fast = next(m for m in data["data"] if m["id"] == "fast")
-    assert fast["models"][0] == {"model": GROQ.model, "tier": "free", "data": "no-train"}
+    assert fast["models"][0] == {
+        "model": GROQ.model,
+        "tier": "free",
+        "data": "no-train",
+        "tools": False,
+    }
+    tools = next(m for m in data["data"] if m["id"] == "tools")
+    assert [m["tools"] for m in tools["models"]] == [False, True, True]

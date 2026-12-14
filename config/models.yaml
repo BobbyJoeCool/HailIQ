@@ -6,6 +6,8 @@
 #   no-train  = the provider's API terms say it does not train on or keep your prompts
 #   may-train = it might (free tiers often do). When unsure, use may-train.
 # Requests with privacy: no-train never reach a may-train model, even during fallback.
+# tools: true            (optional) the model returns valid tool calls. Only these models get
+#                        requests that send tools. Set it from hailiq-check-models --tools.
 
 cooldown_seconds: 300          # skip a model this long after a rate limit, quota error or timeout
 request_timeout_seconds: 60

@@ -2,7 +2,18 @@ import httpx
 import litellm
 import pytest
 
-from tests.conftest import GEMINI, GROQ, GROQ_B, OPENAI, OPENROUTER, SCRIBE_KEY, auth, err
+from tests.conftest import (
+    GEMINI,
+    GEMINI_TOOLS,
+    GROQ,
+    GROQ_B,
+    GROQ_TOOLS,
+    OPENAI,
+    OPENROUTER,
+    SCRIBE_KEY,
+    auth,
+    err,
+)
 
 BODY = {"model": "fast", "messages": [{"role": "user", "content": "hi"}]}
 
@@ -316,3 +327,62 @@ def test_failure_reason_is_logged(client, provider, caplog):
         post(client)
     line = next(r.getMessage() for r in caplog.records if "rate_limited" in r.getMessage())
     assert GROQ.model in line and "upstream said no" in line
+
+
+# --- tool calling -----------------------------------------------------------
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "add_tile",
+            "description": "Add a tile to the dashboard.",
+            "parameters": {"type": "object", "properties": {"title": {"type": "string"}}},
+        },
+    }
+]
+
+
+def test_tools_request_skips_untagged_models_without_calling_them(client, provider):
+    r = post(client, model="tools", privacy="open", tools=TOOLS)
+    assert r.status_code == 200
+    assert r.headers["x-hailiq-model"] == GEMINI_TOOLS.model
+    assert r.headers["x-hailiq-attempts"] == "1"
+    assert provider.models == [GEMINI_TOOLS.model]  # openrouter (untagged) never called
+    assert provider.calls[0]["tools"] == TOOLS
+
+
+def test_tools_request_falls_back_only_to_tagged_models(client, provider):
+    provider.fail(GEMINI_TOOLS.model, err(litellm.RateLimitError, GEMINI_TOOLS.model))
+    r = post(client, model="tools", privacy="open", tools=TOOLS)
+    assert r.headers["x-hailiq-model"] == GROQ_TOOLS.model
+    assert provider.models == [GEMINI_TOOLS.model, GROQ_TOOLS.model]
+
+
+def test_tools_request_with_no_tagged_models_is_503(client, provider):
+    r = post(client, privacy="open", tools=TOOLS)  # "fast" has no tools: true models
+    assert r.status_code == 503
+    error = r.json()["error"]
+    assert error["code"] == "no_tool_models_available"
+    assert "fast" in error["message"]
+    assert provider.models == []
+
+
+def test_request_without_tools_uses_whole_alias(client, provider):
+    r = post(client, model="tools", privacy="open")
+    assert r.headers["x-hailiq-model"] == OPENROUTER.model  # untagged, but first in the alias
+    provider.calls.clear()
+    r = post(client, model="tools", privacy="open", tools=[])  # an empty list is no tools
+    assert r.headers["x-hailiq-model"] == OPENROUTER.model
+
+
+def test_privacy_still_wins_with_tools(client, provider):
+    r = post(client, model="tools", privacy="no-train", tools=TOOLS)
+    assert r.headers["x-hailiq-model"] == GROQ_TOOLS.model
+    assert provider.models == [GROQ_TOOLS.model]  # gemini/tool-b is tagged but may-train
+
+    provider.calls.clear()
+    provider.fail(GROQ_TOOLS.model, err(litellm.RateLimitError, GROQ_TOOLS.model))
+    r = post(client, model="tools", privacy="no-train", tools=TOOLS)
+    assert r.status_code == 503
+    assert GEMINI_TOOLS.model not in provider.models

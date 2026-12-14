@@ -15,6 +15,8 @@ DISABLED_KEY = "hq_test-disabled-key"
 
 GROQ = ModelEntry("groq/fast-a", "free", "no-train")
 GROQ_B = ModelEntry("groq/fast-d", "free", "no-train")
+GEMINI_TOOLS = ModelEntry("gemini/tool-b", "free", "may-train", tools=True)
+GROQ_TOOLS = ModelEntry("groq/tool-a", "free", "no-train", tools=True)
 OPENROUTER = ModelEntry("openrouter/vendor/fast-b:free", "free", "may-train")
 GEMINI = ModelEntry("gemini/fast-c", "free", "may-train")
 OPENAI = ModelEntry("openai/gpt-paid", "paid", "no-train")
@@ -25,6 +27,7 @@ CATALOG = Catalog(
         "open-only": (OPENROUTER,),
         "paid-only": (OPENAI,),
         "two-groq": (GROQ, GROQ_B),
+        "tools": (OPENROUTER, GEMINI_TOOLS, GROQ_TOOLS),
     },
     cooldown_seconds=300,
     request_timeout_seconds=30,

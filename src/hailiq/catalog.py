@@ -18,6 +18,7 @@ class ModelEntry:
     model: str  # LiteLLM model name, e.g. groq/openai/gpt-oss-120b
     tier: str
     data: str
+    tools: bool = False  # passed hailiq-check-models --tools; only these get requests with tools
 
     @property
     def provider(self) -> str:
@@ -85,7 +86,10 @@ def parse_catalog(data: dict) -> Catalog:
                     f"{where}: {model} needs a data tag ({' or '.join(DATA_POLICIES)}), "
                     "on the entry or under providers:"
                 )
-            entries.append(ModelEntry(model, tier, data_policy))
+            tools = item.get("tools", False)
+            if not isinstance(tools, bool):
+                raise CatalogError(f"{where}: {model} tools must be true or false")
+            entries.append(ModelEntry(model, tier, data_policy, tools))
         aliases[str(alias)] = tuple(entries)
 
     return Catalog(

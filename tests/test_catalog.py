@@ -33,6 +33,20 @@ def test_provider_default_and_override():
     assert [e.data for e in c.aliases["fast"]] == ["no-train", "may-train"]
 
 
+def test_tools_tag_is_optional_and_defaults_off():
+    c = parse_catalog(
+        {
+            "aliases": {
+                "agent": [
+                    {"model": "groq/a", "tier": "free", "data": "no-train", "tools": True},
+                    {"model": "groq/b", "tier": "free", "data": "no-train"},
+                ]
+            },
+        }
+    )
+    assert [e.tools for e in c.aliases["agent"]] == [True, False]
+
+
 @pytest.mark.parametrize(
     ("data", "message"),
     [
@@ -45,6 +59,14 @@ def test_provider_default_and_override():
             "<provider>/<name>",
         ),
         ({"providers": {"groq": {"data": "never"}}, "aliases": {"f": []}}, "provider 'groq'"),
+        (
+            {
+                "aliases": {
+                    "f": [{"model": "a/b", "tier": "free", "data": "no-train", "tools": "yes"}]
+                }
+            },
+            "tools must be true or false",
+        ),
         (
             {
                 "monthly_paid_cap_usd": -1,

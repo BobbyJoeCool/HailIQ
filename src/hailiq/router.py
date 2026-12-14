@@ -62,6 +62,17 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
             "api_error",
             "privacy_excluded_all",
         )
+    # A model that can't call tools rejects the request with a 400, which ends fallback.
+    # So a request with tools only goes to models tagged tools: true (after the privacy filter).
+    if job.params.get("tools"):
+        allowed = [e for e in allowed if e.tools]
+        if not allowed:
+            raise GatewayError(
+                503,
+                f"No model behind '{job.alias}' supports tool calling at privacy '{job.privacy}'.",
+                "api_error",
+                "no_tool_models_available",
+            )
     free = [e for e in allowed if e.tier == "free"]
     paid = [e for e in allowed if e.tier == "paid"]
 
