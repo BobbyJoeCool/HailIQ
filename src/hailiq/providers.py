@@ -178,6 +178,7 @@ def clean(data: dict[str, Any], model: str) -> dict[str, Any]:
     """Strip provider-specific extras so every reply has the same OpenAI shape."""
     data.pop("provider", None)
     data.pop("provider_specific_fields", None)
+    data.pop("time_info", None)  # Cerebras timing data; reasoning_content is kept on purpose
     data["model"] = model
     for choice in data.get("choices") or []:
         choice.pop("provider_specific_fields", None)

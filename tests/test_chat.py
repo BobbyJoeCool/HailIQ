@@ -82,3 +82,26 @@ def test_models_endpoint_lists_aliases(client):
     }
     tools = next(m for m in data["data"] if m["id"] == "tools")
     assert [m["tools"] for m in tools["models"]] == [False, True, True]
+
+
+def test_clean_drops_provider_timing_but_keeps_reasoning():
+    from hailiq.providers import clean
+
+    reply = {
+        "model": "raw",
+        "time_info": {"queue_time": 0.006, "total_time": 0.03},
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Hi",
+                    "reasoning_content": "User wants a greeting.",
+                },
+            }
+        ],
+    }
+    out = clean(reply, "cerebras/qwen-3.8-27b")
+    assert "time_info" not in out
+    assert out["model"] == "cerebras/qwen-3.8-27b"
+    assert out["choices"][0]["message"]["reasoning_content"] == "User wants a greeting."
