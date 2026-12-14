@@ -18,6 +18,20 @@ def test_repo_models_yaml_is_valid():
     assert all(e.data == "may-train" for e in catalog.models() if e.provider == "openrouter")
 
 
+def test_repo_agent_alias_is_usable_for_tool_calls():
+    catalog = load_catalog(REPO_MODELS)
+    agent = catalog.aliases["agent"]
+    assert all(e.tools for e in agent), "every agent model must be tagged tools: true"
+    # lensiq is no-train: it needs a free no-train tool model before it reaches paid ones
+    assert any(e.tier == "free" and e.data == "no-train" for e in agent)
+    # a model's tag means the same thing in every alias it appears in
+    tags: dict[str, set[bool]] = {}
+    for entries in catalog.aliases.values():
+        for e in entries:
+            tags.setdefault(e.model, set()).add(e.tools)
+    assert {m: t for m, t in tags.items() if len(t) > 1} == {}
+
+
 def test_provider_default_and_override():
     c = parse_catalog(
         {

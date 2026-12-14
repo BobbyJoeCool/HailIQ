@@ -28,23 +28,35 @@ providers:
 # run hailiq-check-models after editing.
 aliases:
   fast:
-    - { model: cerebras/qwen-3.8-27b,                    tier: free }
-    - { model: groq/qwen/qwen3.8-27b,                    tier: free }
-    - { model: gemini/gemini-3.5-flash-lite,             tier: free }
+    - { model: cerebras/qwen-3.8-27b,                    tier: free, tools: true }
+    - { model: groq/qwen/qwen3.8-27b,                    tier: free, tools: true }
+    - { model: gemini/gemini-3.5-flash-lite,             tier: free, tools: true }
     - { model: openrouter/google/gemma-4-31b-it:free,    tier: free }
     - { model: mistral/mistral-small-latest,             tier: free }
-    - { model: openai/gpt-mini-latest,                   tier: paid }
+    - { model: openai/gpt-mini-latest,                   tier: paid, tools: true }
 
   smart:
-    - { model: groq/openai/gpt-oss-120b,                 tier: free }
-    - { model: cerebras/gpt-oss-120b,                    tier: free }
-    - { model: gemini/gemini-3.5-flash,                  tier: free }
-    - { model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, tier: free }
-    - { model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b,      tier: free }
+    - { model: groq/openai/gpt-oss-120b,                 tier: free, tools: true }
+    - { model: cerebras/gpt-oss-120b,                    tier: free, tools: true }
+    - { model: gemini/gemini-3.5-flash,                  tier: free, tools: true }
+    - { model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, tier: free, tools: true }
+    - { model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b,      tier: free, tools: true }
     - { model: mistral/mistral-medium-latest,            tier: free }
-    - { model: openai/gpt-sol-latest,                    tier: paid }
+    - { model: openai/gpt-sol-latest,                    tier: paid, tools: true }
 
   cheap:
-    - { model: cerebras/inkling-2-small,                 tier: free }
-    - { model: groq/openai/gpt-oss-20b,                  tier: free }
-    - { model: openrouter/liquid/lfm-3-1.7b:free,        tier: free }
+    - { model: cerebras/inkling-2-small,                 tier: free, tools: true }
+    - { model: groq/openai/gpt-oss-20b,                  tier: free, tools: true }
+    - { model: openrouter/liquid/lfm-3-1.7b:free,        tier: free, tools: true }
+
+  # For agent apps that send tools (LensIQ). Models good at multi-step tool use, all tools: true.
+  # A no-train app (lensiq) only reaches the Groq and OpenAI entries; the rest serve open apps.
+  agent:
+    - { model: groq/openai/gpt-oss-120b,                 tier: free, tools: true }
+    - { model: groq/qwen/qwen3.8-27b,                    tier: free, tools: true }
+    - { model: cerebras/gpt-oss-120b,                    tier: free, tools: true }
+    - { model: gemini/gemini-3.5-flash,                  tier: free, tools: true }
+    - { model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, tier: free, tools: true }
+    - { model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b,      tier: free, tools: true }
+    - { model: cerebras/qwen-3.8-27b,                    tier: free, tools: true }
+    - { model: openai/gpt-mini-latest,                   tier: paid, tools: true }
