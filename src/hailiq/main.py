@@ -6,21 +6,21 @@ import logging
 import signal
 import time
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import __version__, providers, router
+from . import __version__, admin, providers, router
 from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
 from .auth import require_admin, require_app
 from .catalog import Catalog, load_catalog
 from .config import Settings, get_settings
 from .cooldown import Cooldowns, model_key, provider_key
-from .db import Ledger, month_start_iso, now_iso, parse_since
+from .db import Ledger, parse_since
 from .errors import BodyLimit, GatewayError, install_handlers
 from .schemas import ChatCompletionRequest
+from .usage import usage_report
 
 log = logging.getLogger("hailiq")
 
@@ -34,14 +34,17 @@ def create_app(
 ) -> FastAPI:
     settings = settings or get_settings()
     # Fail fast at startup if the config is broken.
+    keystore = settings.attach_keystore()
     catalog = catalog or load_catalog(settings.models_file)
     registry = registry if registry is not None else AppRegistry.from_file(settings.apps_file)
 
     def reload() -> bool:
-        """Re-read models.yaml and apps.yaml. On any error, keep the running config."""
+        """Re-read models.yaml, apps.yaml and the provider keys. On any error, keep the
+        running config."""
         try:
             new_catalog = load_catalog(settings.models_file)
             new_registry = AppRegistry.from_file(settings.apps_file, reload=True)
+            keystore.reload()  # last: it commits as it succeeds
         except Exception as exc:  # noqa: BLE001
             log.error("Config reload failed; keeping the current config: %s", exc)
             return False
@@ -77,6 +80,7 @@ def create_app(
         cooldowns=cooldowns or Cooldowns(),
     )
     install_handlers(app)
+    admin.install(app)
     app.add_middleware(BodyLimit, limit=settings.hailiq_max_request_bytes)
     started_at = int(time.time())
 
@@ -119,26 +123,7 @@ def create_app(
 
     @app.get("/usage")
     async def usage(_: Annotated[None, Depends(require_admin)], since: str | None = None):
-        gw: router.Gateway = app.state.gateway
-        now = datetime.now(UTC)  # one clock reading for the whole report
-        until = now_iso(now)
-        start = parse_since(since) if since else month_start_iso(now)
-        report = await gw.ledger.usage(start, until, month_start_iso(now))
-        month_spend = report.pop("month_spend")
-        cap = gw.catalog.monthly_paid_cap_usd
-        return {
-            "object": "usage",
-            "since": start,
-            "until": until,
-            **report,
-            "month": {
-                "since": month_start_iso(now),
-                "spend_usd": round(month_spend, 6),
-                "reserved_usd": round(gw.spend.reserved, 6),
-                "cap_usd": cap,
-                "percent_of_cap": round(100 * month_spend / cap, 1) if cap else None,
-            },
-        }
+        return await usage_report(app.state.gateway, parse_since(since) if since else None)
 
     @app.get("/v1/models")
     async def list_models(_: Annotated[App, Depends(require_app)]):

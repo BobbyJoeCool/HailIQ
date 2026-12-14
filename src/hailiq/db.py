@@ -36,6 +36,15 @@ CREATE TABLE IF NOT EXISTS attempts (
   latency_ms  INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
+-- Dashboard changes and sign-ins: what was done, never a key or any other value.
+CREATE TABLE IF NOT EXISTS audit (
+  id      INTEGER PRIMARY KEY,
+  ts      TEXT NOT NULL,
+  action  TEXT NOT NULL,
+  target  TEXT,
+  outcome TEXT NOT NULL,
+  client  TEXT
+);
 CREATE TABLE IF NOT EXISTS health_check (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   ts TEXT NOT NULL
@@ -145,6 +154,39 @@ class Ledger:
 
     async def record(self, rec: RequestRecord) -> None:
         await asyncio.to_thread(self._record, rec)
+
+    def _audit(self, action: str, outcome: str, target: str | None, client: str | None) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO audit (ts, action, target, outcome, client) VALUES (?, ?, ?, ?, ?)",
+                (now_iso(), action, target, outcome, client),
+            )
+
+    async def audit(
+        self, action: str, outcome: str, target: str | None = None, client: str | None = None
+    ) -> None:
+        """Record a dashboard action. Callers pass names and outcomes only, never values."""
+        await asyncio.to_thread(self._audit, action, outcome, target, client)
+
+    def _recent_audit(self, limit: int) -> list[dict]:
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT ts, action, target, outcome, client FROM audit ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _last_seen(self) -> dict[str, str]:
+        with self._connect() as conn:
+            return dict(conn.execute("SELECT app, MAX(ts) FROM requests GROUP BY app").fetchall())
+
+    async def last_seen(self) -> dict[str, str]:
+        """When each app last sent a request."""
+        return await asyncio.to_thread(self._last_seen)
+
+    async def recent_audit(self, limit: int = 50) -> list[dict]:
+        return await asyncio.to_thread(self._recent_audit, limit)
 
     def _month_spend(self, since: str) -> float:
         with self._connect() as conn:

@@ -1,0 +1,31 @@
+{# Settings fields shared by the add form and each app's edit form. `a` may be none. #}
+<div class="fields">
+  <label>Status
+    <select name="enabled">
+      <option value="on"{% if not a or a.enabled %} selected{% endif %}>enabled</option>
+      <option value="off"{% if a and not a.enabled %} selected{% endif %}>disabled</option>
+    </select>
+  </label>
+  <label>Default mode
+    <select name="default_mode">
+      {% for m in modes %}<option value="{{ m }}"{% if (a and a.default_mode == m) or (not a and m == "free") %} selected{% endif %}>{{ m }}</option>{% endfor %}
+    </select>
+  </label>
+  <label>Default privacy
+    <select name="default_privacy">
+      {% for p in privacy_levels %}<option value="{{ p }}"{% if (a and a.default_privacy == p) or (not a and p == "no-train") %} selected{% endif %}>{{ p }}</option>{% endfor %}
+    </select>
+  </label>
+  <label>Minimum privacy
+    <select name="min_privacy">
+      <option value="none"{% if not a or not a.min_privacy %} selected{% endif %}>none</option>
+      <option value="no-train"{% if a and a.min_privacy == "no-train" %} selected{% endif %}>no-train always</option>
+    </select>
+  </label>
+  <label>Paid models
+    <select name="paid_allowed">
+      <option value="no"{% if not a or not a.paid_allowed %} selected{% endif %}>not allowed</option>
+      <option value="yes"{% if a and a.paid_allowed %} selected{% endif %}>allowed (under the monthly cap)</option>
+    </select>
+  </label>
+</div>

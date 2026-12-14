@@ -1,0 +1,62 @@
+{% extends "admin/base.html" %}
+{% block title %}Apps{% endblock %}
+{% block main %}
+<h1>Apps</h1>
+<p class="muted">Apps that may call HailIQ, stored on Voyager in <code>config/apps.yaml</code> as
+key hashes only. A key is shown once, when it's made; HailIQ can't show it again.</p>
+{% if notice %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+{% if new_key %}
+<section class="card once" role="status">
+  <h2>{% if new_key.added %}New app {{ new_key.app }}{% else %}New key for {{ new_key.app }}{% endif %}</h2>
+  <p>Copy this key now and put it in the app's settings. It won't be shown again.</p>
+  <p class="key-once">{{ new_key.key }}</p>
+  {% if not new_key.added %}<p class="muted small">The old key stopped working just now.</p>{% endif %}
+</section>
+{% endif %}
+
+<div class="cards">
+{% for row in rows %}
+  {% set a = row.app %}
+  <section class="card" id="app-{{ a.name }}">
+    <header>
+      <h2>{{ a.name }}</h2>
+      {% if a.enabled %}<span class="pill pill-good">enabled</span>{% else %}<span class="pill pill-bad">disabled</span>{% endif %}
+    </header>
+    <p class="muted small">{% if row.last_seen %}Last request {{ row.last_seen }}.{% else %}No requests yet.{% endif %}</p>
+    <form method="post" action="/admin/apps/{{ a.name }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      {% include "admin/_app_settings.html" %}
+      <button type="submit">Save settings</button>
+    </form>
+    <details>
+      <summary>New key</summary>
+      <form method="post" action="/admin/apps/{{ a.name }}/rotate">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <label for="confirm-{{ a.name }}">The current key stops working at once. Type <code>{{ a.name }}</code> to confirm</label>
+        <div class="row">
+          <input id="confirm-{{ a.name }}" name="confirm" type="text" autocomplete="off" required>
+          <button type="submit" class="danger">Make a new key</button>
+        </div>
+      </form>
+    </details>
+  </section>
+{% else %}
+  <p class="muted">No apps yet.</p>
+{% endfor %}
+</div>
+
+<h2>Add an app</h2>
+<section class="card">
+  <form method="post" action="/admin/apps">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label for="new-name">Name <span class="muted small">(lowercase letters, digits, - or _)</span></label>
+    <input id="new-name" name="name" type="text" required maxlength="40" pattern="[a-z0-9][a-z0-9_\-]*"
+           autocomplete="off" spellcheck="false">
+    {% set a = none %}
+    {% include "admin/_app_settings.html" %}
+    <button type="submit">Add app and make its key</button>
+  </form>
+</section>
+{% endblock %}

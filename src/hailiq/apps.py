@@ -120,6 +120,12 @@ class AppRegistry:
                 match = app
         return match
 
+    def get(self, name: str) -> App | None:
+        return next((a for a in self._apps if a.name == name), None)
+
+    def apps(self) -> list[App]:
+        return list(self._apps)
+
     def enabled_count(self) -> int:
         return sum(a.enabled for a in self._apps)
 

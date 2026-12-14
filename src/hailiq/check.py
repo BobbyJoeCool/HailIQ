@@ -15,6 +15,7 @@ from typing import Any
 from . import providers
 from .catalog import ModelEntry, load_catalog
 from .config import get_settings
+from .keystore import KeyStoreError
 
 PROBE = [{"role": "user", "content": "Reply with the single word OK."}]
 
@@ -88,6 +89,11 @@ def tag_advice(entries: list[ModelEntry], results: list[str]) -> list[str]:
 
 async def _main(include_paid: bool, alias: str | None, tools: bool = False) -> int:
     settings = get_settings()
+    try:
+        settings.attach_keystore()
+    except KeyStoreError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     catalog = load_catalog(settings.models_file)
     if alias and alias not in catalog.aliases:
         print(f"No alias {alias!r}. Aliases: {', '.join(catalog.aliases)}", file=sys.stderr)

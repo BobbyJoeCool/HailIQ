@@ -20,7 +20,7 @@ from .apps import hash_key, parse_registry
 from .catalog import load_yaml
 from .config import get_settings
 
-_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 
 
 def new_key() -> str:
@@ -77,9 +77,9 @@ def _publish(path: Path, handle, text: str) -> None:
         raise
 
 
-def add_app(path: Path, name: str, rotate: bool = False) -> str:
-    if not _NAME.match(name):
-        raise ValueError("App name must be lowercase letters, digits, '-' or '_' (max 40).")
+def update_apps(path: Path, change) -> None:
+    """Edit apps.yaml under its lock: `change(apps)` edits the dict of app entries in place.
+    The result is checked like the gateway would load it before it replaces the file."""
     with _locked(path) as handle:
         handle.seek(0)
         current = handle.read()
@@ -87,21 +87,68 @@ def add_app(path: Path, name: str, rotate: bool = False) -> str:
         if not isinstance(data, dict):
             raise ValueError(f"{path} is not a valid apps file; fix it by hand first.")
         apps = data.get("apps") or {}
+        if not isinstance(apps, dict):
+            raise ValueError(f"{path} is not a valid apps file; fix it by hand first.")
         data["apps"] = apps
+        change(apps)
+        text = yaml.safe_dump(data, sort_keys=False)
+        parse_registry(load_yaml(text))  # never publish a file the gateway would reject
+        _publish(path, handle, text)
+
+
+def check_name(name: str) -> str:
+    if not NAME.match(name):
+        raise ValueError("App name must be lowercase letters, digits, '-' or '_' (max 40).")
+    return name
+
+
+def add_app(path: Path, name: str, rotate: bool = False, settings: dict | None = None) -> str:
+    """Add an app (or, with rotate, give an existing one a new key). Returns the raw key,
+    which is stored nowhere: only its hash goes into apps.yaml."""
+    check_name(name)
+    key = new_key()
+
+    def change(apps: dict) -> None:
         if name in apps and not rotate:
             raise ValueError(f"App '{name}' already exists. Use --rotate to replace its key.")
-        key = new_key()
+        if rotate and name not in apps:
+            raise ValueError(f"No app named '{name}'.")
         entry = apps.get(name) or {}
         entry["key_sha256"] = hash_key(key)
         entry.setdefault("enabled", True)
         entry.setdefault("default_mode", "free")
         entry.setdefault("default_privacy", "no-train")
         entry.setdefault("paid_allowed", False)
+        if settings and not rotate:
+            _apply(entry, settings)
         apps[name] = entry
-        text = yaml.safe_dump(data, sort_keys=False)
-        parse_registry(load_yaml(text))  # never publish a file the gateway would reject
-        _publish(path, handle, text)
+
+    update_apps(path, change)
     return key
+
+
+SETTINGS = ("enabled", "default_mode", "default_privacy", "paid_allowed", "min_privacy")
+
+
+def _apply(entry: dict, settings: dict) -> None:
+    for field, value in settings.items():
+        if field not in SETTINGS:
+            raise ValueError(f"Unknown app setting '{field}'.")
+        if field == "min_privacy" and value is None:
+            entry.pop("min_privacy", None)
+        else:
+            entry[field] = value
+
+
+def edit_app(path: Path, name: str, settings: dict) -> None:
+    """Change an app's settings (not its key). Checked before the file is replaced."""
+
+    def change(apps: dict) -> None:
+        if name not in apps:
+            raise ValueError(f"No app named '{name}'.")
+        _apply(apps[name], settings)
+
+    update_apps(path, change)
 
 
 def main(argv: list[str] | None = None) -> int:

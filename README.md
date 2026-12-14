@@ -11,11 +11,11 @@ HailIQ is a small self-hosted service that every one of my apps calls for AI ins
 | | |
 | --- | --- |
 | **Implemented** | Chat endpoint with streaming; model aliases from `config/models.yaml`; fallback with per-model cooldowns; cost modes (`free`, `free-first`, `paid`) with a monthly cap; privacy levels (`open`, `no-train`); per-app keys and defaults; `GET /v1/models`; a SQLite log of every request and attempt (no content); config reload on SIGHUP; tool calling for agent apps (requests that send `tools` go only to models tagged `tools: true`, and an `agent` alias); the `hailiq-new-key` and `hailiq-check-models` commands (`--tools` checks which models can call tools); a private Docker network for app containers on the same host. All of this runs on Voyager. |
-| **Built, not yet on Voyager** | `GET /usage` behind an admin key (spend, errors and busy models per app and model); a fuller `/health` (log writable, cooldown counts); scheduled jobs for nightly backups with restore (`hailiq-backup`), down and spend alerts through ntfy (`hailiq-alert`), and a weekly model report that finds retired and new models and suggests a `models.yaml` change (`hailiq-watch-models`); CI that runs ruff and pytest on every push. See [deploy/OPERATIONS.md](deploy/OPERATIONS.md). |
-| **Tested** | 243 pytest tests with providers mocked (real LiteLLM response objects), covering fallback order, cooldowns, every mode, the cap, the privacy filter, tool routing, streaming, and the OpenAI Python SDK in both normal and streaming use, tool calls included. On Voyager, `hailiq-check-models` reached models at Groq, Cerebras, Gemini, OpenRouter, NVIDIA and OpenAI; with a missing model first in `fast` a real request still answered from the next model; 13 models passed the tool-call check, and every `agent` model accepted tool conversations started by every other one, so fallback can switch provider partway through an agent's turn. |
-| **Planned** | v1.0.0: deploy the jobs above on Voyager, check the providers' data terms, then tag the release. v1.1: an admin dashboard for provider keys, apps and usage. Later: transcription and speech endpoints, then my apps connected to HailIQ. |
+| **Built, not yet on Voyager** | `GET /usage` behind an admin key (spend, errors and busy models per app and model); a fuller `/health` (log writable, cooldown counts); scheduled jobs for nightly backups with restore (`hailiq-backup`), down and spend alerts through ntfy (`hailiq-alert`), and a weekly model report that finds retired and new models and suggests a `models.yaml` change (`hailiq-watch-models`); CI that runs ruff and pytest on every push. See [deploy/OPERATIONS.md](deploy/OPERATIONS.md). The v1.1 admin dashboard at `/admin` (provider keys, apps, usage; see below). |
+| **Tested** | 333 pytest tests with providers mocked (real LiteLLM response objects) and no network, covering fallback order, cooldowns, every mode, the cap, the privacy filter, tool routing, streaming, the dashboard (sign-in, CSRF, key checks, app changes, usage), and the OpenAI Python SDK in both normal and streaming use, tool calls included. On Voyager, `hailiq-check-models` reached models at Groq, Cerebras, Gemini, OpenRouter, NVIDIA and OpenAI; with a missing model first in `fast` a real request still answered from the next model; 13 models passed the tool-call check, and every `agent` model accepted tool conversations started by every other one, so fallback can switch provider partway through an agent's turn. |
+| **Planned** | v1.0.0: deploy the jobs above on Voyager, check the providers' data terms, then tag the release. v1.1: deploy the dashboard on Voyager and tag it. Later: transcription and speech endpoints, then my apps connected to HailIQ. |
 
-HailIQ is an API that other apps use. A small admin dashboard (provider keys, apps, usage) is planned for v1.1; until then it is managed from the command line.
+HailIQ is an API that other apps use. A small admin dashboard at `/admin` manages provider keys and apps and shows usage; everything it does can also be done from the command line.
 
 ## Why
 
@@ -85,6 +85,17 @@ For anything truly private, an app doesn't call HailIQ at all and keeps the work
 
 **App keys.** Each app has its own key, stored only as a hash. One app can be turned off without touching the others. A separate admin key reads `/usage`; app keys can't.
 
+**Admin dashboard.** Pages served by HailIQ itself at `/admin`, at the same Tailscale-only address as the API, signed in with the admin key. No JavaScript and no separate frontend.
+
+| Page | What it does |
+| --- | --- |
+| Provider keys | Shows each provider HailIQ knows as set (last 4 characters, when it changed) or not set, and which aliases use it. Paste a new key and HailIQ test-calls the provider before saving it; a rejected key is never saved. Remove a key and that provider's models are skipped. A saved key is never shown again. |
+| Apps | Add an app (its key is shown once), make a new key for one (the old key stops working at once), turn it on or off, and change its default mode, default and minimum privacy, and paid use. Changes apply without a restart. |
+| Usage | The `/usage` report for this month, the last 7 days, 24 hours or today: spend against the cap, success rate, the share answered by free models, and requests, tokens, cost and latency per app and model, free tiers running out, and errors. |
+| Overview | App and key counts, and the audit log: every sign-in and change, with what was changed but never a key. |
+
+Sessions live in memory (a restart signs you out), expire after an hour idle or 8 hours, and every form carries a CSRF token and must come from the dashboard's own origin. Five failed sign-ins lock that client out for 15 minutes. `models.yaml` is not edited from the dashboard: it stays in git.
+
 ## API
 
 HailIQ speaks the OpenAI request format, so an app using an OpenAI SDK only changes its base URL and key.
@@ -125,7 +136,7 @@ cp .env.example .env                    # add provider keys; for this local run 
 uv run hailiq-new-key myapp --file config/apps.yaml   # prints the app key once
 uv run hailiq-check-models              # which models in models.yaml answer
 uv run hailiq-check-models --tools      # which of them can call tools
-uv run hailiq-new-key --admin           # admin key for /usage (put it in .env)
+uv run hailiq-new-key --admin           # admin key for /usage and /admin (put it in .env)
 uv run uvicorn hailiq.main:app_factory --factory --port 8080
 uv run pytest
 ```
@@ -134,14 +145,14 @@ With Docker on Linux, first let the container's user (uid 10001) write its folde
 
 ## Add an app
 
-On the server:
+On the dashboard: **Apps → Add an app**. Or on the server:
 
 ```bash
 docker compose exec hailiq hailiq-new-key myapp      # prints the key once; stores its hash
 docker compose kill -s HUP hailiq                    # load it without a restart
 ```
 
-A new app starts on `mode: free`, `privacy: no-train` and no paid use. Change those in `config/apps.yaml`, then reload again. Give the key to the app as its OpenAI API key, with `http://<server>:8080/v1` as the base URL. `--rotate` replaces a key; `enabled: false` turns an app off.
+A new app starts on `mode: free`, `privacy: no-train` and no paid use. Change those on the dashboard, or in `config/apps.yaml` and reload again. Give the key to the app as its OpenAI API key, with `http://<server>:8080/v1` as the base URL. `--rotate` replaces a key; `enabled: false` turns an app off.
 
 ## Add or change a model
 
@@ -150,7 +161,7 @@ Models live only in `config/models.yaml`, in git. Each entry needs a `tier` (`fr
 1. Edit `config/models.yaml`, then on the server: `git pull && docker compose kill -s HUP hailiq`. A file that doesn't parse is rejected and the running config is kept (check `docker compose logs hailiq`).
 2. Check it: `docker compose exec hailiq hailiq-check-models --alias <alias>`, and `--tools` before tagging a model `tools: true`.
 
-The weekly model report (`hailiq-watch-models`) lists models a provider has retired or added, with a suggested change; a person decides what goes in. Adding a new provider is a code change: its key in `config.py` and `.env.example`.
+The weekly model report (`hailiq-watch-models`) lists models a provider has retired or added, with a suggested change; a person decides what goes in. Adding a new provider is a code change: its key field and key check in `config.py`, `.env.example`, and its `data` tag reviewed.
 
 ## Operations
 
@@ -158,10 +169,10 @@ Backups, alerts, the weekly model report and restoring are in [deploy/OPERATIONS
 
 ## Security
 
-- Provider keys live in `.env` on the server only and are never committed.
+- Provider keys live on the server only, in `data/provider-keys.json` (mode 600, owned by the container), and are never committed or backed up. On first start HailIQ copies them there from `.env`; after that the dashboard manages them and shows only their last 4 characters.
 - Each app gets its own key; HailIQ stores only its SHA-256 hash.
 - The service is reachable only over Tailscale and, for app containers on the same host, its own private Docker network. It has no public port, and no tunnel or proxy is attached to that network.
-- `/usage` needs the admin key from `.env`; an app key gets 403. Alerts and reports carry metadata only, and key-shaped strings in provider errors are redacted before they are logged.
+- `/usage` and the dashboard need the admin key from `.env`; an app key gets 403 at `/usage` and can't sign in. The dashboard's audit log records who changed what, never a key. Alerts and reports carry metadata only, and key-shaped strings in provider errors are redacted before they are logged.
 - Paid use needs per-app permission and stays under a monthly cap, and each provider's own dashboard has a spending limit as a second safety net.
 
 ## License

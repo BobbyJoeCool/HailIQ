@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.1.0 (unreleased)
+
+### Added
+- Admin dashboard at `/admin`, served by HailIQ (Jinja templates, no JavaScript), signed in
+  with `HAILIQ_ADMIN_KEY`:
+  - **Provider keys:** set or not set, last 4 characters, when changed, which aliases use it.
+    A pasted key is test-called with the provider (a free model-list or key-info call; for
+    NVIDIA a one-token chat call) and saved only if accepted. Remove a key to skip a provider.
+  - **Apps:** add (key shown once), new key, enable or disable, default mode and privacy,
+    minimum privacy, paid use. Applies at once, no SIGHUP needed.
+  - **Usage:** the `/usage` report by period, with spend against the cap and the share of
+    requests answered by free models.
+  - **Overview** with an audit log of sign-ins and changes (never a key value).
+  - An app icon and web app manifest, so the dashboard can be added to an iPhone home screen
+    or the Mac Dock and opens in its own window. Source image: `assets/hailiq-icon.png`.
+- Provider keys moved from `.env` to `data/provider-keys.json` (mode 600). On first start the
+  keys in `.env` are copied over; after that `.env` keys are ignored, with a warning. SIGHUP
+  reloads the file too.
+- Security for the dashboard: in-memory sessions (1 hour idle, 8 hours max), HttpOnly
+  SameSite=Strict cookie, CSRF token plus same-origin check on every form, sign-in throttling,
+  a strict Content-Security-Policy with no scripts, `no-store` caching.
+- Tests can no longer reach a real provider: an autouse fixture fails any unmocked LiteLLM
+  call or network request.
+
 ## 1.0.0 (unreleased: tagged after the Voyager checks)
 
 ### Added
