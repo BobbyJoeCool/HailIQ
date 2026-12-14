@@ -208,3 +208,14 @@ def test_every_page_links_the_icons(dash):
     page = dash.get("/admin/login").text
     for link in ('rel="icon"', 'rel="apple-touch-icon"', 'rel="manifest"'):
         assert link in page
+
+
+def test_login_form_gives_password_managers_a_user_name(dash):
+    page = dash.get("/admin/login").text
+    assert 'autocomplete="username"' in page and 'value="admin"' in page
+    assert 'autocomplete="current-password"' in page
+    # The browser sends it along; the server ignores it.
+    r = dash.post("/admin/login", content=f"username=admin&admin_key={ADMIN_KEY}", headers=SAME)
+    assert r.status_code == 303
+    r = dash.post("/admin/login", content=f"username=someone&admin_key={ADMIN_KEY}", headers=SAME)
+    assert r.status_code == 303

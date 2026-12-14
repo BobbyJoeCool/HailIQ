@@ -79,3 +79,4 @@ select { padding: .45rem .5rem; font: inherit; border: 1px solid var(--line); bo
 .status-good { color: var(--good); }
 .status-warning { color: var(--warn); }
 .status-critical { color: var(--bad); font-weight: 600; }
+input[readonly] { color: var(--muted); }
