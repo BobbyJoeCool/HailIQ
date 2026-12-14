@@ -10,9 +10,9 @@ HailIQ is a small self-hosted service that every one of my apps calls for AI ins
 | --- | --- |
 | **Implemented** | Chat endpoint with streaming; model aliases from `config/models.yaml`; fallback with per-model cooldowns; cost modes (`free`, `free-first`, `paid`) with a monthly cap; privacy levels (`open`, `no-train`); per-app keys and defaults; `GET /v1/models`; a SQLite log of every request and attempt (no content); config reload on SIGHUP; tool calling for agent apps (requests that send `tools` go only to models tagged `tools: true`, and an `agent` alias); the `hailiq-new-key` and `hailiq-check-models` commands (`--tools` checks which models can call tools); a private Docker network for app containers on the same host. All of this runs on Voyager. |
 | **Tested** | 95 pytest tests with providers mocked (real LiteLLM response objects), covering fallback order, cooldowns, every mode, the cap, the privacy filter, tool routing, streaming, and the OpenAI Python SDK in both normal and streaming use, tool calls included. On Voyager, `hailiq-check-models` reached models at Groq, Cerebras, Gemini, OpenRouter, NVIDIA and OpenAI; with a missing model first in `fast` a real request still answered from the next model; 13 models passed the tool-call check, and every `agent` model accepted tool conversations started by every other one, so fallback can switch provider partway through an agent's turn. |
-| **Planned** | 3. Transcription endpoint, then ScribeIQ and Voicewright updated to use it. 4. Usage report, a fuller health check, alerts and backups. |
+| **Planned** | v1.0: usage report, a fuller health check, alerts, backups, and a weekly check that finds retired and new models. v1.1: an admin dashboard for provider keys, apps and usage. Later: transcription and speech endpoints, then my apps connected to HailIQ. |
 
-There is no web UI planned. HailIQ is an API that other apps use.
+HailIQ is an API that other apps use. A small admin dashboard (provider keys, apps, usage) is planned for v1.1; until then it is managed from the command line.
 
 ## Why
 
