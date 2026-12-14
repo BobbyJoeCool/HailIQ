@@ -12,7 +12,6 @@ PROVIDER_KEY_FIELDS = {
     "groq": "groq_api_key",
     "gemini": "gemini_api_key",
     "cerebras": "cerebras_api_key",
-    "mistral": "mistral_api_key",
     "nvidia_nim": "nvidia_nim_api_key",
     "openai": "openai_api_key",
     "elevenlabs": "elevenlabs_api_key",
@@ -26,7 +25,6 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr | None = None
     gemini_api_key: SecretStr | None = None
     cerebras_api_key: SecretStr | None = None
-    mistral_api_key: SecretStr | None = None
     nvidia_nim_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     elevenlabs_api_key: SecretStr | None = None

@@ -20,7 +20,6 @@ providers:
   openai:     { data: no-train }    # API data is not used for training by default
   cerebras:   { data: may-train }
   gemini:     { data: may-train }   # free tier may be used to improve Google products
-  mistral:    { data: may-train }   # free Experiment plan
   nvidia_nim: { data: may-train }
   openrouter: { data: may-train }   # :free models are served by many hosts; some log prompts
 
@@ -32,7 +31,6 @@ aliases:
     - { model: groq/qwen/qwen3.8-27b,                    tier: free, tools: true }
     - { model: gemini/gemini-3.5-flash-lite,             tier: free, tools: true }
     - { model: openrouter/google/gemma-4-31b-it:free,    tier: free }
-    - { model: mistral/mistral-small-latest,             tier: free }
     - { model: openai/gpt-mini-latest,                   tier: paid, tools: true }
 
   smart:
@@ -41,7 +39,6 @@ aliases:
     - { model: gemini/gemini-3.5-flash,                  tier: free, tools: true }
     - { model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, tier: free, tools: true }
     - { model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b,      tier: free, tools: true }
-    - { model: mistral/mistral-medium-latest,            tier: free }
     - { model: openai/gpt-sol-latest,                    tier: paid, tools: true }
 
   cheap:

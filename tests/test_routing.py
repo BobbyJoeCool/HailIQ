@@ -136,7 +136,7 @@ def test_auth_failure_cools_down_whole_provider(client, provider, clock):
 
 
 def forbidden(model: str) -> litellm.PermissionDeniedError:
-    """A 403 like Mistral's tier_not_allowed: the key is fine, this model is not on its plan."""
+    """A 403 like tier_not_allowed: the key is fine, this model is not on its plan."""
     response = httpx.Response(403, request=httpx.Request("POST", "https://provider.test"))
     return err(litellm.PermissionDeniedError, model, response=response)
 

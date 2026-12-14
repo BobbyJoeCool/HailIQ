@@ -78,8 +78,8 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
         return fail(
             "timeout", True, "model", 504, "provider_timeout", f"{who} did not answer in time."
         )
-    # 403: the key is valid but may not use this model (Mistral's free plan refuses
-    # mistral-large with tier_not_allowed). Other models from the provider may still answer,
+    # 403: the key is valid but may not use this model (a plan that leaves some models out,
+    # like a tier_not_allowed error). Other models from the provider may still answer,
     # so cool down only this one. A 401 means the key itself is bad: see below.
     if isinstance(exc, litellm.PermissionDeniedError):
         log.error(

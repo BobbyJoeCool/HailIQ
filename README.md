@@ -39,7 +39,7 @@ flowchart LR
     end
     GW --> P1[OpenRouter]
     GW --> P2[Groq]
-    GW --> P3[Gemini · Cerebras · Mistral · NVIDIA]
+    GW --> P3[Gemini · Cerebras · NVIDIA]
     GW --> P4[OpenAI · ElevenLabs<br/>paid only]
 ```
 
