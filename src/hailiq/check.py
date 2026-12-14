@@ -2,46 +2,109 @@
 
 Run it on Voyager after editing models.yaml: docker compose exec hailiq hailiq-check-models
 Paid models are skipped unless you pass --include-paid (they cost a fraction of a cent each).
+With --tools, each model must call a test tool instead; use the result to set `tools: true`.
 """
 
 import argparse
 import asyncio
+import json
 import time
+from typing import Any
 
 from . import providers
-from .catalog import load_catalog
+from .catalog import ModelEntry, load_catalog
 from .config import get_settings
 
 PROBE = [{"role": "user", "content": "Reply with the single word OK."}]
 
+TOOL_PROBE = [{"role": "user", "content": "What is the weather in Paris right now?"}]
+TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string", "description": "City name"}},
+            "required": ["city"],
+        },
+    },
+}
+TOOL_PARAMS = {"tools": [TOOL], "tool_choice": "required", "max_tokens": 1000}
 
-async def _check(entry, settings, timeout_s):
+
+def judge_tool_reply(reply: Any) -> str:
+    """'ok' if the reply calls get_weather with JSON arguments that name a city, else why not."""
+    try:
+        calls = reply.choices[0].message.tool_calls
+    except (AttributeError, IndexError):
+        return "FAIL no_tool_call: reply has no message"
+    if not calls:
+        return "FAIL no_tool_call: answered in text instead of calling the tool"
+    function = calls[0].function
+    if function.name != TOOL["function"]["name"]:
+        return f"FAIL wrong_tool: called {function.name!r}"
+    try:
+        args = json.loads(function.arguments or "")
+    except (TypeError, ValueError):
+        return f"FAIL bad_arguments: not JSON: {str(function.arguments)[:60]!r}"
+    if not isinstance(args, dict) or not isinstance(args.get("city"), str):
+        return f"FAIL bad_arguments: no city: {str(function.arguments)[:60]!r}"
+    return "ok"
+
+
+async def _check(entry: ModelEntry, settings, timeout_s: float, tools: bool = False):
     key = settings.key_for(entry.provider)
     if not key:
         return "no key in .env", 0
+    messages, params = (TOOL_PROBE, TOOL_PARAMS) if tools else (PROBE, {"max_tokens": 200})
     t0 = time.monotonic()
     try:
-        await providers.complete(entry, PROBE, {"max_tokens": 200}, key, timeout_s)
+        reply = await providers.complete(entry, messages, params, key, timeout_s)
     except Exception as exc:  # noqa: BLE001
         failure = providers.classify(exc, entry)
         return f"FAIL {failure.outcome}: {failure.reason}", int((time.monotonic() - t0) * 1000)
-    return "ok", int((time.monotonic() - t0) * 1000)
+    ms = int((time.monotonic() - t0) * 1000)
+    return (judge_tool_reply(reply) if tools else "ok"), ms
 
 
-async def _main(include_paid: bool, alias: str | None) -> int:
+def tag_advice(entries: list[ModelEntry], results: list[str]) -> list[str]:
+    """Lines saying which `tools: true` tags to add or remove in models.yaml."""
+    passed = [e.model for e, r in zip(entries, results, strict=True) if r == "ok"]
+    add = [e.model for e, r in zip(entries, results, strict=True) if r == "ok" and not e.tools]
+    remove = [e.model for e, r in zip(entries, results, strict=True) if r != "ok" and e.tools]
+    lines = []
+    if add:
+        lines.append("Passed but not tagged; add `tools: true`:")
+        lines += [f"  {m}" for m in add]
+    if remove:
+        lines.append("Tagged `tools: true` but failed; check it, or remove the tag:")
+        lines += [f"  {m}" for m in remove]
+    if not lines:
+        lines.append(f"Tags match the results ({len(passed)} passed).")
+    return lines
+
+
+async def _main(include_paid: bool, alias: str | None, tools: bool = False) -> int:
     settings = get_settings()
     catalog = load_catalog(settings.models_file)
     entries = list(dict.fromkeys(catalog.aliases[alias])) if alias else catalog.models()
     entries = [e for e in entries if include_paid or e.tier == "free"]
-    results = await asyncio.gather(
-        *(_check(e, settings, min(catalog.request_timeout_seconds, 30)) for e in entries)
-    )
+    timeout_s = min(catalog.request_timeout_seconds, 30)
+    timed = await asyncio.gather(*(_check(e, settings, timeout_s, tools) for e in entries))
+    results = [r for r, _ in timed]
     width = max(len(e.model) for e in entries)
     failures = 0
-    for entry, (result, ms) in zip(entries, results, strict=True):
+    for entry, (result, ms) in zip(entries, timed, strict=True):
         failures += not result.startswith("ok")
-        print(f"{entry.model:<{width}}  {entry.tier:<4}  {entry.data:<9}  {ms:>6} ms  {result}")
-    print(f"\n{len(entries) - failures}/{len(entries)} models answered.")
+        tag = (" tools" if entry.tools else "      ") if tools else ""
+        print(
+            f"{entry.model:<{width}}  {entry.tier:<4}  {entry.data:<9}{tag}  {ms:>6} ms  {result}"
+        )
+    verb = "called the tool" if tools else "answered"
+    print(f"\n{len(entries) - failures}/{len(entries)} models {verb}.")
+    if tools:
+        print("\n".join(tag_advice(entries, results)))
     return 1 if failures else 0
 
 
@@ -49,8 +112,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--include-paid", action="store_true", help="also probe paid models")
     parser.add_argument("--alias", help="only check the models behind one alias")
+    parser.add_argument(
+        "--tools", action="store_true", help="check that each model can call a tool"
+    )
     args = parser.parse_args(argv)
-    return asyncio.run(_main(args.include_paid, args.alias))
+    return asyncio.run(_main(args.include_paid, args.alias, args.tools))
 
 
 if __name__ == "__main__":
