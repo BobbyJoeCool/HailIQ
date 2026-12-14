@@ -1,0 +1,27 @@
+{% extends "admin/base.html" %}
+{% block title %}Overview{% endblock %}
+{% block main %}
+<h1>Overview</h1>
+<dl class="tiles">
+  <div><dt>Apps enabled</dt><dd>{{ apps_enabled }} <span class="muted">of {{ apps_total }}</span></dd></div>
+  <div><dt>Provider keys set</dt><dd>{{ keys_set }} <span class="muted">of {{ keys_total }}</span></dd></div>
+  <div><dt>Aliases</dt><dd>{{ aliases }}</dd></div>
+</dl>
+
+<h2>Recent activity</h2>
+{% if audit %}
+<table>
+  <thead><tr><th>When (UTC)</th><th>Action</th><th>On</th><th>Result</th><th>From</th></tr></thead>
+  <tbody>
+  {% for row in audit %}
+    <tr>
+      <td>{{ row.ts }}</td><td>{{ row.action }}</td><td>{{ row.target or "" }}</td>
+      <td class="outcome-{{ row.outcome }}">{{ row.outcome }}</td><td>{{ row.client or "" }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">Nothing yet.</p>
+{% endif %}
+{% endblock %}

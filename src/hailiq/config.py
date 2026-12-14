@@ -1,9 +1,12 @@
 """Settings read from the environment (.env on Voyager)."""
 
+from __future__ import annotations
+
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from pydantic import SecretStr, field_validator
+from pydantic import PrivateAttr, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # LiteLLM provider prefix -> Settings field holding that provider's key
@@ -28,7 +31,27 @@ PROVIDER_MODEL_LISTS = {
     "openai": "https://api.openai.com/v1/models",
 }
 
+# Where the dashboard test-calls a pasted key before saving it. A GET that needs a valid key
+# and costs nothing: OpenRouter's and NVIDIA's model lists answer without one, so OpenRouter
+# uses its key-info endpoint instead.
+PROVIDER_KEY_CHECKS = {
+    "openrouter": "https://openrouter.ai/api/v1/key",
+    "groq": PROVIDER_MODEL_LISTS["groq"],
+    "gemini": PROVIDER_MODEL_LISTS["gemini"],
+    "cerebras": PROVIDER_MODEL_LISTS["cerebras"],
+    "openai": PROVIDER_MODEL_LISTS["openai"],
+    "elevenlabs": "https://api.elevenlabs.io/v1/models",
+}
+# NVIDIA checks the request body before the key, so its key is tested with a one-token chat
+# call to a model from models.yaml (one free request).
+PROVIDER_KEY_CHECK_CHAT = {
+    "nvidia_nim": "https://integrate.api.nvidia.com/v1/chat/completions",
+}
+
 ADMIN_KEY_MIN_LENGTH = 24
+
+if TYPE_CHECKING:
+    from .keystore import KeyStore
 
 
 class Settings(BaseSettings):
@@ -58,6 +81,9 @@ class Settings(BaseSettings):
     hailiq_ntfy_url: str | None = None
     hailiq_ntfy_token: SecretStr | None = None
 
+    # Provider keys come from here once attached (data/provider-keys.json); see keystore.py.
+    _keystore: Any = PrivateAttr(default=None)
+
     @field_validator("hailiq_admin_key")
     @classmethod
     def _admin_key_long_enough(cls, value: SecretStr | None) -> SecretStr | None:
@@ -82,7 +108,29 @@ class Settings(BaseSettings):
     def models_file(self) -> Path:
         return self.hailiq_config_dir / "models.yaml"
 
+    @property
+    def keys_file(self) -> Path:
+        return self.data_dir / "provider-keys.json"
+
+    @property
+    def keystore(self) -> KeyStore | None:
+        return self._keystore
+
+    def attach_keystore(self) -> KeyStore:
+        """Read provider keys from data/provider-keys.json from now on (created from .env
+        the first time). The server and the CLIs that call providers do this at start."""
+        from .keystore import KeyStore
+
+        if self._keystore is None:
+            self._keystore = KeyStore.open(self.keys_file, self)
+        return self._keystore
+
     def key_for(self, provider: str) -> str | None:
+        if self._keystore is not None:
+            return self._keystore.get(provider)
+        return self.env_key_for(provider)
+
+    def env_key_for(self, provider: str) -> str | None:
         field = PROVIDER_KEY_FIELDS.get(provider)
         secret = getattr(self, field, None) if field else None
         value = secret.get_secret_value().strip() if secret else ""

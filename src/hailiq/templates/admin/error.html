@@ -1,0 +1,9 @@
+{% extends "admin/base.html" %}
+{% block title %}Not done{% endblock %}
+{% block main %}
+<section class="narrow">
+  <h1>That didn't go through</h1>
+  <p class="error" role="alert">{{ message }}</p>
+  <p><a href="/admin">Back to the dashboard</a></p>
+</section>
+{% endblock %}

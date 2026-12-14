@@ -1,0 +1,9 @@
+{% extends "admin/base.html" %}
+{% block title %}Dashboard off{% endblock %}
+{% block main %}
+<section class="narrow">
+  <h1>Dashboard is off</h1>
+  <p>No admin key is set. Make one with <code>hailiq-new-key --admin</code>, put it in
+  <code>.env</code> as <code>HAILIQ_ADMIN_KEY</code>, and restart HailIQ.</p>
+</section>
+{% endblock %}

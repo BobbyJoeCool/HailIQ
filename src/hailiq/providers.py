@@ -118,7 +118,7 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
             f"The gateway's {who} key may not use {entry.model}.",
         )
     if isinstance(exc, litellm.AuthenticationError) or http == 401:
-        log.error("Gateway key for %s was rejected: check .env", who)
+        log.error("Gateway key for %s was rejected: replace it on the dashboard", who)
         return fail(
             "auth_failed",
             True,

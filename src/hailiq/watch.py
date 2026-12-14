@@ -33,6 +33,7 @@ import yaml
 from . import check
 from .catalog import Catalog, ModelEntry, load_catalog
 from .config import PROVIDER_MODEL_LISTS, Settings, get_settings
+from .keystore import KeyStoreError
 from .notify import notify
 
 MAX_PROBES = 12  # new or suggested models probed per run, to stay inside free limits
@@ -463,7 +464,13 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.parse_args(argv)
-    return asyncio.run(_main(get_settings()))
+    settings = get_settings()
+    try:
+        settings.attach_keystore()
+    except KeyStoreError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    return asyncio.run(_main(settings))
 
 
 if __name__ == "__main__":

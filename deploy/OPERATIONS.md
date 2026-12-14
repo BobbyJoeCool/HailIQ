@@ -5,7 +5,7 @@ runs inside the HailIQ image, so the host needs only Docker and cron.
 
 ## One-time setup
 
-1. **Admin key** (for `/usage` and the spend alert):
+1. **Admin key** (for `/usage`, the dashboard and the spend alert):
    ```bash
    docker compose exec hailiq hailiq-new-key --admin
    ```
@@ -24,6 +24,32 @@ runs inside the HailIQ image, so the host needs only Docker and cron.
 
 4. **Off-machine backups.** On the Mac, install [`com.hailiq.pull-backups.plist`](com.hailiq.pull-backups.plist)
    (instructions inside). It copies `data/backups/` to `~/Backups/HailIQ/` every morning.
+
+## The dashboard (v1.1)
+
+Open `http://<Voyager's Tailscale IP>:8080/admin` from a device on the tailnet and sign in
+with the admin key. It manages provider keys and apps and shows usage; the README lists what
+each page does.
+
+**Upgrading from 1.0.** The first start of 1.1 copies the provider keys from `.env` into
+`data/provider-keys.json` (mode 600, owned by uid 10001) and logs which providers it copied:
+
+```bash
+docker compose up -d --build && docker compose logs hailiq | grep -i "provider key"
+```
+
+From then on the file is the only source. A key still in `.env` that differs from the file is
+ignored and named in a warning at start, so delete the provider keys from `.env` once you've
+checked the dashboard shows them as set. To change a key by hand instead of on the dashboard,
+edit the file as uid 10001 and `docker compose kill -s HUP hailiq`; a malformed file is refused
+and the running keys are kept.
+
+**Not backed up.** `hailiq-backup` copies only the request log, so provider keys never leave
+Voyager. If the disk is lost, paste the keys again from each provider's console.
+
+**Locked out?** Five failed sign-ins from one address lock it out for 15 minutes (20 from
+anywhere lock everyone out). Wait, or `docker compose restart hailiq`, which also signs out
+every session. The audit log on the overview page shows each sign-in and change.
 
 ## The jobs
 
@@ -71,10 +97,11 @@ machine's `data/backups/` first.
 
 ## Trust boundaries
 
-- `/usage` and `/v1` share one listener. The admin key is separate and checked in constant
+- `/usage`, `/admin` and `/v1` share one listener. The admin key is separate and checked in constant
   time, but anything that can reach port 8080 (the tailnet, and containers on `hailiq-apps`)
   can try it. Keep the tailnet ACLs to your own devices, and only put app containers you
-  trust on `hailiq-apps`.
+  trust on `hailiq-apps`. Sign-in is throttled, and a signed-in session can change provider
+  keys and apps, so sign out on shared devices.
 - The scheduled jobs run from the same image with the same `.env` (provider keys included).
   They only need the admin key and the ntfy settings; that wider access is accepted for a
   single-owner server. Traffic on the compose networks is plain HTTP inside Docker's bridge.

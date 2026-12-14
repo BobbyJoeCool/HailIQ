@@ -25,6 +25,9 @@ class Cooldowns:
             return False
         return True
 
+    def clear(self, key: str) -> None:
+        self._until.pop(key, None)
+
     def active(self) -> dict[str, float]:
         """Keys still cooling down, with seconds remaining."""
         now = self._clock()

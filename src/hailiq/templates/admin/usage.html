@@ -1,0 +1,88 @@
+{% extends "admin/base.html" %}
+{% block title %}Usage{% endblock %}
+{% block main %}
+<h1>Usage</h1>
+<form method="get" action="/admin/usage" class="filters">
+  <label for="range">Period</label>
+  <select id="range" name="range">
+    {% for key, label in ranges.items() %}<option value="{{ key }}"{% if key == range %} selected{% endif %}>{{ label }}</option>{% endfor %}
+  </select>
+  <button type="submit">Show</button>
+  <span class="muted small">{{ r.since }} to {{ r.until }} (UTC)</span>
+</form>
+
+<h2>Paid spend this month</h2>
+{% if r.month.cap_usd %}
+<div class="meter-block">
+  <svg class="meter" width="100%" height="10" role="meter" aria-valuemin="0"
+       aria-valuemax="{{ r.month.cap_usd }}" aria-valuenow="{{ r.month.spend_usd }}"
+       aria-label="Paid spend against the monthly cap">
+    <rect class="meter-track" width="100%" height="10" rx="5"></rect>
+    {% if meter_pct > 0 %}<rect class="meter-{{ cap_state[0] }}" width="{{ [meter_pct, 1]|max }}%" height="10" rx="5"></rect>{% endif %}
+  </svg>
+  <p><strong>${{ "%.4f"|format(r.month.spend_usd) }}</strong> of ${{ "%.2f"|format(r.month.cap_usd) }}
+    ({{ r.month.percent_of_cap }}%) · <span class="status-{{ cap_state[0] }}">{{ cap_state[1] }}</span>
+    {% if r.month.reserved_usd %}<span class="muted"> · ${{ "%.4f"|format(r.month.reserved_usd) }} reserved by calls in flight</span>{% endif %}
+  </p>
+</div>
+{% else %}
+<p class="muted">No monthly cap is set, so paid models are never used.</p>
+{% endif %}
+
+<dl class="tiles">
+  <div><dt>Requests</dt><dd>{{ r.totals.requests }}</dd></div>
+  <div><dt>Succeeded</dt><dd>{% if success_pct is not none %}{{ success_pct }}%{% else %}–{% endif %}</dd></div>
+  <div><dt>Answered by free models</dt><dd>{% if free_pct is not none %}{{ free_pct }}%{% else %}–{% endif %}</dd></div>
+  <div><dt>Tokens in / out</dt><dd class="small-num">{{ "{:,}".format(r.totals.prompt_tokens) }} / {{ "{:,}".format(r.totals.completion_tokens) }}</dd></div>
+  <div><dt>Cost in period</dt><dd>${{ "%.4f"|format(r.totals.cost_usd) }}</dd></div>
+</dl>
+
+<h2>By app</h2>
+{% if r.by_app %}
+<table>
+  <thead><tr><th>App</th><th class="num">Requests</th><th class="num">OK</th><th class="num">Errors</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Cost</th></tr></thead>
+  <tbody>{% for row in r.by_app %}
+    <tr><td>{{ row.app }}</td><td class="num">{{ row.requests }}</td><td class="num">{{ row.ok }}</td><td class="num">{{ row.errors }}</td>
+      <td class="num">{{ "{:,}".format(row.prompt_tokens) }}</td><td class="num">{{ "{:,}".format(row.completion_tokens) }}</td><td class="num">${{ "%.4f"|format(row.cost_usd) }}</td></tr>
+  {% endfor %}</tbody>
+</table>
+{% else %}<p class="muted">No requests in this period.</p>{% endif %}
+
+<h2>By model</h2>
+{% if r.by_model %}
+<table>
+  <thead><tr><th>Model</th><th>Tier</th><th class="num">Requests</th><th class="num">Avg latency</th><th class="num">Tokens out</th><th class="num">Cost</th></tr></thead>
+  <tbody>{% for row in r.by_model %}
+    <tr><td><code>{{ row.model }}</code></td><td>{{ row.tier }}</td><td class="num">{{ row.requests }}</td>
+      <td class="num">{{ "{:,}".format(row.avg_latency_ms or 0) }} ms</td><td class="num">{{ "{:,}".format(row.completion_tokens) }}</td><td class="num">${{ "%.4f"|format(row.cost_usd) }}</td></tr>
+  {% endfor %}</tbody>
+</table>
+{% else %}<p class="muted">No model answered in this period.</p>{% endif %}
+
+<h2>Free tiers running out</h2>
+<p class="muted small">Attempts a provider turned away as busy or out of quota (429) or that timed out. HailIQ fell back to the next model each time.</p>
+{% if r.exhausted %}
+<table>
+  <thead><tr><th>Model</th><th class="num">Times</th></tr></thead>
+  <tbody>{% for row in r.exhausted %}<tr><td><code>{{ row.model }}</code></td><td class="num">{{ row.count }}</td></tr>{% endfor %}</tbody>
+</table>
+{% else %}<p class="muted">None in this period.</p>{% endif %}
+
+<h2>Errors returned to apps</h2>
+{% if r.errors %}
+<table>
+  <thead><tr><th>Code</th><th class="num">Count</th></tr></thead>
+  <tbody>{% for row in r.errors %}<tr><td><code>{{ row.code or "unknown" }}</code></td><td class="num">{{ row.count }}</td></tr>{% endfor %}</tbody>
+</table>
+{% else %}<p class="muted">None in this period.</p>{% endif %}
+
+<details>
+  <summary>Every failed attempt</summary>
+  {% if r.failed_attempts %}
+  <table>
+    <thead><tr><th>Model</th><th>Outcome</th><th class="num">Count</th></tr></thead>
+    <tbody>{% for row in r.failed_attempts %}<tr><td><code>{{ row.model }}</code></td><td>{{ row.outcome }}</td><td class="num">{{ row.count }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% else %}<p class="muted">None in this period.</p>{% endif %}
+</details>
+{% endblock %}

@@ -1,3 +1,4 @@
+import httpx
 import litellm
 import pytest
 from fastapi.testclient import TestClient
@@ -129,9 +130,32 @@ class Provider:
         )
 
 
+_REAL_ACOMPLETION = litellm.acompletion
+
+
+@pytest.fixture(autouse=True)
+def no_real_providers(monkeypatch):
+    """Tests never call real providers. A test that reaches LiteLLM or the network without
+    the `provider` fixture (or a mock transport) fails here instead of calling out."""
+
+    async def refuse_litellm(**kwargs):
+        raise AssertionError(
+            f"test called a real provider ({kwargs.get('model')}); use the `provider` fixture"
+        )
+
+    async def refuse_network(self, request):
+        raise AssertionError(f"test tried to reach {request.url.host}; use a mock transport")
+
+    monkeypatch.setattr(litellm, "acompletion", refuse_litellm)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", refuse_network)
+    monkeypatch.setattr(
+        httpx.HTTPTransport, "handle_request", lambda self, request: refuse_network(self, request)
+    )
+
+
 @pytest.fixture
 def provider(monkeypatch):
-    fake = Provider(litellm.acompletion)
+    fake = Provider(_REAL_ACOMPLETION)
     monkeypatch.setattr(litellm, "acompletion", fake)
     return fake
 
