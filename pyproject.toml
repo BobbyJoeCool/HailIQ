@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.160",
+    "httpx>=0.28",
     "uvicorn[standard]>=0.50",
     "litellm>=1.112,!=1.107.0",
     "pydantic-settings>=2.10",
@@ -15,6 +16,9 @@ dependencies = [
 [project.scripts]
 hailiq-new-key = "hailiq.keys:main"
 hailiq-check-models = "hailiq.check:main"
+hailiq-watch-models = "hailiq.watch:main"
+hailiq-alert = "hailiq.alert:main"
+hailiq-backup = "hailiq.backup:main"
 
 [dependency-groups]
 dev = [

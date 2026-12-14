@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .errors import GatewayError
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS requests (
   id                INTEGER PRIMARY KEY,
@@ -33,11 +35,35 @@ CREATE TABLE IF NOT EXISTS attempts (
   latency_ms  INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
+CREATE TABLE IF NOT EXISTS health_check (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  ts TEXT NOT NULL
+);
 """
+
+# Attempt outcomes that mean a model was busy or out of free quota (429s land in rate_limited;
+# skipped_cooldown counts the requests that skipped it afterwards).
+EXHAUSTED = ("rate_limited", "timeout", "skipped_cooldown")
 
 
 def now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_since(value: str) -> str:
+    """'2026-12-01' or an ISO time ('2026-12-01T08:00:00Z', with any offset) -> stored UTC form."""
+    try:
+        when = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise GatewayError(
+            400,
+            "since must be a date (2026-12-01) or an ISO time (2026-12-01T08:00:00Z).",
+            "invalid_request_error",
+            "invalid_since",
+        ) from None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def month_start_iso(now: datetime | None = None) -> str:
@@ -126,3 +152,80 @@ class Ledger:
 
     async def month_spend(self, now: datetime | None = None) -> float:
         return await asyncio.to_thread(self._month_spend, month_start_iso(now))
+
+    def _writable(self) -> bool:
+        with self._connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO health_check (id, ts) VALUES (1, ?)", (now_iso(),))
+        return True
+
+    async def writable(self) -> bool:
+        """True if the log can be written (one tiny row is overwritten each time)."""
+        try:
+            return await asyncio.to_thread(self._writable)
+        except sqlite3.Error:
+            return False
+
+    def _usage(self, since: str) -> dict:
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+
+            def rows(sql: str, *args) -> list[dict]:
+                return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+            sums = (
+                "COUNT(*) AS requests,"
+                " SUM(status = 'ok') AS ok,"
+                " SUM(status != 'ok') AS errors,"
+                " COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,"
+                " COALESCE(SUM(completion_tokens), 0) AS completion_tokens,"
+                " ROUND(COALESCE(SUM(cost_usd), 0), 6) AS cost_usd"
+            )
+            totals = rows(f"SELECT {sums} FROM requests WHERE ts >= ?", since)[0]  # noqa: S608
+            totals = {k: v or 0 for k, v in totals.items()}
+            by_app = rows(
+                f"SELECT app, {sums} FROM requests WHERE ts >= ?"  # noqa: S608
+                " GROUP BY app ORDER BY requests DESC, app",
+                since,
+            )
+            by_model = rows(
+                "SELECT model_used AS model, COUNT(*) AS requests,"
+                " COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,"
+                " COALESCE(SUM(completion_tokens), 0) AS completion_tokens,"
+                " ROUND(COALESCE(SUM(cost_usd), 0), 6) AS cost_usd,"
+                " CAST(AVG(latency_ms) AS INTEGER) AS avg_latency_ms"
+                " FROM requests WHERE ts >= ? AND status = 'ok'"
+                " GROUP BY model_used ORDER BY requests DESC, model_used",
+                since,
+            )
+            errors = rows(
+                "SELECT error AS code, COUNT(*) AS count FROM requests"
+                " WHERE ts >= ? AND status != 'ok'"
+                " GROUP BY error ORDER BY count DESC, error",
+                since,
+            )
+            failed_attempts = rows(
+                "SELECT a.model, a.outcome, COUNT(*) AS count"
+                " FROM attempts a JOIN requests r ON r.id = a.request_id"
+                " WHERE r.ts >= ? AND a.outcome != 'ok'"
+                " GROUP BY a.model, a.outcome ORDER BY count DESC, a.model, a.outcome",
+                since,
+            )
+        exhausted: dict[str, int] = {}
+        for row in failed_attempts:
+            if row["outcome"] in EXHAUSTED:
+                exhausted[row["model"]] = exhausted.get(row["model"], 0) + row["count"]
+        return {
+            "totals": totals,
+            "by_app": by_app,
+            "by_model": by_model,
+            "errors": errors,
+            "failed_attempts": failed_attempts,
+            "exhausted": [
+                {"model": m, "count": n}
+                for m, n in sorted(exhausted.items(), key=lambda kv: (-kv[1], kv[0]))
+            ],
+        }
+
+    async def usage(self, since: str) -> dict:
+        """Metadata totals since an ISO time (UTC, 'YYYY-MM-DDTHH:MM:SSZ'). Never content."""
+        return await asyncio.to_thread(self._usage, since)

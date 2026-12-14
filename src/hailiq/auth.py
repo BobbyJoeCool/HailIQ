@@ -1,4 +1,6 @@
-"""App-key check: every /v1 request needs `Authorization: Bearer <app key>`."""
+"""Key checks: /v1 needs an app key; /usage needs the admin key from .env."""
+
+import hmac
 
 from fastapi import Request
 
@@ -8,19 +10,24 @@ from .errors import GatewayError
 _UNAUTHORIZED = {"WWW-Authenticate": "Bearer"}
 
 
-def require_app(request: Request) -> App:
+def _bearer(request: Request, what: str) -> str:
     header = request.headers.get("authorization", "")
     scheme, _, key = header.partition(" ")
     if scheme.lower() != "bearer" or not key.strip():
         raise GatewayError(
             401,
-            "Missing app key. Send 'Authorization: Bearer <app key>'.",
+            f"Missing {what}. Send 'Authorization: Bearer <{what}>'.",
             "authentication_error",
             "missing_api_key",
             _UNAUTHORIZED,
         )
+    return key.strip()
+
+
+def require_app(request: Request) -> App:
+    key = _bearer(request, "app key")
     registry: AppRegistry = request.app.state.registry
-    app = registry.find(key.strip())
+    app = registry.find(key)
     if app is None:
         raise GatewayError(
             401, "Invalid app key.", "authentication_error", "invalid_api_key", _UNAUTHORIZED
@@ -34,3 +41,29 @@ def require_app(request: Request) -> App:
         )
     request.state.app_name = app.name
     return app
+
+
+def require_admin(request: Request) -> None:
+    """The admin key reads gateway-wide usage. App keys are refused even when valid."""
+    key = _bearer(request, "admin key")
+    registry: AppRegistry = request.app.state.registry
+    if registry.find(key) is not None:
+        raise GatewayError(
+            403,
+            "App keys cannot read usage. Use the admin key.",
+            "permission_error",
+            "admin_key_required",
+        )
+    admin = request.app.state.settings.hailiq_admin_key
+    if admin is None:
+        raise GatewayError(
+            503,
+            "Usage is turned off: HAILIQ_ADMIN_KEY is not set on the gateway.",
+            "api_error",
+            "admin_key_not_configured",
+        )
+    expected = admin.get_secret_value().strip().encode()
+    if not hmac.compare_digest(key.encode(), expected):
+        raise GatewayError(
+            401, "Invalid admin key.", "authentication_error", "invalid_api_key", _UNAUTHORIZED
+        )

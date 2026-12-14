@@ -1,4 +1,8 @@
-"""`hailiq-new-key <app>`: mint an app key, store only its hash in apps.yaml, print the key once."""
+"""`hailiq-new-key <app>`: mint an app key, store only its hash in apps.yaml, print the key once.
+
+`hailiq-new-key --admin` prints a new admin key for /usage. It is not stored anywhere:
+put it in .env as HAILIQ_ADMIN_KEY and restart HailIQ.
+"""
 
 import argparse
 import re
@@ -16,6 +20,10 @@ _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 
 def new_key() -> str:
     return "hq_" + secrets.token_urlsafe(24)  # 32 random URL-safe characters
+
+
+def new_admin_key() -> str:
+    return "hqa_" + secrets.token_urlsafe(32)  # 43 random URL-safe characters
 
 
 def add_app(path: Path, name: str, rotate: bool = False) -> str:
@@ -41,10 +49,21 @@ def add_app(path: Path, name: str, rotate: bool = False) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("app", help="app name, e.g. localdeviq")
+    parser.add_argument("app", nargs="?", help="app name, e.g. localdeviq")
     parser.add_argument("--rotate", action="store_true", help="replace an existing app's key")
     parser.add_argument("--file", type=Path, help="apps.yaml path (default: from settings)")
+    parser.add_argument(
+        "--admin", action="store_true", help="print a new admin key for /usage (not stored)"
+    )
     args = parser.parse_args(argv)
+    if args.admin:
+        if args.app or args.rotate or args.file:
+            parser.error("--admin takes no app name, --rotate or --file")
+        print(f"Admin key (shown once, stored nowhere):\n\n  {new_admin_key()}\n")
+        print("Put it in .env as HAILIQ_ADMIN_KEY=..., then: docker compose up -d")
+        return 0
+    if not args.app:
+        parser.error("give an app name, or --admin")
     path = args.file or get_settings().apps_file
     try:
         key = add_app(path, args.app, args.rotate)

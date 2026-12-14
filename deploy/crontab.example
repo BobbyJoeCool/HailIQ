@@ -1,0 +1,18 @@
+# HailIQ scheduled jobs for Voyager. Install with: crontab -e, then paste these lines.
+# Assumes the repo is at ~/hailiq and your user can run docker without sudo.
+# Output goes to ~/hailiq-cron.log; alerts go to HAILIQ_NTFY_URL (see .env.example).
+#
+# m  h  dom mon dow  command
+
+# Nightly backup of the request log to data/backups/ (keeps the newest 14).
+15 3 * * *   cd ~/hailiq && docker compose exec -T hailiq hailiq-backup >> ~/hailiq-cron.log 2>&1
+
+# Hourly: alert if HailIQ is down or paid spend is at 80% of the cap. Silent when all is well.
+# Runs in a throwaway container, so it still works when the HailIQ container is not running.
+5 * * * *    cd ~/hailiq && docker compose run --rm --no-deps -T hailiq hailiq-alert --url http://hailiq:8080 >> ~/hailiq-cron.log 2>&1
+
+# Monday 9:00: the same check, but it always sends a summary (proves alerts still arrive).
+0 9 * * 1    cd ~/hailiq && docker compose run --rm --no-deps -T hailiq hailiq-alert --url http://hailiq:8080 --always >> ~/hailiq-cron.log 2>&1
+
+# Monday 9:30: weekly model report in data/reports/ (probes free models; never edits models.yaml).
+30 9 * * 1   cd ~/hailiq && docker compose exec -T hailiq hailiq-watch-models >> ~/hailiq-cron.log 2>&1

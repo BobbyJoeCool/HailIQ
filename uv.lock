@@ -309,6 +309,7 @@ version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "litellm" },
     { name = "pydantic-settings" },
     { name = "pyyaml" },
@@ -325,6 +326,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.160" },
+    { name = "httpx", specifier = ">=0.28" },
     { name = "litellm", specifier = "!=1.107.0,>=1.112" },
     { name = "pydantic-settings", specifier = ">=2.10" },
     { name = "pyyaml", specifier = ">=6.0" },

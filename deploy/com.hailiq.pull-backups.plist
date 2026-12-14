@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Copies HailIQ's nightly backups from Voyager to this Mac, every day at 8:00
+  (or when the Mac next wakes). Needs `ssh voyager` to work without a password prompt.
+  Install:
+    cp deploy/com.hailiq.pull-backups.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hailiq.pull-backups.plist
+  Run once now:  launchctl kickstart gui/$(id -u)/com.hailiq.pull-backups
+  Log:           /tmp/hailiq-pull-backups.log
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.hailiq.pull-backups</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>mkdir -p "$HOME/Backups/HailIQ" &amp;&amp; /usr/bin/rsync -a voyager:hailiq/data/backups/ "$HOME/Backups/HailIQ/"</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>8</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/tmp/hailiq-pull-backups.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/hailiq-pull-backups.log</string>
+</dict>
+</plist>

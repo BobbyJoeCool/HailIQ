@@ -1,0 +1,297 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from hailiq import watch
+from hailiq.catalog import Catalog, ModelEntry
+from hailiq.config import Settings
+from hailiq.watch import Listed, Listing, Probe, compare, parse_listing, render
+
+GROQ = ModelEntry("groq/openai/gpt-oss-120b", "free", "no-train", tools=True)
+CEREBRAS_OLD = ModelEntry("cerebras/llama-3.3-70b", "free", "may-train")
+CEREBRAS = ModelEntry("cerebras/gpt-oss-120b", "free", "may-train", tools=True)
+OR_FREE = ModelEntry("openrouter/google/gemma-4-31b-it:free", "free", "may-train")
+OPENAI = ModelEntry("openai/gpt-mini-latest", "paid", "no-train", tools=True)
+
+CATALOG = Catalog(
+    aliases={
+        "fast": (CEREBRAS_OLD, GROQ, OR_FREE, OPENAI),
+        "smart": (GROQ, CEREBRAS),
+    }
+)
+
+
+def listing(provider, *ids, **listed):
+    lst = Listing(provider)
+    lst.models = {i: Listed(i) for i in ids}
+    lst.models.update(listed)
+    return lst
+
+
+def test_parse_openai_style_list():
+    payload = {"data": [{"id": "qwen-3.8-27b"}, {"id": "gpt-oss-120b"}, {"object": "model"}]}
+    assert set(parse_listing("cerebras", payload)) == {"qwen-3.8-27b", "gpt-oss-120b"}
+
+
+def test_parse_openrouter_reads_price_and_tools():
+    payload = {
+        "data": [
+            {
+                "id": "a/free:free",
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": ["tools", "temperature"],
+            },
+            {"id": "a/paid", "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
+            {"id": "a/odd", "pricing": {"prompt": "-", "completion": "0"}},
+        ]
+    }
+    got = parse_listing("openrouter", payload)
+    assert got["a/free:free"] == Listed("a/free:free", True, True)
+    assert got["a/paid"].free is False and got["a/paid"].tools is None
+    assert got["a/odd"].free is None
+
+
+def test_parse_gemini_keeps_chat_models_only():
+    payload = {
+        "models": [
+            {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/text-embedding-9", "supportedGenerationMethods": ["embedContent"]},
+        ]
+    }
+    assert list(parse_listing("gemini", payload)) == ["gemini-3.5-flash"]
+
+
+def test_fetch_sends_the_key_and_pages_gemini():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if "pageToken" not in request.url.params:
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "models/g1", "supportedGenerationMethods": ["generateContent"]}
+                    ],
+                    "nextPageToken": "p2",
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "models": [{"name": "models/g2", "supportedGenerationMethods": ["generateContent"]}]
+            },
+        )
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            return await watch.fetch_listing("gemini", "gem-key", c)
+
+    result = asyncio.run(go())
+    assert set(result.models) == {"g1", "g2"}
+    assert all(r.headers["x-goog-api-key"] == "gem-key" for r in seen)
+    assert all("key" not in r.url.params for r in seen)  # never in the URL, where logs see it
+
+
+@pytest.mark.parametrize(
+    "response, error",
+    [
+        (httpx.Response(401, json={}), "HTTP 401"),
+        (httpx.Response(200, json={"data": []}), "empty list"),
+    ],
+)
+def test_fetch_failure_is_reported_not_raised(response, error):
+    async def go():
+        transport = httpx.MockTransport(lambda r: response)
+        async with httpx.AsyncClient(transport=transport) as c:
+            return await watch.fetch_listing("groq", "k", c)
+
+    assert asyncio.run(go()).error == error
+
+
+def test_gone_model_gets_same_provider_suggestions():
+    listings = {"cerebras": listing("cerebras", "gpt-oss-120b", "llama-4-70b", "qwen-3.8-27b")}
+    gone, _, _ = compare(CATALOG, listings, previous={})
+    assert len(gone) == 1
+    g = gone[0]
+    assert g.model == "cerebras/llama-3.3-70b" and g.aliases == ["fast"]
+    # Closest name first; gpt-oss-120b is not in `fast`, so it can be suggested too.
+    assert g.suggestions[0] == "cerebras/llama-4-70b"
+    assert set(g.suggestions) == {
+        "cerebras/llama-4-70b",
+        "cerebras/qwen-3.8-27b",
+        "cerebras/gpt-oss-120b",
+    }
+
+
+def test_suggestions_skip_models_already_in_those_aliases():
+    catalog = Catalog(aliases={"smart": (CEREBRAS_OLD, CEREBRAS)})
+    gone, _, _ = compare(catalog, {"cerebras": listing("cerebras", "gpt-oss-120b")}, {})
+    assert gone[0].suggestions == []
+
+
+def test_unreadable_list_never_reports_gone():
+    failed = Listing("cerebras", error="HTTP 500")
+    gone, new, _ = compare(CATALOG, {"cerebras": failed}, {"cerebras": ["x"]})
+    assert gone == [] and new == {}
+
+
+def test_new_is_against_last_week_and_first_run_is_a_baseline():
+    now = {"groq": listing("groq", "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "new/model")}
+    _, new, baseline = compare(CATALOG, now, previous={})
+    assert new == {} and baseline == {"groq": 3}
+    _, new, baseline = compare(CATALOG, now, {"groq": ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]})
+    assert new == {"groq": ["groq/new/model"]} and baseline == {}
+
+
+def test_new_openrouter_models_count_only_when_free():
+    now = {
+        "openrouter": listing(
+            "openrouter",
+            **{
+                "google/gemma-4-31b-it:free": Listed("google/gemma-4-31b-it:free", True),
+                "x/free:free": Listed("x/free:free", True),
+                "x/paid": Listed("x/paid", False),
+            },
+        )
+    }
+    _, new, _ = compare(CATALOG, now, {"openrouter": ["google/gemma-4-31b-it:free"]})
+    assert new == {"openrouter": ["openrouter/x/free:free"]}
+
+
+def test_snapshot_keeps_last_week_for_providers_that_failed():
+    listings = {
+        "groq": listing("groq", "b", "a"),
+        "cerebras": Listing("cerebras", error="HTTP 500"),
+    }
+    snap = watch.snapshot(listings, {"cerebras": ["old"], "groq": ["z"]})
+    assert snap == {"groq": ["a", "b"], "cerebras": ["old"]}
+
+
+def test_guess_tier():
+    assert watch.guess_tier(CATALOG, "openrouter", Listed("x", True)) == "free"
+    assert watch.guess_tier(CATALOG, "openrouter", Listed("x", None)) == "paid"
+    assert watch.guess_tier(CATALOG, "groq", Listed("x")) == "free"
+    assert watch.guess_tier(CATALOG, "openai", Listed("x")) == "paid"
+    assert watch.guess_tier(CATALOG, "mistral", Listed("x")) == "paid"  # unknown: assume paid
+
+
+def test_render_suggests_yaml_that_never_claims_no_train():
+    report = watch.Report(
+        date="2026-12-13",
+        failing=[("cerebras/llama-3.3-70b", "FAIL not_found: model gone")],
+        checked=3,
+        gone=[
+            watch.Gone(
+                "cerebras/llama-3.3-70b",
+                ["fast"],
+                ["cerebras/llama-4-70b", "cerebras/qwen-3.8-27b"],
+            )
+        ],
+        new={"groq": ["groq/new/model"]},
+        baseline={},
+        unchecked={"mistral": "HTTP 401"},
+        probes={
+            "cerebras/llama-4-70b": Probe("FAIL rate_limited: busy", ""),
+            "cerebras/qwen-3.8-27b": Probe("ok", "ok"),
+            "groq/new/model": Probe("ok", "FAIL no_tool_call: answered in text"),
+        },
+        tiers={
+            "cerebras/llama-4-70b": "free",
+            "cerebras/qwen-3.8-27b": "free",
+            "groq/new/model": "free",
+        },
+    )
+    text = render(report)
+    assert "**cerebras/llama-3.3-70b** (in fast)" in text
+    assert "# fast: replace cerebras/llama-3.3-70b (gone)" in text
+    # The suggestion that passed the probe wins over the closer name that failed.
+    assert "- { model: cerebras/qwen-3.8-27b, tier: free, data: may-train, tools: true }" in text
+    assert "- { model: groq/new/model, tier: free, data: may-train }" in text
+    assert "no-train" not in text.split("```yaml")[1]
+    assert "- mistral: HTTP 401" in text
+    assert report.problems
+    assert watch.summary(report).startswith("1 of 3 models failing, 1 gone, 1 new")
+
+
+def test_full_run_finds_a_gone_model_and_probes_only_free_ones(tmp_path, monkeypatch):
+    """Done when: a model removed at a provider shows up as gone, with a suggested replacement."""
+    probed = []
+
+    async def fake_check(entry, settings, timeout_s, tools=False):
+        probed.append((entry.model, tools))
+        if entry.model == "cerebras/llama-3.3-70b":
+            return "FAIL not_found: gone", 5
+        return "ok", 5
+
+    monkeypatch.setattr(watch.check, "_check", fake_check)
+    lists = {
+        "api.cerebras.ai": {"data": [{"id": "gpt-oss-120b"}, {"id": "qwen-3.8-27b"}]},
+        "api.groq.com": {"data": [{"id": "openai/gpt-oss-120b"}]},
+        "openrouter.ai": {
+            "data": [
+                {"id": "google/gemma-4-31b-it:free", "pricing": {"prompt": "0", "completion": "0"}}
+            ]
+        },
+        "api.openai.com": {"data": [{"id": "gpt-mini-latest"}, {"id": "gpt-new-paid"}]},
+    }
+    hits = []
+
+    def handler(request):
+        hits.append(request.url.host)
+        return httpx.Response(200, json=lists[request.url.host])
+
+    settings = Settings(
+        _env_file=None,
+        groq_api_key="g",
+        cerebras_api_key="c",
+        openrouter_api_key="o",
+        openai_api_key="oa",
+        hailiq_config_dir=tmp_path,
+        hailiq_db_path=tmp_path / "hailiq.db",
+    )
+    previous = {"openai": ["gpt-mini-latest"]}
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            return await watch.build_report(CATALOG, settings, previous, c, "2026-12-13")
+
+    report, listings = asyncio.run(go())
+    assert [g.model for g in report.gone] == ["cerebras/llama-3.3-70b"]
+    assert "cerebras/qwen-3.8-27b" in report.gone[0].suggestions
+    assert report.failing == [("cerebras/llama-3.3-70b", "FAIL not_found: gone")]
+    assert report.new == {"openai": ["openai/gpt-new-paid"]}
+    assert report.tiers["openai/gpt-new-paid"] == "paid"
+    assert report.baseline == {"cerebras": 2, "groq": 1, "openrouter": 1}
+    # Paid models (in models.yaml or new) are never probed: probes must not cost money.
+    assert not any(m.startswith("openai/") for m, _ in probed)
+    # Tool-tagged models get the tool probe as well; suggestions always do.
+    assert ("groq/openai/gpt-oss-120b", True) in probed
+    assert ("cerebras/qwen-3.8-27b", True) in probed
+    assert ("openrouter/google/gemma-4-31b-it:free", True) not in probed
+    text = render(report)
+    assert "# fast: replace cerebras/llama-3.3-70b (gone)" in text
+    snap = watch.snapshot(listings, previous)
+    assert snap["openai"] == ["gpt-mini-latest", "gpt-new-paid"]
+
+
+def test_main_writes_the_report_and_the_snapshot(tmp_path, monkeypatch):
+    (tmp_path / "models.yaml").write_text(
+        "aliases:\n  fast:\n    - { model: groq/m1, tier: free, data: no-train }\n"
+    )
+    settings = Settings(
+        _env_file=None, hailiq_config_dir=tmp_path, hailiq_db_path=tmp_path / "data" / "hailiq.db"
+    )
+
+    async def fake_check(entry, settings, timeout_s, tools=False):
+        return "no key in .env", 0
+
+    monkeypatch.setattr(watch.check, "_check", fake_check)
+    code = asyncio.run(watch._main(settings))
+    assert code == 1  # the model failed its probe
+    reports = list((tmp_path / "data" / "reports").glob("models-*.md"))
+    assert len(reports) == 1
+    assert "- groq: no key in .env" in reports[0].read_text()
+    assert json.loads((tmp_path / "data" / "model-lists.json").read_text()) == {}

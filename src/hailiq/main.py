@@ -8,14 +8,15 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from . import __version__, router
 from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
-from .auth import require_app
+from .auth import require_admin, require_app
 from .catalog import Catalog, load_catalog
 from .config import Settings, get_settings
 from .cooldown import Cooldowns
-from .db import Ledger
+from .db import Ledger, month_start_iso, now_iso, parse_since
 from .errors import GatewayError, install_handlers
 from .schemas import ChatCompletionRequest
 
@@ -76,7 +77,40 @@ def create_app(
 
     @app.get("/health")
     async def health():
-        return {"status": "ok", "version": __version__}
+        """No key needed, so it says nothing about apps, models or spend: only counts."""
+        gw: router.Gateway = app.state.gateway
+        db_ok = await gw.ledger.writable()
+        active = gw.cooldowns.active()
+        body = {
+            "status": "ok" if db_ok else "degraded",
+            "version": __version__,
+            "db": "ok" if db_ok else "not_writable",
+            "cooldowns": {
+                "models": sum(k.startswith("model:") for k in active),
+                "providers": sum(k.startswith("provider:") for k in active),
+            },
+        }
+        # 503 makes Docker's healthcheck (and the alert job) notice a log that can't be written.
+        return JSONResponse(body, status_code=200 if db_ok else 503)
+
+    @app.get("/usage")
+    async def usage(_: Annotated[None, Depends(require_admin)], since: str | None = None):
+        gw: router.Gateway = app.state.gateway
+        start = parse_since(since) if since else month_start_iso()
+        month_spend = await gw.ledger.month_spend()
+        cap = gw.catalog.monthly_paid_cap_usd
+        return {
+            "object": "usage",
+            "since": start,
+            "until": now_iso(),
+            **(await gw.ledger.usage(start)),
+            "month": {
+                "since": month_start_iso(),
+                "spend_usd": round(month_spend, 6),
+                "cap_usd": cap,
+                "percent_of_cap": round(100 * month_spend / cap, 1) if cap else None,
+            },
+        }
 
     @app.get("/v1/models")
     async def list_models(_: Annotated[App, Depends(require_app)]):

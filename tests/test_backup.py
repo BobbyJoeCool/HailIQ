@@ -1,0 +1,96 @@
+import sqlite3
+
+import pytest
+from fastapi.testclient import TestClient
+
+from hailiq.backup import BackupError, backup, restore
+from hailiq.db import Ledger, RequestRecord
+from hailiq.main import create_app
+from tests.conftest import CATALOG, auth
+
+
+def record(ledger, app="localdeviq"):
+    ledger._record(
+        RequestRecord(
+            app=app,
+            endpoint="chat",
+            alias="fast",
+            mode="free",
+            privacy="open",
+            status="ok",
+            model_used="groq/fast-a",
+        )
+    )
+
+
+def count(path) -> int:
+    with sqlite3.connect(path) as conn:
+        return conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+
+
+def test_backup_copies_the_log(tmp_path, ledger, settings):
+    record(ledger)
+    record(ledger)
+    path = backup(settings.hailiq_db_path, tmp_path / "backups", today="2026-12-13")
+    assert path.name == "hailiq-2026-12-13.db"
+    assert count(path) == 2
+    assert not list((tmp_path / "backups").glob("*.partial"))
+
+
+def test_backup_keeps_the_newest_14(tmp_path, ledger, settings):
+    record(ledger)
+    folder = tmp_path / "backups"
+    for day in range(1, 21):
+        backup(settings.hailiq_db_path, folder, today=f"2026-12-{day:02d}")
+    (folder / "notes.txt").write_text("not a backup")
+    backup(settings.hailiq_db_path, folder, today="2026-12-21")
+    names = sorted(p.name for p in folder.glob("hailiq-*.db"))
+    assert len(names) == 14
+    assert names[0] == "hailiq-2026-12-08.db" and names[-1] == "hailiq-2026-12-21.db"
+    assert (folder / "notes.txt").exists()
+
+
+def test_backup_without_a_log_fails(tmp_path):
+    with pytest.raises(BackupError, match="No request log"):
+        backup(tmp_path / "missing.db", tmp_path / "backups")
+
+
+def test_restore_brings_back_a_working_gateway(tmp_path, settings, registry, provider):
+    """Done when: a backup restores into a working HailIQ."""
+    db = settings.hailiq_db_path
+    ledger = Ledger(db)
+    record(ledger, app="from-last-night")
+    saved = backup(db, tmp_path / "backups", today="2026-12-12")
+    record(ledger, app="after-the-backup")
+
+    db.unlink()  # the disk dies
+    for extra in ("-wal", "-shm"):
+        db.with_name(db.name + extra).unlink(missing_ok=True)
+    restore(saved, db)
+    assert count(db) == 1
+
+    client = TestClient(create_app(settings, registry, CATALOG, Ledger(db)))
+    assert client.get("/health").json()["db"] == "ok"
+    r = client.post(
+        "/v1/chat/completions",
+        headers=auth(),
+        json={"model": "fast", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert r.status_code == 200
+    with sqlite3.connect(db) as conn:
+        apps = [a for (a,) in conn.execute("SELECT app FROM requests ORDER BY id")]
+    assert apps == ["from-last-night", "localdeviq"]
+
+
+def test_restore_refuses_a_damaged_backup(tmp_path, settings, ledger):
+    record(ledger)
+    bad = tmp_path / "hailiq-2026-12-12.db"
+    bad.write_bytes(b"this is not sqlite" * 100)
+    with pytest.raises(BackupError):
+        restore(bad, settings.hailiq_db_path)
+    assert count(settings.hailiq_db_path) == 1  # the live log is untouched
+
+
+def test_restore_refuses_a_missing_backup(tmp_path, settings):
+    with pytest.raises(BackupError, match="No backup"):
+        restore(tmp_path / "nope.db", settings.hailiq_db_path)
