@@ -1,0 +1,17 @@
+# Update proposals as pull requests; nothing merges by itself. The 7-day cooldown matches
+# uv's exclude-newer: a release must be public for a week before it is proposed.
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule: { interval: "weekly" }
+    cooldown: { default-days: 7 }
+    open-pull-requests-limit: 5
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule: { interval: "weekly" }
+    cooldown: { default-days: 7 }
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule: { interval: "weekly" }
+    cooldown: { default-days: 7 }

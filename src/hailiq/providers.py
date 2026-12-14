@@ -1,5 +1,6 @@
 """Provider calls through LiteLLM: error classification, cost, and response cleanup."""
 
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -12,6 +13,18 @@ from .catalog import ModelEntry
 log = logging.getLogger(__name__)
 litellm.telemetry = False
 litellm.suppress_debug_info = True
+
+
+def quiet_libraries() -> None:
+    """LiteLLM's own log lines can quote request content or provider error text, and httpx
+    logs every URL at INFO. HailIQ logs what it needs itself, without content."""
+    for name in ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy", "litellm"):
+        logging.getLogger(name).setLevel(logging.CRITICAL)
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+quiet_libraries()
 
 
 @dataclass(frozen=True)
@@ -27,7 +40,12 @@ class Failure:
 
 
 def classify(exc: Exception, entry: ModelEntry) -> Failure:
-    """Decide what a provider error means: fall back (and cool down), or return it to the app."""
+    """Decide what a provider error means: fall back (and cool down), or return it to the app.
+
+    `reason` is the provider's own text, redacted and shortened. It goes back only to the app
+    that sent the request (for its 400s) and into hailiq-check-models output, which sends only
+    fixed probe prompts. Gateway logs use the outcome and HTTP status, never the reason.
+    """
     who = entry.provider
     http = getattr(exc, "status_code", None)
     http = http if isinstance(http, int) else None
@@ -35,6 +53,16 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
 
     def fail(outcome, retryable, cooldown, status, code, message):
         return Failure(outcome, retryable, cooldown, status, code, message, http, reason)
+
+    def bad_request():
+        return fail(
+            "bad_request",
+            False,
+            None,
+            400,
+            "provider_bad_request",
+            f"The provider rejected the request: {reason}",
+        )
 
     # Errors another model would hit too: return them straight away.
     if isinstance(exc, litellm.ContextWindowExceededError):
@@ -55,18 +83,11 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
             "content_policy_violation",
             "The provider refused the content.",
         )
-    if isinstance(exc, litellm.BadRequestError):
-        return fail(
-            "bad_request",
-            False,
-            None,
-            400,
-            "provider_bad_request",
-            f"The provider rejected the request: {reason}",
-        )
+    if isinstance(exc, litellm.BadRequestError | litellm.UnprocessableEntityError):
+        return bad_request()
 
     # Errors that mean "try somewhere else".
-    if isinstance(exc, litellm.RateLimitError):
+    if isinstance(exc, litellm.RateLimitError) or http == 429:
         return fail(
             "rate_limited",
             True,
@@ -75,14 +96,14 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
             "provider_rate_limited",
             f"{who} is rate-limiting requests.",
         )
-    if isinstance(exc, litellm.Timeout):
+    if isinstance(exc, litellm.Timeout) or http == 408:
         return fail(
             "timeout", True, "model", 504, "provider_timeout", f"{who} did not answer in time."
         )
     # 403: the key is valid but may not use this model (a plan that leaves some models out,
     # like a tier_not_allowed error). Other models from the provider may still answer,
     # so cool down only this one. A 401 means the key itself is bad: see below.
-    if isinstance(exc, litellm.PermissionDeniedError):
+    if isinstance(exc, litellm.PermissionDeniedError) or http == 403:
         log.error(
             "Model %s is not available to the gateway's %s key: check the plan or models.yaml",
             entry.model,
@@ -96,7 +117,7 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
             "provider_model_not_permitted",
             f"The gateway's {who} key may not use {entry.model}.",
         )
-    if isinstance(exc, litellm.AuthenticationError):
+    if isinstance(exc, litellm.AuthenticationError) or http == 401:
         log.error("Gateway key for %s was rejected: check .env", who)
         return fail(
             "auth_failed",
@@ -106,7 +127,7 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
             "provider_auth_failed",
             f"The gateway's key for {who} was rejected.",
         )
-    if isinstance(exc, litellm.NotFoundError):
+    if isinstance(exc, litellm.NotFoundError) or http == 404:
         log.error("Model %s not found at %s: update models.yaml", entry.model, who)
         return fail(
             "not_found",
@@ -116,12 +137,19 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
             "model_not_found",
             f"{entry.model} no longer exists at {who}.",
         )
-    if isinstance(exc, litellm.APIError | litellm.APIConnectionError):
+    # Any other 4xx is about this request, not the model: another provider would refuse it too.
+    if http is not None and 400 <= http < 500:
+        return bad_request()
+    if isinstance(exc, litellm.APIError | litellm.APIConnectionError) or (
+        http is not None and http >= 500
+    ):
         return fail(
             "provider_error", True, "model", 502, "provider_error", f"{who} returned an error."
         )
-    log.exception("Unexpected error calling %s", entry.model)
-    return fail("unexpected", True, "model", 502, "provider_error", f"Calling {who} failed.")
+    # Not from the provider (a LiteLLM or local bug): try the next model, but don't sideline
+    # this one for every app because of one request.
+    log.error("Unexpected %s calling %s", type(exc).__name__, entry.model)
+    return fail("unexpected", True, None, 502, "provider_error", f"Calling {who} failed.")
 
 
 async def complete(
@@ -146,12 +174,31 @@ async def complete(
     return await litellm.acompletion(**kwargs)
 
 
-def cost_usd(entry: ModelEntry, usage: dict[str, Any] | None) -> float:
-    """Cost of one call. Free models cost nothing; paid ones use LiteLLM's price table."""
-    if entry.tier == "free" or not usage:
+def reported_cost(usage: dict[str, Any] | None) -> float | None:
+    """The charge the provider itself reported (OpenRouter does), if any."""
+    cost = (usage or {}).get("cost")
+    return float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) else None
+
+
+def cost_usd(entry: ModelEntry, usage: dict[str, Any] | None) -> float | None:
+    """Cost of one call, or None if it can't be worked out (the caller then books its
+    reservation instead). A free model costs nothing unless the provider says it charged:
+    that means the key is on a billed account, so it is logged and counted against the cap."""
+    reported = reported_cost(usage)
+    if entry.tier == "free":
+        if reported:
+            log.error(
+                "Free model %s reported a charge of $%.6f: its %s key is on a billed account",
+                entry.model,
+                reported,
+                entry.provider,
+            )
+            return reported
         return 0.0
-    if isinstance(usage.get("cost"), int | float):  # OpenRouter reports the real cost
-        return float(usage["cost"])
+    if reported is not None:
+        return reported
+    if not usage:
+        return None
     try:
         prompt, completion = litellm.cost_per_token(
             model=entry.model,
@@ -160,8 +207,39 @@ def cost_usd(entry: ModelEntry, usage: dict[str, Any] | None) -> float:
         )
         return float(prompt + completion)
     except Exception:  # noqa: BLE001 - unknown price must not break the reply
-        log.error("No price known for paid model %s: spend cap cannot count this call", entry.model)
-        return 0.0
+        log.error("No price known for paid model %s: booking its reservation", entry.model)
+        return None
+
+
+ESTIMATE_MARGIN = 1.1  # prices can round; reserve a little more
+
+
+def output_limit(params: dict[str, Any]) -> int | None:
+    for key in ("max_completion_tokens", "max_tokens"):
+        value = params.get(key)
+        if isinstance(value, int) and value > 0:
+            return value
+    return None
+
+
+def estimate_max_cost(entry: ModelEntry, messages: list[dict[str, Any]], params: dict) -> float:
+    """The most a paid call can cost: input as counted (or over-counted), plus the output limit,
+    times n. Raises ValueError when the price or a bound is unknown: then the call is refused."""
+    # One token per UTF-8 byte: byte-level tokenizers never produce more tokens than bytes,
+    # so this over-counts. No tokenizer download, no network.
+    text = json.dumps([messages, params.get("tools")], default=str, ensure_ascii=False)
+    prompt_tokens = len(text.encode()) + 16
+    max_out = output_limit(params)
+    if max_out is None:
+        raise ValueError("no output limit")
+    n = params.get("n") or 1
+    try:
+        prompt, completion = litellm.cost_per_token(
+            model=entry.model, prompt_tokens=prompt_tokens, completion_tokens=max_out * n
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"no price known for {entry.model}") from exc
+    return float(prompt + completion) * ESTIMATE_MARGIN
 
 
 _DROP_IF_NONE = (

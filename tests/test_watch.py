@@ -170,12 +170,25 @@ def test_snapshot_keeps_last_week_for_providers_that_failed():
     assert snap == {"groq": ["a", "b"], "cerebras": ["old"]}
 
 
-def test_guess_tier():
-    assert watch.guess_tier(CATALOG, "openrouter", Listed("x", True)) == "free"
+def test_guess_tier_trusts_only_the_providers_own_price_list():
+    assert watch.guess_tier(CATALOG, "openrouter", Listed("x:free", True)) == "free"
     assert watch.guess_tier(CATALOG, "openrouter", Listed("x", None)) == "paid"
-    assert watch.guess_tier(CATALOG, "groq", Listed("x")) == "free"
-    assert watch.guess_tier(CATALOG, "openai", Listed("x")) == "paid"
-    assert watch.guess_tier(CATALOG, "mistral", Listed("x")) == "paid"  # unknown: assume paid
+    # Every groq entry in models.yaml is free, but a key's billing can't be seen from here.
+    assert watch.guess_tier(CATALOG, "groq", Listed("x")) == "unknown"
+    assert watch.guess_tier(CATALOG, "openai", Listed("x")) == "unknown"
+
+
+def test_openrouter_free_needs_the_suffix_and_every_price_zero():
+    payload = {
+        "data": [
+            {"id": "a/b:free", "pricing": {"prompt": "0", "completion": "0", "request": "0"}},
+            {"id": "a/c", "pricing": {"prompt": "0", "completion": "0"}},  # no :free suffix
+            {"id": "a/d:free", "pricing": {"prompt": "0", "completion": "0", "request": "0.01"}},
+        ]
+    }
+    got = parse_listing("openrouter", payload)
+    assert got["a/b:free"].free is True
+    assert got["a/c"].free is False and got["a/d:free"].free is False
 
 
 def test_render_suggests_yaml_that_never_claims_no_train():
@@ -208,39 +221,39 @@ def test_render_suggests_yaml_that_never_claims_no_train():
     assert "**cerebras/llama-3.3-70b** (in fast)" in text
     assert "# fast: replace cerebras/llama-3.3-70b (gone)" in text
     # The suggestion that passed the probe wins over the closer name that failed.
-    assert "- { model: cerebras/qwen-3.8-27b, tier: free, data: may-train, tools: true }" in text
-    assert "- { model: groq/new/model, tier: free, data: may-train }" in text
+    assert "- {model: cerebras/qwen-3.8-27b, tier: free, data: may-train, tools: true}" in text
+    assert "- {model: groq/new/model, tier: free, data: may-train}" in text
     assert "no-train" not in text.split("```yaml")[1]
-    assert "- mistral: HTTP 401" in text
+    assert "- mistral: `HTTP 401`" in text
     assert report.problems
     assert watch.summary(report).startswith("1 of 3 models failing, 1 gone, 1 new")
 
 
-def test_full_run_finds_a_gone_model_and_probes_only_free_ones(tmp_path, monkeypatch):
+def test_full_run_finds_a_gone_model_and_probes_only_proven_free_ones(tmp_path, monkeypatch):
     """Done when: a model removed at a provider shows up as gone, with a suggested replacement."""
     probed = []
 
     async def fake_check(entry, settings, timeout_s, tools=False):
         probed.append((entry.model, tools))
-        if entry.model == "cerebras/llama-3.3-70b":
+        if entry.model in ("cerebras/llama-3.3-70b", OR_FREE.model):
             return "FAIL not_found: gone", 5
         return "ok", 5
 
     monkeypatch.setattr(watch.check, "_check", fake_check)
+    zero = {"prompt": "0", "completion": "0"}
     lists = {
         "api.cerebras.ai": {"data": [{"id": "gpt-oss-120b"}, {"id": "qwen-3.8-27b"}]},
         "api.groq.com": {"data": [{"id": "openai/gpt-oss-120b"}]},
         "openrouter.ai": {
             "data": [
-                {"id": "google/gemma-4-31b-it:free", "pricing": {"prompt": "0", "completion": "0"}}
+                {"id": "google/gemma-5-27b-it:free", "pricing": zero},
+                {"id": "google/gemma-5-pro", "pricing": {"prompt": "1"}},
             ]
         },
         "api.openai.com": {"data": [{"id": "gpt-mini-latest"}, {"id": "gpt-new-paid"}]},
     }
-    hits = []
 
     def handler(request):
-        hits.append(request.url.host)
         return httpx.Response(200, json=lists[request.url.host])
 
     settings = Settings(
@@ -259,22 +272,93 @@ def test_full_run_finds_a_gone_model_and_probes_only_free_ones(tmp_path, monkeyp
             return await watch.build_report(CATALOG, settings, previous, c, "2026-12-13")
 
     report, listings = asyncio.run(go())
-    assert [g.model for g in report.gone] == ["cerebras/llama-3.3-70b"]
-    assert "cerebras/qwen-3.8-27b" in report.gone[0].suggestions
-    assert report.failing == [("cerebras/llama-3.3-70b", "FAIL not_found: gone")]
+    assert [g.model for g in report.gone] == ["cerebras/llama-3.3-70b", OR_FREE.model]
+    assert "cerebras/qwen-3.8-27b" in report.gone[0].suggestions  # a lead, not probed
+    assert report.tiers["cerebras/qwen-3.8-27b"] == "unknown"
     assert report.new == {"openai": ["openai/gpt-new-paid"]}
-    assert report.tiers["openai/gpt-new-paid"] == "paid"
-    assert report.baseline == {"cerebras": 2, "groq": 1, "openrouter": 1}
-    # Paid models (in models.yaml or new) are never probed: probes must not cost money.
+    # Only models in models.yaml tagged free, and suggestions OpenRouter proves free, are
+    # probed. Nothing at OpenAI, nothing "unknown".
     assert not any(m.startswith("openai/") for m, _ in probed)
-    # Tool-tagged models get the tool probe as well; suggestions always do.
-    assert ("groq/openai/gpt-oss-120b", True) in probed
-    assert ("cerebras/qwen-3.8-27b", True) in probed
-    assert ("openrouter/google/gemma-4-31b-it:free", True) not in probed
+    assert not any(m.startswith("cerebras/qwen") for m, _ in probed)
+    assert ("openrouter/google/gemma-5-27b-it:free", False) in probed
     text = render(report)
-    assert "# fast: replace cerebras/llama-3.3-70b (gone)" in text
+    assert "# fast: replace openrouter/google/gemma-4-31b-it:free (gone)" in text
+    assert "- {model: 'openrouter/google/gemma-5-27b-it:free', tier: free, data: may-train" in text
+    assert "replace cerebras/llama-3.3-70b" not in text  # leads only: nothing proven
+    assert "lead: cerebras/qwen-3.8-27b (unknown; not probed)" in text
     snap = watch.snapshot(listings, previous)
     assert snap["openai"] == ["gpt-mini-latest", "gpt-new-paid"]
+
+
+def test_tool_model_is_only_replaced_by_one_that_called_the_tool():
+    report = watch.Report(
+        date="d",
+        failing=[],
+        checked=1,
+        gone=[watch.Gone("groq/old", ["agent"], ["groq/talks", "groq/calls"], needs_tools=True)],
+        new={},
+        baseline={},
+        unchecked={},
+        probes={
+            "groq/talks": Probe("ok", "FAIL no_tool_call: text"),
+            "groq/calls": Probe("ok", "ok"),
+        },
+        tiers={"groq/talks": "free", "groq/calls": "free"},
+    )
+    text = render(report)
+    assert "- {model: groq/calls, tier: free, data: may-train, tools: true}" in text
+    assert "model: groq/talks" not in text
+
+
+def test_nothing_proven_means_no_yaml():
+    report = watch.Report(
+        date="d",
+        failing=[],
+        checked=1,
+        gone=[watch.Gone("groq/old", ["fast"], ["groq/a"])],
+        new={},
+        baseline={},
+        unchecked={},
+        probes={"groq/a": Probe("FAIL rate_limited: busy", "")},
+        tiers={"groq/a": "free"},
+    )
+    assert "```yaml" not in render(report)
+
+
+def test_bad_provider_data_is_skipped_not_fatal():
+    payload = {
+        "data": [None, "x", {"id": "ok-model"}, {"id": "bad`id\n- {model: evil}"}, {"id": ""}]
+    }
+    assert list(parse_listing("groq", payload)) == ["ok-model"]
+    assert parse_listing("groq", ["not", "a", "dict"]) == {}
+    assert (
+        parse_listing("gemini", {"models": [{"name": "models/g", "supportedGenerationMethods": 5}]})
+        == {}
+    )
+
+
+def test_repeated_page_token_stops_paging():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"models": [], "nextPageToken": "same"})
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            return await watch.fetch_listing("gemini", "k", c)
+
+    asyncio.run(go())
+    assert len(calls) == 2
+
+
+def test_damaged_snapshot_starts_over(tmp_path):
+    state = tmp_path / "model-lists.json"
+    state.write_text('{"groq": ["a", ')
+    previous, note = watch.load_previous(state)
+    assert previous == {} and "damaged" in note
+    state.write_text('{"groq": "not-a-list"}')
+    assert watch.load_previous(state)[0] == {}
 
 
 def test_main_writes_the_report_and_the_snapshot(tmp_path, monkeypatch):
@@ -293,5 +377,5 @@ def test_main_writes_the_report_and_the_snapshot(tmp_path, monkeypatch):
     assert code == 1  # the model failed its probe
     reports = list((tmp_path / "data" / "reports").glob("models-*.md"))
     assert len(reports) == 1
-    assert "- groq: no key in .env" in reports[0].read_text()
+    assert "- groq: `no key in .env`" in reports[0].read_text()
     assert json.loads((tmp_path / "data" / "model-lists.json").read_text()) == {}

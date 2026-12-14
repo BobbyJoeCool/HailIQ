@@ -135,3 +135,18 @@ def test_main_with_tools_prints_results_and_advice(complete, settings, monkeypat
     out = capsys.readouterr().out
     assert "2/2 models called the tool." in out
     assert "add `tools: true`" in out and "gemini/plain-b" in out
+
+
+def test_unknown_alias_and_empty_selection_are_handled(tmp_path, monkeypatch, capsys):
+    from hailiq import check
+    from hailiq.config import Settings
+
+    (tmp_path / "models.yaml").write_text(
+        "aliases:\n  paidonly:\n    - { model: openai/x, tier: paid, data: no-train }\n"
+    )
+    settings = Settings(_env_file=None, hailiq_config_dir=tmp_path)
+    monkeypatch.setattr(check, "get_settings", lambda: settings)
+    assert check.main(["--alias", "nope"]) == 2
+    assert "No alias 'nope'" in capsys.readouterr().err
+    assert check.main(["--alias", "paidonly"]) == 0
+    assert "No models to check" in capsys.readouterr().out

@@ -94,3 +94,35 @@ def test_restore_refuses_a_damaged_backup(tmp_path, settings, ledger):
 def test_restore_refuses_a_missing_backup(tmp_path, settings):
     with pytest.raises(BackupError, match="No backup"):
         restore(tmp_path / "nope.db", settings.hailiq_db_path)
+
+
+def test_restore_over_a_live_log_keeps_the_old_one(tmp_path, settings, ledger):
+    db = settings.hailiq_db_path
+    record(ledger, app="old")
+    saved = backup(db, tmp_path / "backups", today="2026-12-12")
+    record(ledger, app="newer-unbacked-spend")
+    kept = restore(saved, db, tmp_path / "backups")
+    assert count(db) == 1
+    assert kept is not None and kept.name.startswith("pre-restore-")
+    assert count(kept) == 2  # the newer rows are not lost: they're in the pre-restore copy
+
+
+def test_restore_refuses_a_database_that_is_not_a_hailiq_log(tmp_path, settings, ledger):
+    record(ledger)
+    other = tmp_path / "other.db"
+    with sqlite3.connect(other) as conn:
+        conn.execute("CREATE TABLE requests (id INTEGER)")  # readable, wrong columns
+    with pytest.raises(BackupError, match="lacks"):
+        restore(other, settings.hailiq_db_path)
+    assert count(settings.hailiq_db_path) == 1
+
+
+def test_backups_use_their_own_staging_file(tmp_path, settings, ledger):
+    record(ledger)
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    stale = folder / "hailiq-2026-12-13.db.partial"  # a crashed run's leftover
+    stale.write_text("junk")
+    backup(settings.hailiq_db_path, folder, today="2026-12-13")
+    assert count(folder / "hailiq-2026-12-13.db") == 1
+    assert not list(folder.glob(".hailiq-*.partial"))

@@ -12,7 +12,7 @@ HailIQ is a small self-hosted service that every one of my apps calls for AI ins
 | --- | --- |
 | **Implemented** | Chat endpoint with streaming; model aliases from `config/models.yaml`; fallback with per-model cooldowns; cost modes (`free`, `free-first`, `paid`) with a monthly cap; privacy levels (`open`, `no-train`); per-app keys and defaults; `GET /v1/models`; a SQLite log of every request and attempt (no content); config reload on SIGHUP; tool calling for agent apps (requests that send `tools` go only to models tagged `tools: true`, and an `agent` alias); the `hailiq-new-key` and `hailiq-check-models` commands (`--tools` checks which models can call tools); a private Docker network for app containers on the same host. All of this runs on Voyager. |
 | **Built, not yet on Voyager** | `GET /usage` behind an admin key (spend, errors and busy models per app and model); a fuller `/health` (log writable, cooldown counts); scheduled jobs for nightly backups with restore (`hailiq-backup`), down and spend alerts through ntfy (`hailiq-alert`), and a weekly model report that finds retired and new models and suggests a `models.yaml` change (`hailiq-watch-models`); CI that runs ruff and pytest on every push. See [deploy/OPERATIONS.md](deploy/OPERATIONS.md). |
-| **Tested** | 152 pytest tests with providers mocked (real LiteLLM response objects), covering fallback order, cooldowns, every mode, the cap, the privacy filter, tool routing, streaming, and the OpenAI Python SDK in both normal and streaming use, tool calls included. On Voyager, `hailiq-check-models` reached models at Groq, Cerebras, Gemini, OpenRouter, NVIDIA and OpenAI; with a missing model first in `fast` a real request still answered from the next model; 13 models passed the tool-call check, and every `agent` model accepted tool conversations started by every other one, so fallback can switch provider partway through an agent's turn. |
+| **Tested** | 243 pytest tests with providers mocked (real LiteLLM response objects), covering fallback order, cooldowns, every mode, the cap, the privacy filter, tool routing, streaming, and the OpenAI Python SDK in both normal and streaming use, tool calls included. On Voyager, `hailiq-check-models` reached models at Groq, Cerebras, Gemini, OpenRouter, NVIDIA and OpenAI; with a missing model first in `fast` a real request still answered from the next model; 13 models passed the tool-call check, and every `agent` model accepted tool conversations started by every other one, so fallback can switch provider partway through an agent's turn. |
 | **Planned** | v1.0.0: deploy the jobs above on Voyager, check the providers' data terms, then tag the release. v1.1: an admin dashboard for provider keys, apps and usage. Later: transcription and speech endpoints, then my apps connected to HailIQ. |
 
 HailIQ is an API that other apps use. A small admin dashboard (provider keys, apps, usage) is planned for v1.1; until then it is managed from the command line.
@@ -62,18 +62,20 @@ Built with Python, FastAPI, the [LiteLLM](https://github.com/BerriAI/litellm) SD
 | `free-first` | Free models first; paid only when every free option fails and the app is allowed paid use. |
 | `paid` | Goes straight to the paid model. |
 
-Paid calls stop when the monthly cap is reached.
+Paid calls stop when the monthly cap is reached. Before each paid attempt HailIQ reserves that call's worst-case cost (input plus its output limit, times `n`), so several requests at once can't overshoot the cap; the real cost replaces the reservation afterwards. A paid call always carries an output limit (`paid_max_output_tokens`, 8192 by default). `tier: free` is trusted as written, so a free model's key must be on an account without billing.
 
 **Privacy levels.** Free tiers are free partly because some providers may log prompts or use them for training. Each model in the config is tagged with its provider's data policy, and a request can limit where it goes:
 
 | Privacy | Where the request may go |
 | --- | --- |
 | `open` | Any provider, including free tiers that may keep or train on the data |
-| `no-train` | Only providers whose API terms say they don't train on your data |
+| `no-train` | Only providers whose API terms say they don't train models on your data |
+
+`no-train` is about training, not retention: OpenAI and Groq may keep API data for up to 30 days for abuse monitoring unless zero data retention is set up on the account. An app's `default_privacy` is only a default that a request can change; set `min_privacy: no-train` on an app whose key should never send anything to a `may-train` provider.
 
 For anything truly private, an app doesn't call HailIQ at all and keeps the work on the device. ScribeIQ and Voicewright already run fully on-device, and that stays the default. The update to those apps adds a choice per job: **On this Mac** (private, the default), **Free cloud** (through HailIQ, not private), or **Paid cloud** (through HailIQ).
 
-**Fallback.** A rate limit (HTTP 429), quota error, server error, timeout or retired model moves the request to the next model in the list. A model that failed is skipped for a cooldown period so later requests don't waste time on it, and a provider whose key is rejected is skipped entirely. When streaming, fallback happens before the first token. Errors that another model would also hit, like a bad request, come back to the app straight away.
+**Fallback.** A rate limit (HTTP 429), quota error, server error, timeout or retired model moves the request to the next model in the list. A model that failed is skipped for a cooldown period so later requests don't waste time on it, and a provider whose key is rejected is skipped entirely. When streaming, fallback happens until the first real output (text, a tool call or a finish), so an opening role-only chunk doesn't lock in a provider. One deadline (`total_timeout_seconds`) covers all attempts. Errors that another model would also hit, like a bad request, come back to the app straight away.
 
 **Tool calling.** Agent apps send OpenAI-style `tools`, and HailIQ passes the tool calls and tool results through unchanged, streamed or not. A model that can't call tools would reject the request, so a request with `tools` goes only to models tagged `tools: true` in `models.yaml`, after the privacy filter. If none is left, the app gets a 503 that says so. The tags come from `hailiq-check-models --tools`, which asks every model to call a test tool. The `agent` alias lists the models that handle multi-step tool use well.
 
@@ -95,7 +97,9 @@ HailIQ speaks the OpenAI request format, so an app using an OpenAI SDK only chan
 | `GET /health` | Up/down check: version, whether the log can be written, how many models are cooling down (no key, no details) |
 | `GET /usage` | Requests, errors, tokens and spend per app and model, busy or out-of-quota models, and spend against the cap (admin key; `?since=2026-12-01`) |
 
-The HailIQ-specific fields `mode` and `privacy` go in the request body or in the `X-HailIQ-Mode` and `X-HailIQ-Privacy` headers. The response's `model` field names the model that actually answered, and the `X-HailIQ-Provider` and `X-HailIQ-Attempts` headers say where it went and how many tries it took.
+The HailIQ-specific fields `mode` and `privacy` go in the request body or in the `X-HailIQ-Mode` and `X-HailIQ-Privacy` headers. The response's `model` field names the `models.yaml` entry that answered, and the `X-HailIQ-Provider`, `X-HailIQ-Attempts` and `X-HailIQ-Request-Id` headers say where it went, how many tries it took, and which log line to look for.
+
+HailIQ supports the common subset of the chat API: text and inline (`data:`) images, function tools, streaming (the usage chunk only with `stream_options.include_usage`), `n` up to 4. Options it can't honour across providers (`logprobs`, `logit_bias`, audio output, provider-hosted tools and others) get a 400 instead of being ignored. Request bodies are limited to 4 MB and each app to 8 requests in flight (`HAILIQ_MAX_REQUEST_BYTES`, `HAILIQ_MAX_INFLIGHT_PER_APP`).
 
 ```python
 import os
@@ -116,7 +120,8 @@ Needs [uv](https://docs.astral.sh/uv/); it installs Python 3.12 itself.
 
 ```bash
 uv sync
-cp .env.example .env                    # add provider keys; set HAILIQ_CONFIG_DIR=config
+cp .env.example .env                    # add provider keys; for this local run set
+                                        # HAILIQ_CONFIG_DIR=config, HAILIQ_DB_PATH=data/hailiq.db
 uv run hailiq-new-key myapp --file config/apps.yaml   # prints the app key once
 uv run hailiq-check-models              # which models in models.yaml answer
 uv run hailiq-check-models --tools      # which of them can call tools
@@ -125,7 +130,7 @@ uv run uvicorn hailiq.main:app_factory --factory --port 8080
 uv run pytest
 ```
 
-With Docker: `docker compose up -d --build`. Port 8080 is published on `HAILIQ_BIND` (localhost by default; Voyager's Tailscale IP in production). After editing `config/*.yaml`, reload without a restart: `docker compose kill -s HUP hailiq`. Compose also creates the `hailiq-apps` network: an app container on the same host joins it as an external network and calls `http://hailiq:8080/v1`.
+With Docker on Linux, first let the container's user (uid 10001) write its folders: `mkdir -p data && sudo chown 10001 data config` (or `touch config/apps.yaml && sudo chown 10001 config/apps.yaml` to keep `config/` yours; key changes then rewrite the file in place). Then `docker compose up -d --build`. Port 8080 is published on `HAILIQ_BIND` (localhost by default; Voyager's Tailscale IP in production). After editing `config/*.yaml`, reload without a restart: `docker compose kill -s HUP hailiq`. Compose also creates the `hailiq-apps` network: an app container on the same host joins it as an external network and calls `http://hailiq:8080/v1`.
 
 ## Add an app
 

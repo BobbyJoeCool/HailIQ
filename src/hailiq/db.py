@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,29 +42,30 @@ CREATE TABLE IF NOT EXISTS health_check (
 );
 """
 
-# Attempt outcomes that mean a model was busy or out of free quota (429s land in rate_limited;
-# skipped_cooldown counts the requests that skipped it afterwards).
-EXHAUSTED = ("rate_limited", "timeout", "skipped_cooldown")
+# Attempt outcomes where the provider said it was busy or out of quota (429s) or didn't answer
+# in time. Cooldown skips are left out: they can follow an auth failure too.
+EXHAUSTED = ("rate_limited", "timeout")
+HEALTH_WRITE_EVERY = 10.0  # seconds; /health reuses the last write check in between
 
 
-def now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+def now_iso(now: datetime | None = None) -> str:
+    return (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_since(value: str) -> str:
     """'2026-12-01' or an ISO time ('2026-12-01T08:00:00Z', with any offset) -> stored UTC form."""
     try:
         when = datetime.fromisoformat(value.strip())
-    except ValueError:
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError):
         raise GatewayError(
             400,
             "since must be a date (2026-12-01) or an ISO time (2026-12-01T08:00:00Z).",
             "invalid_request_error",
             "invalid_since",
         ) from None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=UTC)
-    return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def month_start_iso(now: datetime | None = None) -> str:
@@ -100,6 +102,7 @@ class RequestRecord:
 class Ledger:
     def __init__(self, path: Path):
         self.path = path
+        self._health: tuple[float, bool] | None = None
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -159,19 +162,27 @@ class Ledger:
         return True
 
     async def writable(self) -> bool:
-        """True if the log can be written (one tiny row is overwritten each time)."""
+        """True if the log can be written. Checked at most every 10 seconds, so frequent
+        health polls don't compete with request logging for the write lock."""
+        now = time.monotonic()
+        if self._health is not None and now - self._health[0] < HEALTH_WRITE_EVERY:
+            return self._health[1]
         try:
-            return await asyncio.to_thread(self._writable)
+            ok = await asyncio.to_thread(self._writable)
         except sqlite3.Error:
-            return False
+            ok = False
+        self._health = (now, ok)
+        return ok
 
-    def _usage(self, since: str) -> dict:
+    def _usage(self, since: str, until: str, month_since: str) -> dict:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")  # one read snapshot: every number comes from the same moment
 
             def rows(sql: str, *args) -> list[dict]:
                 return [dict(r) for r in conn.execute(sql, args).fetchall()]
 
+            window = "ts >= ? AND ts <= ?"
             sums = (
                 "COUNT(*) AS requests,"
                 " SUM(status = 'ok') AS ok,"
@@ -180,36 +191,43 @@ class Ledger:
                 " COALESCE(SUM(completion_tokens), 0) AS completion_tokens,"
                 " ROUND(COALESCE(SUM(cost_usd), 0), 6) AS cost_usd"
             )
-            totals = rows(f"SELECT {sums} FROM requests WHERE ts >= ?", since)[0]  # noqa: S608
+            totals = rows(f"SELECT {sums} FROM requests WHERE {window}", since, until)[0]  # noqa: S608
             totals = {k: v or 0 for k, v in totals.items()}
             by_app = rows(
-                f"SELECT app, {sums} FROM requests WHERE ts >= ?"  # noqa: S608
+                f"SELECT app, {sums} FROM requests WHERE {window}"  # noqa: S608
                 " GROUP BY app ORDER BY requests DESC, app",
                 since,
+                until,
             )
+            # Every request a model served, including streams that broke after it answered.
             by_model = rows(
-                "SELECT model_used AS model, COUNT(*) AS requests,"
-                " COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,"
-                " COALESCE(SUM(completion_tokens), 0) AS completion_tokens,"
-                " ROUND(COALESCE(SUM(cost_usd), 0), 6) AS cost_usd,"
+                f"SELECT model_used AS model, {sums},"  # noqa: S608
                 " CAST(AVG(latency_ms) AS INTEGER) AS avg_latency_ms"
-                " FROM requests WHERE ts >= ? AND status = 'ok'"
+                f" FROM requests WHERE {window} AND model_used IS NOT NULL"
                 " GROUP BY model_used ORDER BY requests DESC, model_used",
                 since,
+                until,
             )
             errors = rows(
-                "SELECT error AS code, COUNT(*) AS count FROM requests"
-                " WHERE ts >= ? AND status != 'ok'"
+                "SELECT error AS code, COUNT(*) AS count FROM requests"  # noqa: S608
+                f" WHERE {window} AND status != 'ok'"
                 " GROUP BY error ORDER BY count DESC, error",
                 since,
+                until,
             )
             failed_attempts = rows(
                 "SELECT a.model, a.outcome, COUNT(*) AS count"
                 " FROM attempts a JOIN requests r ON r.id = a.request_id"
-                " WHERE r.ts >= ? AND a.outcome != 'ok'"
+                " WHERE r.ts >= ? AND r.ts <= ? AND a.outcome != 'ok'"
                 " GROUP BY a.model, a.outcome ORDER BY count DESC, a.model, a.outcome",
                 since,
+                until,
             )
+            month_spend = conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0) FROM requests WHERE ts >= ? AND ts <= ?",
+                (month_since, until),
+            ).fetchone()[0]
+            conn.execute("COMMIT")
         exhausted: dict[str, int] = {}
         for row in failed_attempts:
             if row["outcome"] in EXHAUSTED:
@@ -224,8 +242,9 @@ class Ledger:
                 {"model": m, "count": n}
                 for m, n in sorted(exhausted.items(), key=lambda kv: (-kv[1], kv[0]))
             ],
+            "month_spend": float(month_spend),
         }
 
-    async def usage(self, since: str) -> dict:
-        """Metadata totals since an ISO time (UTC, 'YYYY-MM-DDTHH:MM:SSZ'). Never content."""
-        return await asyncio.to_thread(self._usage, since)
+    async def usage(self, since: str, until: str, month_since: str) -> dict:
+        """Metadata totals between two ISO times (UTC, 'YYYY-MM-DDTHH:MM:SSZ'). Never content."""
+        return await asyncio.to_thread(self._usage, since, until, month_since)

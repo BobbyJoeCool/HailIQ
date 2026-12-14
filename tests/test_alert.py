@@ -1,4 +1,5 @@
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -61,8 +62,8 @@ def test_unwritable_log_alerts():
             lambda r: httpx.Response(503, json={"status": "degraded", "db": "not_writable"})
         )
     )
-    problems, _ = check("http://x", None, 80, client)
-    assert problems == ["/health returned 503: status degraded, db not_writable."]
+    problems, _ = check("http://x", ADMIN, 80, client)
+    assert problems[0] == "/health returned 503: status degraded, db not_writable."
 
 
 def test_wrong_admin_key_alerts(settings, registry, ledger):
@@ -75,10 +76,50 @@ def test_wrong_admin_key_alerts(settings, registry, ledger):
     assert problems == ["/usage returned 401: check HAILIQ_ADMIN_KEY."]
 
 
-def test_no_admin_key_checks_health_only(settings, registry, ledger):
-    problems, summary = check("http://testserver", None, 80, gateway(settings, registry, ledger))
-    assert problems == []
-    assert "Spend not checked: HAILIQ_ADMIN_KEY is not set." in summary
+def test_no_admin_key_is_a_problem_not_a_footnote(settings, registry, ledger):
+    problems, _ = check("http://testserver", None, 80, gateway(settings, registry, ledger))
+    assert problems == [
+        "Spend is not being checked: HAILIQ_ADMIN_KEY is not set (or run with --no-spend-check)."
+    ]
+
+
+def test_up_but_not_ready_alerts(settings, ledger):
+    from hailiq.apps import AppRegistry
+
+    client = gateway(settings, AppRegistry([]), ledger)  # no apps enabled
+    problems, _ = check("http://testserver", ADMIN, 80, client)
+    assert problems[0].startswith("HailIQ is up but can't serve chat: 0 apps enabled")
+
+
+@pytest.mark.parametrize(
+    "health, usage",
+    [
+        (httpx.Response(200, text="<html>proxy page</html>"), None),
+        (httpx.Response(200, json=["not", "a", "dict"]), None),
+        (
+            httpx.Response(200, json={"status": "ok", "ready": True}),
+            httpx.Response(200, json={"surprise": True}),
+        ),
+    ],
+)
+def test_unexpected_replies_alert_instead_of_crashing(health, usage):
+    def handler(request):
+        return health if request.url.path == "/health" else usage
+
+    problems, _ = check("http://x", ADMIN, 80, httpx.Client(transport=httpx.MockTransport(handler)))
+    assert len(problems) == 1
+
+
+def test_undelivered_alert_exits_2(monkeypatch, capsys):
+    from hailiq import alert
+
+    settings = Settings(_env_file=None, hailiq_ntfy_url="https://ntfy.example/t")
+    monkeypatch.setattr(alert, "get_settings", lambda: settings)
+    monkeypatch.setattr(alert, "check", lambda *a: ([], ["fine"]))
+    monkeypatch.setattr(alert, "notify", lambda *a, **k: False)
+    assert alert.main(["--always", "--url", "http://x"]) == 2
+    monkeypatch.setattr(alert, "notify", lambda *a, **k: True)
+    assert alert.main(["--always", "--url", "http://x"]) == 0
 
 
 def test_notify_posts_to_ntfy_with_token():

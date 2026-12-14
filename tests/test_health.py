@@ -11,6 +11,10 @@ def test_health_needs_no_key(client):
         "status": "ok",
         "version": __version__,
         "db": "ok",
+        "ready": True,
+        "apps_enabled": 2,
+        "aliases_available": 5,
+        "aliases_total": 5,
         "cooldowns": {"models": 0, "providers": 0},
     }
 

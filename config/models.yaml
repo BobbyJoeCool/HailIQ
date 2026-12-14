@@ -3,15 +3,25 @@
 #
 # tier: free | paid      (paid needs paid_allowed on the app, and stays under the monthly cap)
 # data: no-train | may-train
-#   no-train  = the provider's API terms say it does not train on or keep your prompts
+#   no-train  = the provider's API terms say it does not train models on your prompts.
+#               It does NOT mean zero retention: OpenAI and Groq may keep API data for up
+#               to 30 days for abuse monitoring unless zero data retention is set up on the
+#               account. Check the account's own settings, not just the default terms.
 #   may-train = it might (free tiers often do). When unsure, use may-train.
 # Requests with privacy: no-train never reach a may-train model, even during fallback.
+#
+# tier: free is a label HailIQ trusts. It is only true if that provider's key is on an
+# account with no billing attached (for Gemini: an AI Studio key from a project without
+# billing). On a billed account "free" models can cost money outside the cap; if a provider
+# reports a charge for a free model, HailIQ logs it and counts it against the cap.
 # tools: true            (optional) the model returns valid tool calls. Only these models get
 #                        requests that send tools. Set it from hailiq-check-models --tools.
 
 cooldown_seconds: 300          # skip a model this long after a rate limit, quota error or timeout
 request_timeout_seconds: 60
 monthly_paid_cap_usd: 10.00
+total_timeout_seconds: 120     # one deadline for a request across all its fallback attempts
+paid_max_output_tokens: 8192   # paid calls get this output limit unless they ask for less
 
 # Default data policy per provider; a model entry can override it.
 # VERIFY each provider's current API data policy before trusting a no-train tag.

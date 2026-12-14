@@ -9,6 +9,18 @@ from hailiq.cooldown import Cooldowns
 from hailiq.db import Ledger
 from hailiq.main import create_app
 
+# Paid calls need a known price (they are refused otherwise), so give the fake one a price.
+litellm.register_model(
+    {
+        "openai/gpt-paid": {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "litellm_provider": "openai",
+            "mode": "chat",
+        }
+    }
+)
+
 GOOD_KEY = "hq_test-good-key"
 SCRIBE_KEY = "hq_test-scribe-key"
 DISABLED_KEY = "hq_test-disabled-key"

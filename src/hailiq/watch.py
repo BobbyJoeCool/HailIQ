@@ -13,17 +13,22 @@ Weekly on Voyager:
 4. Writes data/reports/models-<date>.md and sends a short summary to ntfy.
 
 Suggested entries always say `data: may-train`: check the provider's terms before changing it.
+Only models the provider's list proves free (OpenRouter :free, all prices zero) are probed;
+others are listed as leads to check by hand.
 """
 
 import argparse
 import asyncio
 import difflib
 import json
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
+import yaml
 
 from . import check
 from .catalog import Catalog, ModelEntry, load_catalog
@@ -61,6 +66,7 @@ class Gone:
     model: str
     aliases: list[str]
     suggestions: list[str]  # full LiteLLM model names, best first
+    needs_tools: bool = False  # the gone model was tools: true, so a replacement must be too
 
 
 @dataclass
@@ -74,6 +80,7 @@ class Report:
     unchecked: dict[str, str]  # provider -> why its list could not be read
     probes: dict[str, Probe]
     tiers: dict[str, str]  # full model name -> suggested tier
+    notes: list[str] = field(default_factory=list)
 
     @property
     def problems(self) -> bool:
@@ -89,28 +96,46 @@ def provider_id(model: str) -> tuple[str, str]:
     return provider, rest
 
 
-def parse_listing(provider: str, payload: dict) -> dict[str, Listed]:
-    if provider == "gemini":
-        out = {}
-        for m in payload.get("models", []):
-            if "generateContent" in m.get("supportedGenerationMethods", []):
-                mid = str(m.get("name", "")).removeprefix("models/")
-                out[mid] = Listed(mid)
-        return out
-    out = {}
-    for m in payload.get("data", []):
-        mid = str(m.get("id", ""))
-        if not mid:
+# Model IDs as providers write them. Anything else is skipped: names end up in Markdown and
+# in copyable YAML, so they must not carry markup, quotes or newlines.
+_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$")
+MAX_MODELS = 5000
+MAX_PAGES = 20
+
+
+def _openrouter_free(model: dict) -> bool | None:
+    """Free only if it is a :free model and every listed price is zero. None if unclear."""
+    pricing = model.get("pricing")
+    if not isinstance(pricing, dict) or not pricing:
+        return None
+    try:
+        zero = all(float(v) == 0 for v in pricing.values())
+    except (TypeError, ValueError):
+        return None
+    return zero and str(model.get("id", "")).endswith(":free")
+
+
+def parse_listing(provider: str, payload) -> dict[str, Listed]:
+    if not isinstance(payload, dict):
+        return {}
+    items = payload.get("models" if provider == "gemini" else "data")
+    out: dict[str, Listed] = {}
+    for m in items if isinstance(items, list) else []:
+        if not isinstance(m, dict) or len(out) >= MAX_MODELS:
+            continue
+        if provider == "gemini":
+            methods = m.get("supportedGenerationMethods")
+            if not isinstance(methods, list) or "generateContent" not in methods:
+                continue
+            mid = str(m.get("name", "")).removeprefix("models/")
+        else:
+            mid = str(m.get("id", ""))
+        if not _MODEL_ID.match(mid):
             continue
         if provider == "openrouter":
-            pricing = m.get("pricing") or {}
-            try:
-                free = all(float(pricing.get(k, 1)) == 0 for k in ("prompt", "completion"))
-            except (TypeError, ValueError):
-                free = None
             params = m.get("supported_parameters")
             tools = "tools" in params if isinstance(params, list) else None
-            out[mid] = Listed(mid, free, tools)
+            out[mid] = Listed(mid, _openrouter_free(m), tools)
         else:
             out[mid] = Listed(mid)
     return out
@@ -121,23 +146,24 @@ async def fetch_listing(provider: str, key: str, client: httpx.AsyncClient) -> L
     listing = Listing(provider)
     try:
         if provider == "gemini":
-            token = None
-            while True:
+            token, seen = None, set()
+            for _ in range(MAX_PAGES):
                 params = {"pageSize": 1000, **({"pageToken": token} if token else {})}
                 r = await client.get(url, params=params, headers={"x-goog-api-key": key})
                 r.raise_for_status()
                 payload = r.json()
                 listing.models.update(parse_listing(provider, payload))
-                token = payload.get("nextPageToken")
-                if not token:
+                token = payload.get("nextPageToken") if isinstance(payload, dict) else None
+                if not token or token in seen:
                     break
+                seen.add(token)
         else:
             r = await client.get(url, headers={"Authorization": f"Bearer {key}"})
             r.raise_for_status()
             listing.models = parse_listing(provider, r.json())
     except httpx.HTTPStatusError as exc:
         listing.error = f"HTTP {exc.response.status_code}"
-    except (httpx.HTTPError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - one provider's bad answer must not end the run
         listing.error = type(exc).__name__
     if listing.error is None and not listing.models:
         listing.error = "empty list"
@@ -148,12 +174,12 @@ async def fetch_listing(provider: str, key: str, client: httpx.AsyncClient) -> L
 
 
 def guess_tier(catalog: Catalog, provider: str, listed: Listed) -> str:
-    """OpenRouter says what's free. Otherwise copy the tier models.yaml uses for that provider
-    when it is the same for all of them; when unsure, say paid (so it never gets probed)."""
+    """'free' only where the provider's own list proves it (an OpenRouter :free model with
+    every price zero). Elsewhere a key's billing can't be seen from here, so 'unknown':
+    those models are never probed automatically. Probe them by hand once added."""
     if provider == "openrouter":
         return "free" if listed.free else "paid"
-    tiers = {e.tier for e in catalog.models() if e.provider == provider}
-    return tiers.pop() if len(tiers) == 1 else "paid"
+    return "unknown"
 
 
 def _interesting(provider: str, listed: Listed) -> bool:
@@ -186,7 +212,7 @@ def compare(
                 pool,
                 key=lambda m: (-difflib.SequenceMatcher(None, entry.model, m).ratio(), m),
             )
-            gone.append(Gone(entry.model, aliases, best[:SUGGESTIONS]))
+            gone.append(Gone(entry.model, aliases, best[:SUGGESTIONS], entry.tools))
         if provider not in previous:
             baseline[provider] = len(listing.models)
             continue
@@ -232,14 +258,27 @@ async def _gather_probes(
 # --- The report ---------------------------------------------------------------------------
 
 
-def yaml_entry(model: str, tier: str, probe_result: Probe | None) -> str:
-    tools = ", tools: true" if probe_result and probe_result.tools == "ok" else ""
-    line = f"- {{ model: {model}, tier: {tier}, data: may-train{tools} }}"
-    if probe_result is None:
-        return line + "   # not probed"
-    if probe_result.answers != "ok":
-        return line + f"   # probe failed: {probe_result.answers}"
-    return line
+def yaml_entry(model: str, tier: str, probe_result: Probe) -> str:
+    """One models.yaml line. Only models that passed their probes get here."""
+    entry = {"model": model, "tier": tier, "data": "may-train"}
+    if probe_result.tools == "ok":
+        entry["tools"] = True
+    return "- " + yaml.safe_dump(entry, default_flow_style=True, sort_keys=False).strip()
+
+
+def _text(value: str) -> str:
+    """Provider text for Markdown: one line, no backticks, shown as code."""
+    return "`" + " ".join(str(value).replace("`", "'").split())[:200] + "`"
+
+
+def _passes(p: Probe | None, needs_tools: bool) -> bool:
+    return p is not None and p.answers == "ok" and (not needs_tools or p.tools == "ok")
+
+
+def _state(p: Probe | None) -> str:
+    if p is None:
+        return "not probed"
+    return f"answers {_text(p.answers)}, tools {_text(p.tools or '-')}"
 
 
 def render(report: Report) -> str:
@@ -248,7 +287,7 @@ def render(report: Report) -> str:
     out.append("")
     out.append(f"## Models in models.yaml ({report.checked} free models probed)")
     if report.failing:
-        out += [f"- **{m}**: {why}" for m, why in report.failing]
+        out += [f"- **{m}**: {_text(why)}" for m, why in report.failing]
     else:
         out.append("All answered (and tool-tagged ones called the tool).")
     out.append("")
@@ -256,11 +295,11 @@ def render(report: Report) -> str:
     if not report.gone:
         out.append("None.")
     for g in report.gone:
-        out.append(f"- **{g.model}** (in {', '.join(g.aliases)})")
+        need = ", needs tools" if g.needs_tools else ""
+        out.append(f"- **{g.model}** (in {', '.join(g.aliases)}{need})")
         for s in g.suggestions:
-            p = report.probes.get(s)
-            state = "not probed" if p is None else f"answers {p.answers}, tools {p.tools or '-'}"
-            out.append(f"  - possible replacement: {s} ({report.tiers.get(s, '?')}; {state})")
+            state = _state(report.probes.get(s))
+            out.append(f"  - lead: {s} ({report.tiers.get(s, '?')}; {state})")
         if not g.suggestions:
             out.append("  - no replacement found at that provider")
     out.append("")
@@ -269,9 +308,7 @@ def render(report: Report) -> str:
         out.append("None.")
     for models in report.new.values():
         for m in models:
-            p = report.probes.get(m)
-            state = "not probed" if p is None else f"answers {p.answers}, tools {p.tools or '-'}"
-            out.append(f"- {m} ({report.tiers.get(m, '?')}; {state})")
+            out.append(f"- {m} ({report.tiers.get(m, '?')}; {_state(report.probes.get(m))})")
     if report.baseline:
         out.append("")
         out += [
@@ -281,28 +318,28 @@ def render(report: Report) -> str:
     if report.unchecked:
         out.append("")
         out.append("## Could not check")
-        out += [f"- {p}: {why}" for p, why in report.unchecked.items()]
+        out += [f"- {p}: {_text(why)}" for p, why in report.unchecked.items()]
+    if report.notes:
+        out.append("")
+        out += [f"Note: {n}" for n in report.notes]
 
+    # Only models that passed what the old one needed (an answer, and a tool call if it was
+    # tools: true) become copyable YAML. The rest stay leads above, to try by hand.
     suggestion_lines = []
     for g in report.gone:
-        if not g.suggestions:
+        pick = next(
+            (s for s in g.suggestions if _passes(report.probes.get(s), g.needs_tools)), None
+        )
+        if pick is None:
             continue
-        passed = [s for s in g.suggestions if report.probes.get(s, Probe("", "")).answers == "ok"]
-        pick = (passed or g.suggestions)[0]
         suggestion_lines.append(f"# {', '.join(g.aliases)}: replace {g.model} (gone)")
-        tier = report.tiers.get(pick, "paid")
-        suggestion_lines.append(yaml_entry(pick, tier, report.probes.get(pick)))
+        suggestion_lines.append(yaml_entry(pick, report.tiers[pick], report.probes[pick]))
     working_new = [
-        m
-        for ms in report.new.values()
-        for m in ms
-        if report.probes.get(m, Probe("", "")).answers == "ok"
+        m for ms in report.new.values() for m in ms if _passes(report.probes.get(m), False)
     ]
     if working_new:
         suggestion_lines.append("# new and working; add to an alias if wanted")
-        suggestion_lines += [
-            yaml_entry(m, report.tiers.get(m, "paid"), report.probes.get(m)) for m in working_new
-        ]
+        suggestion_lines += [yaml_entry(m, report.tiers[m], report.probes[m]) for m in working_new]
     if suggestion_lines:
         out += ["", "## Suggested models.yaml change", ""]
         out.append("Check each provider's data terms before changing `data: may-train`.")
@@ -354,7 +391,7 @@ async def build_report(
         )
     gone, new, baseline = compare(catalog, listings, previous)
 
-    # 3. Probe suggestions and new models that look free.
+    # 3. Probe suggestions and new models the provider's own list shows as free.
     tiers: dict[str, str] = {}
     wanted: list[str] = []
     for model in [s for g in gone for s in g.suggestions] + [m for ms in new.values() for m in ms]:
@@ -380,18 +417,42 @@ async def build_report(
     return report, listings
 
 
+def load_previous(state_file: Path) -> tuple[dict[str, list[str]], str | None]:
+    """Last week's lists. A damaged file starts over (and says so) instead of ending the run."""
+    if not state_file.exists():
+        return {}, None
+    try:
+        data = json.loads(state_file.read_text())
+        if isinstance(data, dict) and all(
+            isinstance(k, str) and isinstance(v, list) and all(isinstance(i, str) for i in v)
+            for k, v in data.items()
+        ):
+            return data, None
+    except (ValueError, OSError):
+        pass
+    return {}, f"{state_file.name} was damaged; this run starts the lists over."
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
 async def _main(settings: Settings) -> int:
     catalog = load_catalog(settings.models_file)
     state_file = settings.data_dir / "model-lists.json"
-    previous = json.loads(state_file.read_text()) if state_file.exists() else {}
+    previous, note = load_previous(state_file)
     date = datetime.now(UTC).strftime("%Y-%m-%d")
     async with httpx.AsyncClient(timeout=30) as client:
         report, listings = await build_report(catalog, settings, previous, client, date)
+    if note:
+        report.notes.append(note)
     reports = settings.data_dir / "reports"
     reports.mkdir(parents=True, exist_ok=True)
     path = reports / f"models-{date}.md"
-    path.write_text(render(report))
-    state_file.write_text(json.dumps(snapshot(listings, previous), indent=1, sort_keys=True))
+    _write_atomic(path, render(report))
+    _write_atomic(state_file, json.dumps(snapshot(listings, previous), indent=1, sort_keys=True))
     title = "HailIQ models need attention" if report.problems else "HailIQ weekly model report"
     notify(settings, title, f"{summary(report)}\nReport: {path}", urgent=report.problems)
     return 1 if report.problems else 0

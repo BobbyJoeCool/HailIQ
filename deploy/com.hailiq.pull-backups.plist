@@ -2,7 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   Copies HailIQ's nightly backups from Voyager to this Mac, every day at 8:00
-  (or when the Mac next wakes). Needs `ssh voyager` to work without a password prompt.
+  (or when the Mac next wakes), and deletes copies older than 90 days.
+  Needs `ssh voyager` to work without a password prompt.
   Install:
     cp deploy/com.hailiq.pull-backups.plist ~/Library/LaunchAgents/
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hailiq.pull-backups.plist
@@ -17,7 +18,7 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>mkdir -p "$HOME/Backups/HailIQ" &amp;&amp; /usr/bin/rsync -a voyager:hailiq/data/backups/ "$HOME/Backups/HailIQ/"</string>
+    <string>mkdir -p "$HOME/Backups/HailIQ" &amp;&amp; /usr/bin/rsync -a --exclude .lock voyager:hailiq/data/backups/ "$HOME/Backups/HailIQ/" &amp;&amp; /usr/bin/find "$HOME/Backups/HailIQ" -name '*.db' -mtime +90 -delete</string>
   </array>
   <key>StartCalendarInterval</key>
   <dict>

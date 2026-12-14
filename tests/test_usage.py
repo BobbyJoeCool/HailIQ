@@ -87,10 +87,11 @@ def test_admin_key_reads_usage(usage_client, ledger):
         "openai/gpt-paid": 1,
     }
     assert body["errors"] == [{"code": "all_models_failed", "count": 1}]
-    # Free-tier exhaustion: busy or out-of-quota attempts per model (not bad requests)
+    # Busy or out-of-quota attempts per model: not bad requests, and not cooldown skips
+    # (those can follow an auth failure)
     assert body["exhausted"] == [
-        {"model": "groq/fast-a", "count": 2},
         {"model": "gemini/fast-c", "count": 1},
+        {"model": "groq/fast-a", "count": 1},
     ]
     assert {"model": "openrouter/vendor/fast-b:free", "outcome": "bad_request", "count": 1} in (
         body["failed_attempts"]
@@ -98,6 +99,7 @@ def test_admin_key_reads_usage(usage_client, ledger):
     assert body["month"] == {
         "since": MONTH,
         "spend_usd": 0.25,
+        "reserved_usd": 0.0,
         "cap_usd": 1.0,
         "percent_of_cap": 25.0,
     }

@@ -122,9 +122,15 @@ def test_cooldown_skips_model_without_calling_it(client, provider, clock):
 
 
 def test_rate_limit_cools_down_only_that_model(client, provider):
-    provider.fail(OPENROUTER.model, err(litellm.RateLimitError, OPENROUTER.model))
-    post(client, mode="free", privacy="open")  # groq answers; openrouter never tried
-    assert provider.models == [GROQ.model]
+    from hailiq.cooldown import model_key, provider_key
+
+    provider.fail(GROQ.model, err(litellm.RateLimitError, GROQ.model))
+    r = post(client, model="two-groq")
+    assert r.headers["x-hailiq-model"] == GROQ_B.model  # same provider, other model answers
+    cooldowns = client.app.state.gateway.cooldowns
+    assert cooldowns.blocked(model_key(GROQ.model))
+    assert not cooldowns.blocked(model_key(GROQ_B.model))
+    assert not cooldowns.blocked(provider_key("groq"))
 
 
 def test_auth_failure_cools_down_whole_provider(client, provider, clock):
@@ -253,7 +259,8 @@ def test_cap_reached_free_first_stops_after_free(client, provider, ledger):
     for m in (GROQ, OPENROUTER, GEMINI):
         provider.fail(m.model, err(litellm.RateLimitError, m.model))
     r = post(client, SCRIBE_KEY, mode="free-first", privacy="open")
-    assert r.status_code == 503
+    assert r.status_code == 402  # says the cap stopped it, not that providers are down
+    assert r.json()["error"]["code"] == "paid_cap_reached"
     assert OPENAI.model not in provider.models
 
 
@@ -321,12 +328,14 @@ def test_requests_and_attempts_are_logged_without_content(client, provider, sett
     assert private_prompt not in dump and "Hi from" not in dump
 
 
-def test_failure_reason_is_logged(client, provider, caplog):
+def test_failure_is_logged_by_outcome_not_provider_text(client, provider, caplog):
     provider.fail(GROQ.model, err(litellm.RateLimitError, GROQ.model))
     with caplog.at_level("WARNING", logger="hailiq.router"):
-        post(client)
+        r = post(client)
     line = next(r.getMessage() for r in caplog.records if "rate_limited" in r.getMessage())
-    assert GROQ.model in line and "upstream said no" in line
+    assert GROQ.model in line and "http=429" in line
+    assert f"request={r.headers['x-hailiq-request-id']}" in line
+    assert "upstream said no" not in caplog.text
 
 
 # --- tool calling -----------------------------------------------------------
@@ -412,3 +421,124 @@ def test_redaction_leaves_ordinary_errors_alone():
 
     msg = "Rate limit reached for model openai/gpt-oss-120b in organization on tokens per minute"
     assert short(Exception(msg)) == msg
+
+
+# --- classification (review finding 9) ---------------------------------------------------
+
+
+def status_error(code: int, model: str = GROQ.model) -> litellm.APIError:
+    return litellm.APIError(code, "upstream said no", "groq", model)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        err(
+            litellm.UnprocessableEntityError,
+            GROQ.model,
+            response=httpx.Response(422, request=httpx.Request("POST", "https://p.test")),
+        ),
+        status_error(400),
+        status_error(413),
+        status_error(422),
+    ],
+)
+def test_other_client_errors_return_at_once_without_cooldown(client, provider, exc):
+    from hailiq.cooldown import model_key
+
+    provider.fail(GROQ.model, exc)
+    r = post(client)
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "provider_bad_request"
+    assert provider.models == [GROQ.model]
+    assert not client.app.state.gateway.cooldowns.blocked(model_key(GROQ.model))
+
+
+@pytest.mark.parametrize(
+    ("code", "outcome"),
+    [
+        (429, "rate_limited"),
+        (401, "auth_failed"),
+        (403, "not_permitted"),
+        (404, "not_found"),
+        (500, "provider_error"),
+        (503, "provider_error"),
+    ],
+)
+def test_bare_status_errors_are_classified_by_status(code, outcome):
+    from hailiq.providers import classify
+
+    assert classify(status_error(code), GROQ).outcome == outcome
+
+
+def test_local_bug_falls_back_without_sidelining_the_model(client, provider):
+    from hailiq.cooldown import model_key
+
+    provider.fail(GROQ.model, KeyError("choices"))
+    r = post(client)
+    assert r.headers["x-hailiq-model"] == OPENROUTER.model
+    assert not client.app.state.gateway.cooldowns.blocked(model_key(GROQ.model))
+
+
+# --- no content or keys in logs (review finding 3) ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "exc_cls", [litellm.RateLimitError, litellm.ServiceUnavailableError, litellm.BadRequestError]
+)
+def test_provider_text_echoing_the_prompt_never_reaches_logs(client, provider, caplog, exc_cls):
+    canary = "zebra-" + "umbrella-7731"
+    provider.fail(
+        GROQ.model,
+        exc_cls(
+            message=f"bad input {canary} with key sk-proj-AAAA1111BBBB2222",
+            llm_provider="groq",
+            model=GROQ.model,
+        ),
+    )
+    with caplog.at_level("DEBUG"):
+        post(client, messages=[{"role": "user", "content": canary}])
+    assert canary not in caplog.text
+    assert "sk-proj" not in caplog.text
+
+
+def test_unexpected_local_error_text_never_reaches_logs(client, provider, caplog):
+    canary = "zebra-" + "umbrella-7731"
+    provider.fail(GROQ.model, RuntimeError(f"weird {canary}"))
+    with caplog.at_level("DEBUG"):
+        post(client)
+    assert canary not in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_stream_failure_text_never_reaches_logs(client, monkeypatch, caplog):
+    canary = "zebra-" + "umbrella-7731"
+
+    class Chunk:
+        def model_dump(self):
+            return {
+                "id": "x",
+                "object": "chat.completion.chunk",
+                "model": "m",
+                "choices": [{"index": 0, "delta": {"content": "Hel"}}],
+            }
+
+    class Broken:
+        sent = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self.sent:
+                self.sent = True
+                return Chunk()
+            raise litellm.APIConnectionError(message=canary, llm_provider="groq", model=GROQ.model)
+
+    async def acompletion(**_):
+        return Broken()
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    with caplog.at_level("DEBUG"):
+        client.post("/v1/chat/completions", json=BODY | {"stream": True}, headers=auth())
+    assert canary not in caplog.text

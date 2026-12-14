@@ -47,6 +47,11 @@ class Settings(BaseSettings):
     # Host address HailIQ is published on (compose.yaml); hailiq-alert calls it there.
     hailiq_bind: str = "127.0.0.1"
 
+    # Request limits. Bodies over this many bytes get 413 before they are parsed.
+    hailiq_max_request_bytes: int = 4 * 1024 * 1024
+    # Requests one app may have in flight at once; more get 429.
+    hailiq_max_inflight_per_app: int = 8
+
     # Admin key for /usage (not an app key). Unset means /usage is turned off.
     hailiq_admin_key: SecretStr | None = None
     # ntfy topic URL for alerts and the weekly model report. Unset means print only.

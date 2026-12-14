@@ -30,7 +30,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]  # pinned: the build backend runs at install time
 build-backend = "hatchling.build"
 
 [tool.uv]

@@ -76,7 +76,7 @@ def test_tools_tag_is_optional_and_defaults_off():
         (
             {
                 "aliases": {
-                    "f": [{"model": "a/b", "tier": "free", "data": "no-train", "tools": "yes"}]
+                    "f": [{"model": "groq/b", "tier": "free", "data": "no-train", "tools": "yes"}]
                 }
             },
             "tools must be true or false",
@@ -84,9 +84,48 @@ def test_tools_tag_is_optional_and_defaults_off():
         (
             {
                 "monthly_paid_cap_usd": -1,
-                "aliases": {"f": [{"model": "a/b", "tier": "free", "data": "no-train"}]},
+                "aliases": {"f": [{"model": "groq/b", "tier": "free", "data": "no-train"}]},
             },
             "cap",
+        ),
+        (
+            {
+                "cooldown_seconds": float("nan"),
+                "aliases": {"f": [{"model": "groq/b", "tier": "free", "data": "no-train"}]},
+            },
+            "finite",
+        ),
+        (
+            {
+                "request_timeout_seconds": float("inf"),
+                "aliases": {"f": [{"model": "groq/b", "tier": "free", "data": "no-train"}]},
+            },
+            "finite",
+        ),
+        (
+            {"aliases": {"f": [{"model": "acme/b", "tier": "free", "data": "no-train"}]}},
+            "unknown provider",
+        ),
+        ({"providers": {"acme": {"data": "no-train"}}, "aliases": {"f": []}}, "unknown provider"),
+        (
+            {
+                "aliases": {
+                    "f": [{"model": "groq/b", "tier": "free", "data": "no-train"}],
+                    "g": [{"model": "groq/b", "tier": "paid", "data": "no-train"}],
+                }
+            },
+            "described the same way",
+        ),
+        (
+            {
+                "aliases": {
+                    "f": [
+                        {"model": "groq/b", "tier": "free", "data": "no-train"},
+                        {"model": "groq/b", "tier": "free", "data": "no-train"},
+                    ]
+                }
+            },
+            "listed twice",
         ),
     ],
 )
@@ -102,6 +141,7 @@ def test_reload_keeps_old_config_on_error(settings, registry, ledger, tmp_path):
 
     good = {"aliases": {"fast": [{"model": "groq/a", "tier": "free", "data": "no-train"}]}}
     (tmp_path / "models.yaml").write_text(yaml.safe_dump(good))
+    (tmp_path / "apps.yaml").write_text("apps: {}\n")
     app = create_app(settings, registry, ledger=ledger)
     client = TestClient(app)
 
@@ -122,3 +162,15 @@ def test_startup_fails_on_bad_catalog(settings, registry, ledger, tmp_path):
     (tmp_path / "models.yaml").write_text("aliases: {}")
     with pytest.raises(CatalogError):
         create_app(settings, registry, ledger=ledger)
+
+
+def test_duplicate_yaml_keys_are_rejected(tmp_path):
+    from hailiq.catalog import load_catalog
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "monthly_paid_cap_usd: 10\nmonthly_paid_cap_usd: 1000\n"
+        "aliases:\n  f:\n    - { model: groq/b, tier: free, data: no-train }\n"
+    )
+    with pytest.raises(CatalogError, match="duplicate key 'monthly_paid_cap_usd'"):
+        load_catalog(path)

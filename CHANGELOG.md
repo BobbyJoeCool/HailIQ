@@ -19,6 +19,42 @@
 - CI: ruff and pytest on every push.
 - MIT license.
 
+### Fixed (code review, Dec 14, 2026)
+- Monthly cap: each paid attempt reserves its worst-case cost under a lock right before it
+  is made (concurrent requests and late free-first fallbacks can't overshoot); paid calls
+  always carry an output limit (`paid_max_output_tokens`); missing usage, unknown prices,
+  timeouts and disconnects book the worst case instead of $0; an unreadable spend log
+  refuses paid calls. A free model that reports a charge is logged and counted.
+- Only plain function tools are accepted (no provider-hosted tools); images must be inline
+  `data:` URLs; unsupported OpenAI options get a 400; `n` is at most 4.
+- Logs and errors no longer carry provider error text or exception messages: outcome, HTTP
+  status and a request ID (`X-HailIQ-Request-Id`). LiteLLM's own logging is silenced.
+- Limits: 4 MB request bodies (413 before parsing), 8 requests in flight per app (429), one
+  deadline across all fallback attempts (`total_timeout_seconds`, 504).
+- Streaming: commits to a provider only at the first real output; mid-stream failures mark
+  the attempt and cool the model down; disconnects are recorded; upstream streams are closed;
+  pending log writes finish at shutdown; the usage chunk is sent only when asked for.
+- Classification: other 4xx errors (including 422) return at once without cooldown; local
+  bugs fall back without sidelining the model.
+- `apps.yaml`: strict booleans, hex hashes, no duplicate keys; a missing or empty file on
+  reload keeps the running apps; `hailiq-new-key` locks and replaces the file atomically.
+  New `min_privacy: no-train` locks an app's key to no-train.
+- `models.yaml`: duplicate keys, unknown providers, non-finite numbers and conflicting
+  metadata for one model are rejected.
+- `/health` reports readiness (enabled apps, usable aliases) and writes at most every 10 s;
+  `hailiq-alert` alerts on not-ready, malformed replies and a missing admin key, and exits 2
+  when ntfy refuses the alert.
+- `/usage` reads one snapshot with fixed bounds, counts routing rejections and failed
+  streams, and no longer counts cooldown skips as quota exhaustion.
+- Restore checks the schema, stages the copy, and saves the current log first; backups use
+  unique staging files and a lock; scheduled jobs run with `docker compose run`.
+- Model watch probes only models the provider proves free, offers YAML only for replacements
+  that passed what the old model needed, and survives bad provider data and a damaged state file.
+- CI installs with `--locked`, adds a weekly `uv audit`; base images and the build backend
+  are pinned; Dependabot proposes updates with a 7-day cooldown.
+- Docs: `no-train` means no training, not zero retention; `tier: free` needs an unbilled key;
+  Linux bind-mount ownership; trust boundaries in `deploy/OPERATIONS.md`.
+
 ### Changed
 - Mistral removed (its free plan was never turned on).
 - Key-shaped strings in provider error messages are redacted before they are logged or put in a probe report.

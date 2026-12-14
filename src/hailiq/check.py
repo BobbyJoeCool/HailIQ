@@ -8,6 +8,7 @@ With --tools, each model must call a test tool instead; use the result to set `t
 import argparse
 import asyncio
 import json
+import sys
 import time
 from typing import Any
 
@@ -88,8 +89,14 @@ def tag_advice(entries: list[ModelEntry], results: list[str]) -> list[str]:
 async def _main(include_paid: bool, alias: str | None, tools: bool = False) -> int:
     settings = get_settings()
     catalog = load_catalog(settings.models_file)
+    if alias and alias not in catalog.aliases:
+        print(f"No alias {alias!r}. Aliases: {', '.join(catalog.aliases)}", file=sys.stderr)
+        return 2
     entries = list(dict.fromkeys(catalog.aliases[alias])) if alias else catalog.models()
     entries = [e for e in entries if include_paid or e.tier == "free"]
+    if not entries:
+        print("No models to check (paid models are skipped without --include-paid).")
+        return 0
     timeout_s = min(catalog.request_timeout_seconds, 30)
     timed = await asyncio.gather(*(_check(e, settings, timeout_s, tools) for e in entries))
     results = [r for r, _ in timed]

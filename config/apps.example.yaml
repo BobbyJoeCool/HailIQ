@@ -3,7 +3,10 @@
 #
 # default_mode:    free | free-first | paid   (used when a request sends no mode)
 # default_privacy: open | no-train            (used when a request sends no privacy)
-# paid_allowed:    may this app ever use paid models?
+# paid_allowed:    may this app ever use paid models? (true or false, not quoted)
+# min_privacy:     optional. no-train means a request from this app may never ask for open:
+#                  use it for a key that will carry sensitive data. Without it, privacy and
+#                  mode are only defaults, and a request may choose either level.
 apps:
   localdeviq:
     key_sha256: "replace-with-hash-from-hailiq-new-key"
@@ -16,4 +19,5 @@ apps:
     enabled: true
     default_mode: free-first
     default_privacy: no-train
+    min_privacy: no-train
     paid_allowed: true

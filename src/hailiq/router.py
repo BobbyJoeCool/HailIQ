@@ -3,11 +3,16 @@
 import asyncio
 import json
 import logging
+import sqlite3
 import time
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+import uuid
+import weakref
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
 from typing import Any
 
+import anyio
+import litellm
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import providers
@@ -20,7 +25,76 @@ from .errors import GatewayError, error_body
 
 log = logging.getLogger("hailiq.router")
 _background: set[asyncio.Task] = set()
-_NOT_CALLED = ("skipped_cooldown", "no_key")
+# Paid failures where the provider refused up front, so nothing was billed. Anything else
+# (timeout, 5xx, dropped connection) may have been, and books its reservation.
+_REFUSED_BEFORE_WORK = (
+    "rate_limited",
+    "auth_failed",
+    "not_permitted",
+    "not_found",
+    "bad_request",
+    "context_too_long",
+    "content_policy",
+)
+_NOT_CALLED = ("skipped_cooldown", "no_key", "cap_reached", "no_price", "deadline")
+
+
+class SpendGuard:
+    """Paid calls reserve their worst-case cost before they are made, under one lock, so
+    concurrent requests and late fallbacks can't push the month past the cap. The real cost
+    replaces the reservation once it is written to the log; when the real cost can't be
+    known (no usage, no price, a broken stream) the reservation itself is booked.
+
+    Reservations live in this process (HailIQ runs one worker). A restart mid-call forgets
+    one in-flight reservation; the provider's own spending limit is the backstop."""
+
+    def __init__(self, ledger: Ledger):
+        self.ledger = ledger
+        self.reserved = 0.0
+        self._lock = asyncio.Lock()
+
+    async def reserve(self, amount: float, cap: float) -> bool:
+        async with self._lock:
+            try:
+                spent = await self.ledger.month_spend()
+            except sqlite3.Error:
+                log.error("Spend log unreadable: paid calls are refused until it works")
+                return False
+            if spent + self.reserved + amount > cap:
+                return False
+            self.reserved += amount
+            return True
+
+    def release(self, amount: float) -> None:
+        self.reserved = max(0.0, self.reserved - amount)
+
+
+class Slots:
+    """Calls in flight per app. A buggy app can't hold every worker or burn every quota."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.busy: dict[str, int] = {}
+
+    def take(self, app: str) -> Callable[[], None]:
+        if self.busy.get(app, 0) >= self.limit:
+            raise GatewayError(
+                429,
+                f"App '{app}' already has {self.limit} requests in flight. Retry shortly.",
+                "rate_limit_error",
+                "too_many_requests",
+                {"Retry-After": "2"},
+            )
+        self.busy[app] = self.busy.get(app, 0) + 1
+        done = False
+
+        def release() -> None:
+            nonlocal done
+            if not done:
+                done = True
+                self.busy[app] -= 1
+
+        return release
 
 
 @dataclass
@@ -32,6 +106,8 @@ class Job:
     messages: list[dict[str, Any]]
     params: dict[str, Any]
     stream: bool
+    wants_usage: bool = False
+    request_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
 
 @dataclass
@@ -40,6 +116,12 @@ class Gateway:
     catalog: Catalog
     ledger: Ledger
     cooldowns: Cooldowns
+    spend: SpendGuard | None = None
+    slots: Slots | None = None
+
+    def __post_init__(self):
+        self.spend = self.spend or SpendGuard(self.ledger)
+        self.slots = self.slots or Slots(self.settings.hailiq_max_inflight_per_app)
 
 
 async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
@@ -76,9 +158,6 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
     free = [e for e in allowed if e.tier == "free"]
     paid = [e for e in allowed if e.tier == "paid"]
 
-    async def under_cap() -> bool:
-        return await gw.ledger.month_spend() < gw.catalog.monthly_paid_cap_usd
-
     if job.mode == "free":
         chosen = free
     elif job.mode == "paid":
@@ -89,16 +168,9 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
                 "permission_error",
                 "paid_not_allowed",
             )
-        if paid and not await under_cap():
-            raise GatewayError(
-                402,
-                "The monthly paid spending cap has been reached.",
-                "insufficient_quota",
-                "paid_cap_reached",
-            )
         chosen = paid
-    else:  # free-first
-        chosen = free + (paid if paid and job.app.paid_allowed and await under_cap() else [])
+    else:  # free-first; the cap is checked again right before each paid attempt
+        chosen = free + (paid if job.app.paid_allowed else [])
 
     if not chosen:
         raise GatewayError(
@@ -110,24 +182,103 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
     return chosen
 
 
-def _headers(entry: ModelEntry, attempts: list[Attempt]) -> dict[str, str]:
-    return {
-        "X-HailIQ-Model": entry.model,
-        "X-HailIQ-Provider": entry.provider,
-        "X-HailIQ-Attempts": str(sum(a.outcome not in _NOT_CALLED for a in attempts)),
-    }
+def _headers(job: Job, entry: ModelEntry | None, attempts: list[Attempt]) -> dict[str, str]:
+    headers = {"X-HailIQ-Request-Id": job.request_id}
+    if entry is not None:
+        headers |= {
+            "X-HailIQ-Model": entry.model,
+            "X-HailIQ-Provider": entry.provider,
+            "X-HailIQ-Attempts": str(sum(a.outcome not in _NOT_CALLED for a in attempts)),
+        }
+    return headers
 
 
 def _summary(attempts: list[Attempt]) -> list[dict[str, Any]]:
     return [{"model": a.model, "outcome": a.outcome} for a in attempts]
 
 
-async def run(gw: Gateway, job: Job):
-    chosen = await candidates(gw, job)
-    started = time.monotonic()
-    attempts: list[Attempt] = []
+def _paid_params(gw: Gateway, params: dict[str, Any]) -> dict[str, Any]:
+    """A paid call always has an output limit, so its worst case (and reservation) is bounded."""
+    cap = gw.catalog.paid_max_output_tokens
+    out = dict(params)
+    limit = providers.output_limit(out)
+    if limit is None or limit > cap:
+        key = "max_completion_tokens" if "max_completion_tokens" in out else "max_tokens"
+        out[key] = cap
+    return out
 
-    def record(status: str, **kw) -> RequestRecord:
+
+def _meaningful(data: dict[str, Any]) -> bool:
+    """True once a stream chunk carries something worth committing to this provider for:
+    text, a tool call, a finish, or usage. A role-only opening chunk is not enough."""
+    if data.get("usage"):
+        return True
+    for choice in data.get("choices") or []:
+        delta = choice.get("delta") or {}
+        if (
+            delta.get("content")
+            or delta.get("tool_calls")
+            or delta.get("reasoning_content")
+            or choice.get("finish_reason")
+        ):
+            return True
+    return False
+
+
+async def _close(upstream: Any) -> None:
+    aclose = getattr(upstream, "aclose", None)
+    if aclose is None:
+        return
+    with anyio.move_on_after(2, shield=True):
+        try:
+            await aclose()
+        except Exception:  # noqa: BLE001 - closing a broken stream may itself fail
+            log.debug("Closing an upstream stream failed")
+
+
+async def _save(gw: Gateway, rec: RequestRecord, reserved: float = 0.0) -> None:
+    """Write the log row, then free the reservation it replaces. If the write fails the
+    reservation stays held (paid room shrinks until restart) rather than spend going unseen."""
+    try:
+        await gw.ledger.record(rec)
+    except Exception:  # noqa: BLE001
+        log.error(
+            "Could not write the request log for app=%s; keeping $%.4f reserved", rec.app, reserved
+        )
+        return
+    if reserved:
+        gw.spend.release(reserved)
+
+
+def _save_later(gw: Gateway, rec: RequestRecord, reserved: float = 0.0) -> None:
+    # The client may have hung up (task cancelled), so log in a separate task.
+    task = asyncio.get_running_loop().create_task(_save(gw, rec, reserved))
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+async def drain(wait_s: float = 5.0) -> None:
+    """At shutdown: let pending log writes finish."""
+    if _background:
+        await asyncio.wait(set(_background), timeout=wait_s)
+
+
+@dataclass
+class Carry:
+    """Charges from paid attempts that failed but may have been billed (timeout, 5xx). They
+    are added to the request's own log row, and their reservations held until it is saved."""
+
+    cost: float = 0.0
+    reserved: float = 0.0
+
+
+async def run(gw: Gateway, job: Job):
+    started = time.monotonic()
+    deadline = started + gw.catalog.total_timeout_seconds
+    attempts: list[Attempt] = []
+    carry = Carry()
+
+    def record(status: str, cost_usd: float = 0.0, **kw) -> RequestRecord:
         return RequestRecord(
             app=job.app.name,
             endpoint="chat",
@@ -135,11 +286,35 @@ async def run(gw: Gateway, job: Job):
             mode=job.mode,
             privacy=job.privacy,
             status=status,
-            attempts=attempts,
+            attempts=list(attempts),
             latency_ms=int((time.monotonic() - started) * 1000),
+            cost_usd=cost_usd + carry.cost,
             **kw,
         )
 
+    try:
+        release_slot = gw.slots.take(job.app.name)
+    except GatewayError as exc:
+        exc.headers |= _headers(job, None, attempts)
+        await _save(gw, record("error", error=exc.code))
+        raise
+    handed_to_stream = False
+    try:
+        try:
+            chosen = await candidates(gw, job)
+        except GatewayError as exc:
+            exc.headers |= _headers(job, None, attempts)
+            await _save(gw, record("error", error=exc.code))
+            raise
+        result = await _try_models(gw, job, chosen, attempts, record, carry, deadline, release_slot)
+        handed_to_stream = isinstance(result, StreamingResponse)
+        return result
+    finally:
+        if not handed_to_stream:
+            release_slot()
+
+
+async def _try_models(gw, job, chosen, attempts, record, carry, deadline, release_slot):
     for entry in chosen:
         if gw.cooldowns.blocked(model_key(entry.model)) or gw.cooldowns.blocked(
             provider_key(entry.provider)
@@ -150,128 +325,242 @@ async def run(gw: Gateway, job: Job):
         if not api_key:
             attempts.append(Attempt(entry.model, "no_key"))
             continue
+        remaining = deadline - time.monotonic()
+        if remaining < 1:
+            attempts.append(Attempt(entry.model, "deadline"))
+            break
+
+        params, reserved = job.params, 0.0
+        if entry.tier == "paid":
+            params = _paid_params(gw, job.params)
+            try:
+                estimate = providers.estimate_max_cost(entry, job.messages, params)
+            except ValueError:
+                log.error(
+                    "request=%s paid model %s has no known price: refused",
+                    job.request_id,
+                    entry.model,
+                )
+                attempts.append(Attempt(entry.model, "no_price"))
+                continue
+            if not await gw.spend.reserve(estimate, gw.catalog.monthly_paid_cap_usd):
+                attempts.append(Attempt(entry.model, "cap_reached"))
+                continue
+            reserved = estimate
 
         t0 = time.monotonic()
-        first = None
+        upstream = None
+        buffered: list[dict[str, Any]] = []
         try:
             response = await providers.complete(
                 entry,
                 job.messages,
-                job.params,
+                params,
                 api_key,
-                gw.catalog.request_timeout_seconds,
+                min(gw.catalog.request_timeout_seconds, remaining),
                 stream=job.stream,
             )
             if job.stream:
-                response = response.__aiter__()
-                first = await response.__anext__()
-        except Exception as exc:  # noqa: BLE001 - classified below
+                upstream = response
+                iterator = response.__aiter__()
+                with anyio.fail_after(max(0.1, deadline - time.monotonic())):
+                    while True:
+                        chunk = providers.clean(
+                            (await iterator.__anext__()).model_dump(), entry.model
+                        )
+                        buffered.append(chunk)
+                        if _meaningful(chunk):
+                            break
+        except BaseException as exc:
+            if not isinstance(exc, Exception):  # cancelled: the client went away
+                if upstream is not None:
+                    await _close(upstream)
+                attempts.append(Attempt(entry.model, "client_disconnected", None, _ms(t0)))
+                # The provider may still bill the call it was working on: book the worst case.
+                _save_later(
+                    gw,
+                    record("error", error="client_disconnected", cost_usd=reserved),
+                    reserved + carry.reserved,
+                )
+                raise
+            if upstream is not None:
+                await _close(upstream)
             if isinstance(exc, StopAsyncIteration):
-                exc = RuntimeError("empty stream")
+                exc = litellm.APIError(
+                    500, "stream ended before any output", entry.provider, entry.model
+                )
+            elif isinstance(exc, TimeoutError):
+                exc = litellm.Timeout("no output before the deadline", entry.model, entry.provider)
             failure = providers.classify(exc, entry)
             attempts.append(Attempt(entry.model, failure.outcome, failure.http_status, _ms(t0)))
             log.warning(
-                "app=%s alias=%s model=%s outcome=%s http=%s reason=%s",
+                "request=%s app=%s alias=%s model=%s outcome=%s http=%s",
+                job.request_id,
                 job.app.name,
                 job.alias,
                 entry.model,
                 failure.outcome,
                 failure.http_status,
-                failure.reason,
             )
+            if reserved:
+                if failure.outcome in _REFUSED_BEFORE_WORK:
+                    gw.spend.release(reserved)  # refused up front: nothing was billed
+                else:  # it may have been billed: book the worst case with this request
+                    carry.cost += reserved
+                    carry.reserved += reserved
             if not failure.retryable:
-                await gw.ledger.record(record("error", error=failure.code))
+                await _save(gw, record("error", error=failure.code), carry.reserved)
                 raise GatewayError(
                     failure.status,
                     failure.message,
                     "invalid_request_error",
                     failure.code,
-                    headers=_headers(entry, attempts),
+                    headers=_headers(job, entry, attempts),
                     extra={"attempts": _summary(attempts)},
-                ) from exc
-            if failure.cooldown == "model":
-                gw.cooldowns.block(model_key(entry.model), gw.catalog.cooldown_seconds)
-            elif failure.cooldown == "provider":
-                gw.cooldowns.block(provider_key(entry.provider), gw.catalog.cooldown_seconds)
+                ) from None
+            _cool_down(gw, entry, failure)
             continue
 
         attempts.append(Attempt(entry.model, "ok", 200, _ms(t0)))
         if job.stream:
+            gen = _stream(
+                gw,
+                job,
+                entry,
+                upstream,
+                iterator,
+                buffered,
+                record,
+                attempts,
+                reserved,
+                reserved + carry.reserved,
+                release_slot,
+            )
+            # If the client leaves before the body starts, the generator never runs its
+            # finally: free the app's slot when it is garbage-collected.
+            weakref.finalize(gen, release_slot)
             return StreamingResponse(
-                _stream(gw, job, entry, response, first, record),
+                gen,
                 media_type="text/event-stream",
-                headers=_headers(entry, attempts) | {"Cache-Control": "no-cache"},
+                headers=_headers(job, entry, attempts) | {"Cache-Control": "no-cache"},
             )
 
         data = providers.clean(response.model_dump(), entry.model)
         usage = data.get("usage") or {}
-        await gw.ledger.record(
+        cost = providers.cost_usd(entry, usage)
+        await _save(
+            gw,
             record(
                 "ok",
                 model_used=entry.model,
                 prompt_tokens=usage.get("prompt_tokens"),
                 completion_tokens=usage.get("completion_tokens"),
-                cost_usd=providers.cost_usd(entry, usage),
-            )
+                cost_usd=reserved if cost is None else cost,
+            ),
+            reserved + carry.reserved,
         )
         log.info(
-            "app=%s alias=%s model=%s ok attempts=%d",
+            "request=%s app=%s alias=%s model=%s ok attempts=%d",
+            job.request_id,
             job.app.name,
             job.alias,
             entry.model,
             len(attempts),
         )
-        return JSONResponse(data, headers=_headers(entry, attempts))
+        return JSONResponse(data, headers=_headers(job, entry, attempts))
 
-    await gw.ledger.record(record("error", error="all_models_failed"))
-    tried = ", ".join(f"{a.model} ({a.outcome})" for a in attempts)
+    outcomes = {a.outcome for a in attempts}
+    if "deadline" in outcomes:
+        status, code = 504, "deadline_exceeded"
+        message = f"No model behind '{job.alias}' answered within the gateway's time limit."
+    elif "cap_reached" in outcomes:
+        status, code = 402, "paid_cap_reached"
+        message = "The monthly paid spending cap leaves no room for this request."
+    else:
+        tried = ", ".join(f"{a.model} ({a.outcome})" for a in attempts)
+        status, code = 503, "all_models_failed"
+        message = f"Every model behind '{job.alias}' failed: {tried}."
+    await _save(gw, record("error", error=code), carry.reserved)
     raise GatewayError(
-        503,
-        f"Every model behind '{job.alias}' failed: {tried}.",
-        "api_error",
-        "all_models_failed",
+        status,
+        message,
+        "insufficient_quota" if status == 402 else "api_error",
+        code,
+        headers=_headers(job, None, attempts),
         extra={"attempts": _summary(attempts)},
     )
 
 
-async def _stream(gw, job, entry, response, first, record) -> AsyncIterator[str]:
+def _cool_down(gw: Gateway, entry: ModelEntry, failure: providers.Failure) -> None:
+    if failure.cooldown == "model":
+        gw.cooldowns.block(model_key(entry.model), gw.catalog.cooldown_seconds)
+    elif failure.cooldown == "provider":
+        gw.cooldowns.block(provider_key(entry.provider), gw.catalog.cooldown_seconds)
+
+
+async def _stream(
+    gw, job, entry, upstream, iterator, buffered, record, attempts, reserved, held, release_slot
+) -> AsyncIterator[str]:
+    """`reserved` is this call's worst case (booked if no usage arrives); `held` is every
+    reservation the request still holds, freed once its log row is written."""
     usage: dict[str, Any] = {}
     status, error = "ok", None
     try:
-        chunk = first
+        pending = list(buffered)
         while True:
-            data = providers.clean(chunk.model_dump(), entry.model)
+            if pending:
+                data = pending.pop(0)
+            else:
+                try:
+                    data = providers.clean((await iterator.__anext__()).model_dump(), entry.model)
+                except StopAsyncIteration:
+                    break
             if data.get("usage"):
                 usage = data["usage"]
+            if not data.get("choices") and not job.wants_usage:
+                continue  # the usage-only final chunk: OpenAI sends it only when asked
             yield f"data: {json.dumps(data)}\n\n"
-            try:
-                chunk = await response.__anext__()
-            except StopAsyncIteration:
-                break
         yield "data: [DONE]\n\n"
     except Exception as exc:  # noqa: BLE001 - too late to fall back once tokens are out
         failure = providers.classify(exc, entry)
         status, error = "error", f"stream_{failure.outcome}"
-        log.warning("app=%s model=%s stream broke: %s", job.app.name, entry.model, failure.reason)
+        attempts[-1].outcome = f"stream_{failure.outcome}"  # it was logged ok at first output
+        _cool_down(gw, entry, failure)
+        log.warning(
+            "request=%s app=%s model=%s stream broke: outcome=%s",
+            job.request_id,
+            job.app.name,
+            entry.model,
+            failure.outcome,
+        )
         body = error_body(
             f"The stream from {entry.provider} broke off: {failure.message}",
             "api_error",
             "stream_interrupted",
         )
         yield f"data: {json.dumps(body)}\n\n"
+    except BaseException:
+        status, error = "error", "client_disconnected"
+        attempts[-1].outcome = "client_disconnected"
+        raise
     finally:
-        rec = record(
-            status,
-            model_used=entry.model,
-            error=error,
-            prompt_tokens=usage.get("prompt_tokens"),
-            completion_tokens=usage.get("completion_tokens"),
-            cost_usd=providers.cost_usd(entry, usage),
+        await _close(upstream)
+        release_slot()
+        cost = providers.cost_usd(entry, usage) if usage else None
+        if cost is None:
+            cost = reserved  # paid and no usage seen: book the worst case
+        _save_later(
+            gw,
+            record(
+                status,
+                model_used=entry.model,
+                error=error,
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+                cost_usd=cost,
+            ),
+            held,
         )
-        # The client may have hung up (task cancelled), so log in a separate task.
-        task = asyncio.get_running_loop().create_task(gw.ledger.record(rec))
-        _background.add(task)
-        task.add_done_callback(_background.discard)
 
 
 def _ms(t0: float) -> int:

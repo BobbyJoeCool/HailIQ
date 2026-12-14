@@ -3,6 +3,8 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays: re-run the advisory check against new advisories
 
 permissions:
   contents: read
@@ -21,9 +23,24 @@ jobs:
           version: "0.13.12" # same uv as the Dockerfile
           python-version: "3.12"
           enable-cache: true
-      # --frozen: install exactly what uv.lock pins (with hashes); never re-resolve in CI.
-      - run: uv sync --frozen
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
+      # --locked fails if uv.lock doesn't match pyproject.toml; --no-sync keeps the later
+      # steps on exactly that environment.
+      - run: uv sync --locked
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
       # Tests never call real providers, so CI has no provider keys.
-      - run: uv run pytest
+      - run: uv run --no-sync pytest
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          python-version: "3.12"
+      # Known vulnerabilities in the locked Python packages (for the Linux image).
+      - run: uv audit --locked --python-platform x86_64-unknown-linux-gnu --preview-features audit-command
