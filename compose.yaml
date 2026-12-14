@@ -8,6 +8,12 @@ services:
     # so HailIQ is reachable only over Tailscale. Default is localhost only.
     ports:
       - "${HAILIQ_BIND:-127.0.0.1}:8080:8080"
+    # App containers on this host reach HailIQ at http://hailiq:8080/v1 by joining hailiq-apps.
+    # Keep it private: never attach a tunnel or reverse proxy to it, and don't put HailIQ on a
+    # shared network (like `web`) that has one.
+    networks:
+      - default
+      - apps
     volumes:
       - ./config:/app/config
       - ./data:/app/data
@@ -17,3 +23,7 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+
+networks:
+  apps:
+    name: hailiq-apps   # fixed name, so other compose projects can join it as external
