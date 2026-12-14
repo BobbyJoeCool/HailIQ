@@ -8,9 +8,9 @@ HailIQ is a small self-hosted service that every one of my apps calls for AI ins
 
 | | |
 | --- | --- |
-| **Implemented** | Chat endpoint with streaming; model aliases from `config/models.yaml`; fallback with per-model cooldowns; cost modes (`free`, `free-first`, `paid`) with a monthly cap; privacy levels (`open`, `no-train`); per-app keys and defaults; `GET /v1/models`; a SQLite log of every request and attempt (no content); config reload on SIGHUP; the `hailiq-new-key` and `hailiq-check-models` commands. All of this runs on Voyager over Tailscale. |
-| **Tested** | 69 pytest tests with providers mocked (real LiteLLM response objects), covering fallback order, cooldowns, every mode, the cap, the privacy filter, streaming, and the OpenAI Python SDK in both normal and streaming use. On Voyager, `hailiq-check-models` reached models at Groq, Cerebras, Gemini, OpenRouter, NVIDIA and OpenAI, and with a missing model first in `fast` a real request still answered from the next model. |
-| **Planned** | 2b. Routing tool-calling requests only to models that support tools, for agent apps. 3. Transcription endpoint, then ScribeIQ and Voicewright updated to use it. 4. Usage report, a fuller health check, alerts and backups. |
+| **Implemented** | Chat endpoint with streaming; model aliases from `config/models.yaml`; fallback with per-model cooldowns; cost modes (`free`, `free-first`, `paid`) with a monthly cap; privacy levels (`open`, `no-train`); per-app keys and defaults; `GET /v1/models`; a SQLite log of every request and attempt (no content); config reload on SIGHUP; tool calling for agent apps (requests that send `tools` go only to models tagged `tools: true`, and an `agent` alias); the `hailiq-new-key` and `hailiq-check-models` commands (`--tools` checks which models can call tools); a private Docker network for app containers on the same host. All of this runs on Voyager. |
+| **Tested** | 95 pytest tests with providers mocked (real LiteLLM response objects), covering fallback order, cooldowns, every mode, the cap, the privacy filter, tool routing, streaming, and the OpenAI Python SDK in both normal and streaming use, tool calls included. On Voyager, `hailiq-check-models` reached models at Groq, Cerebras, Gemini, OpenRouter, NVIDIA and OpenAI; with a missing model first in `fast` a real request still answered from the next model; 13 models passed the tool-call check, and every `agent` model accepted tool conversations started by every other one, so fallback can switch provider partway through an agent's turn. |
+| **Planned** | 3. Transcription endpoint, then ScribeIQ and Voicewright updated to use it. 4. Usage report, a fuller health check, alerts and backups. |
 
 There is no web UI planned. HailIQ is an API that other apps use.
 
@@ -29,6 +29,7 @@ flowchart LR
     A1[ScribeIQ] --> GW
     A2[Voicewright] --> GW
     A3[LocalDevIQ] --> GW
+    A5[LensIQ] --> GW
     A4[Other apps] --> GW
     subgraph GW[HailIQ on Voyager]
         direction TB
@@ -42,13 +43,13 @@ flowchart LR
     GW --> P4[OpenAI · ElevenLabs<br/>paid only]
 ```
 
-HailIQ runs as a single Docker container on Voyager, a home server running Ubuntu. It only forwards requests and waits, since the models run on the providers' servers, so old hardware runs it fine. Apps reach it over Tailscale; the port is never opened to the internet.
+HailIQ runs as a single Docker container on Voyager, a home server running Ubuntu. It only forwards requests and waits, since the models run on the providers' servers, so old hardware runs it fine. Apps on other machines reach it over Tailscale, and app containers on Voyager itself join HailIQ's private Docker network (`hailiq-apps`). The port is never opened to the internet.
 
 Built with Python, FastAPI, the [LiteLLM](https://github.com/BerriAI/litellm) SDK for provider calls, and SQLite for the request log. LiteLLM also ships a ready-made proxy server that does much of this. I'm writing my own routing, modes and logging on top of the SDK on purpose, because that logic is the part of the project I want to build and understand.
 
 ## Features
 
-**Model aliases.** Apps ask for `fast`, `smart` or `cheap`, not a provider's model name. Each alias maps to an ordered list of real models in `config/models.yaml`.
+**Model aliases.** Apps ask for `fast`, `smart`, `cheap` or `agent`, not a provider's model name. Each alias maps to an ordered list of real models in `config/models.yaml`.
 
 **Cost modes.** Every request carries a mode, or uses the default set for that app:
 
@@ -70,6 +71,8 @@ Paid calls stop when the monthly cap is reached.
 For anything truly private, an app doesn't call HailIQ at all and keeps the work on the device. ScribeIQ and Voicewright already run fully on-device, and that stays the default. The update to those apps adds a choice per job: **On this Mac** (private, the default), **Free cloud** (through HailIQ, not private), or **Paid cloud** (through HailIQ).
 
 **Fallback.** A rate limit (HTTP 429), quota error, server error, timeout or retired model moves the request to the next model in the list. A model that failed is skipped for a cooldown period so later requests don't waste time on it, and a provider whose key is rejected is skipped entirely. When streaming, fallback happens before the first token. Errors that another model would also hit, like a bad request, come back to the app straight away.
+
+**Tool calling.** Agent apps send OpenAI-style `tools`, and HailIQ passes the tool calls and tool results through unchanged, streamed or not. A model that can't call tools would reject the request, so a request with `tools` goes only to models tagged `tools: true` in `models.yaml`, after the privacy filter. If none is left, the app gets a 503 that says so. The tags come from `hailiq-check-models --tools`, which asks every model to call a test tool. The `agent` alias lists the models that handle multi-step tool use well.
 
 **Transcription (planned).** A second endpoint takes audio and returns text with segment and word timestamps: Groq's hosted Whisper first (free tier), then ElevenLabs (paid, if the app is allowed). ScribeIQ lines the timestamps up with its own on-device speaker labels.
 
@@ -113,17 +116,18 @@ uv sync
 cp .env.example .env                    # add provider keys; set HAILIQ_CONFIG_DIR=config
 uv run hailiq-new-key myapp --file config/apps.yaml   # prints the app key once
 uv run hailiq-check-models              # which models in models.yaml answer
+uv run hailiq-check-models --tools      # which of them can call tools
 uv run uvicorn hailiq.main:app_factory --factory --port 8080
 uv run pytest
 ```
 
-With Docker: `docker compose up -d --build`. Port 8080 is published on `HAILIQ_BIND` (localhost by default; Voyager's Tailscale IP in production). After editing `config/*.yaml`, reload without a restart: `docker compose kill -s HUP hailiq`.
+With Docker: `docker compose up -d --build`. Port 8080 is published on `HAILIQ_BIND` (localhost by default; Voyager's Tailscale IP in production). After editing `config/*.yaml`, reload without a restart: `docker compose kill -s HUP hailiq`. Compose also creates the `hailiq-apps` network: an app container on the same host joins it as an external network and calls `http://hailiq:8080/v1`.
 
 ## Security
 
 - Provider keys live in `.env` on the server only and are never committed.
 - Each app gets its own key; HailIQ stores only its SHA-256 hash.
-- The service is reachable only over Tailscale, never through a public port.
+- The service is reachable only over Tailscale and, for app containers on the same host, its own private Docker network. It has no public port, and no tunnel or proxy is attached to that network.
 - Paid use needs per-app permission and stays under a monthly cap, and each provider's own dashboard has a spending limit as a second safety net.
 
 ## License
