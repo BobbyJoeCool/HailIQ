@@ -1,6 +1,6 @@
 [project]
 name = "hailiq"
-version = "1.0.0"
+version = "1.1.0"
 description = "Self-hosted AI gateway: apps hail one endpoint; HailIQ routes to the right model and handles fallbacks."
 readme = "README.md"
 license = "MIT"

@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 (unreleased)
+## 1.1.0 (Dec 14, 2026)
 
 ### Added
 - Admin dashboard at `/admin`, served by HailIQ (Jinja templates, no JavaScript), signed in
@@ -28,7 +28,13 @@
 - Tests can no longer reach a real provider: an autouse fixture fails any unmocked LiteLLM
   call or network request.
 
-## 1.0.0 (unreleased: tagged after the Voyager checks)
+### Changed
+- `fast`: OpenRouter's `google/gemma-4-31b-it:free`, rate-limited in every probe, replaced by
+  `meta/muse-ember-1.1:free` (3/3 answers and tool calls on Voyager), now `tools: true`.
+- `models.yaml`: the `no-train` tags for Groq and OpenAI cite each provider's own terms, dated
+  Dec 14, 2026. No tag changed.
+
+## 1.0.0 (Dec 14, 2026)
 
 ### Added
 - `GET /usage` behind an admin key (`HAILIQ_ADMIN_KEY`, made with `hailiq-new-key --admin`):
