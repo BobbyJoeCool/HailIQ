@@ -65,7 +65,7 @@ every session. The audit log on the overview page shows each sign-in and change.
   Restart with `docker compose restart hailiq` (`up -d` leaves a running but unhealthy
   container alone). Log lines carry `request=<id>`, matching the `X-HailIQ-Request-Id` header.
 - **Up but can't serve chat.** No enabled app, or every alias's models lack keys or are
-  cooling down. Check `.env` keys, `config/apps.yaml`, and `docker compose logs hailiq`.
+  cooling down. Check the dashboard's Provider keys and Apps pages, and `docker compose logs hailiq`.
 - **The log can't be written** (`db not_writable`). Check free disk space (`df -h`) and that
   `data/` is still owned by the container user (uid 10001).
 - **Spend at 80% of the cap.** `curl -H "Authorization: Bearer $HAILIQ_ADMIN_KEY" http://<voyager>:8080/usage`
