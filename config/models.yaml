@@ -40,7 +40,7 @@ aliases:
     - { model: cerebras/qwen-3.8-27b,                    tier: free, tools: true }
     - { model: groq/qwen/qwen3.8-27b,                    tier: free, tools: true }
     - { model: gemini/gemini-3.5-flash-lite,             tier: free, tools: true }
-    - { model: openrouter/google/gemma-4-31b-it:free,    tier: free }
+    - { model: openrouter/meta/muse-ember-1.1:free,      tier: free, tools: true }  # probed Dec 14, 2026
     - { model: openai/gpt-mini-latest,                   tier: paid, tools: true }
 
   smart:
