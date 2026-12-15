@@ -21,6 +21,10 @@
 - Security for the dashboard: in-memory sessions (1 hour idle, 8 hours max), HttpOnly
   SameSite=Strict cookie, CSRF token plus same-origin check on every form, sign-in throttling,
   a strict Content-Security-Policy with no scripts, `no-store` caching.
+- Model report: a model missing from the provider's list is "gone" only if it also fails its
+  probe. One that still answers (an alias like `openai/gpt-mini-latest` that the list leaves
+  out) is listed as fine, and a paid one, which isn't probed, as a manual check. Neither
+  raises an alert.
 - Tests can no longer reach a real provider: an autouse fixture fails any unmocked LiteLLM
   call or network request.
 

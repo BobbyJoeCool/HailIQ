@@ -58,7 +58,7 @@ def judge_tool_reply(reply: Any) -> str:
 async def _check(entry: ModelEntry, settings, timeout_s: float, tools: bool = False):
     key = settings.key_for(entry.provider)
     if not key:
-        return "no key in .env", 0
+        return "no key set", 0
     messages, params = (TOOL_PROBE, TOOL_PARAMS) if tools else (PROBE, {"max_tokens": 200})
     t0 = time.monotonic()
     try:

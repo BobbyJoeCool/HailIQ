@@ -370,12 +370,84 @@ def test_main_writes_the_report_and_the_snapshot(tmp_path, monkeypatch):
     )
 
     async def fake_check(entry, settings, timeout_s, tools=False):
-        return "no key in .env", 0
+        return "no key set", 0
 
     monkeypatch.setattr(watch.check, "_check", fake_check)
     code = asyncio.run(watch._main(settings))
     assert code == 1  # the model failed its probe
     reports = list((tmp_path / "data" / "reports").glob("models-*.md"))
     assert len(reports) == 1
-    assert "- groq: `no key in .env`" in reports[0].read_text()
+    assert "- groq: `no key set`" in reports[0].read_text()
     assert json.loads((tmp_path / "data" / "model-lists.json").read_text()) == {}
+
+
+def test_unlisted_models_that_answer_or_are_paid_are_not_gone(tmp_path, monkeypatch):
+    """A provider's list can leave out IDs that still work (aliases like `*-latest`).
+    A free model that answers its probe is fine; a paid one can't be probed, so it is a
+    manual check. Only an unlisted model that fails its probe is gone and alerts."""
+
+    async def fake_check(entry, settings, timeout_s, tools=False):
+        return ("FAIL not_found: gone", 5) if entry.model == CEREBRAS_OLD.model else ("ok", 5)
+
+    monkeypatch.setattr(watch.check, "_check", fake_check)
+    lists = {
+        "api.cerebras.ai": {"data": [{"id": "gpt-oss-120b"}]},  # CEREBRAS_OLD not listed
+        "api.groq.com": {"data": [{"id": "something-else"}]},  # GROQ not listed, but answers
+        "openrouter.ai": {
+            "data": [
+                {"id": "google/gemma-4-31b-it:free", "pricing": {"prompt": "0", "completion": "0"}}
+            ]
+        },
+        "api.openai.com": {"data": [{"id": "gpt-5"}]},  # the paid alias isn't listed
+    }
+    settings = Settings(
+        _env_file=None,
+        groq_api_key="g",
+        cerebras_api_key="c",
+        openrouter_api_key="o",
+        openai_api_key="oa",
+        hailiq_config_dir=tmp_path,
+        hailiq_db_path=tmp_path / "h.db",
+    )
+
+    async def go():
+        transport = httpx.MockTransport(lambda r: httpx.Response(200, json=lists[r.url.host]))
+        async with httpx.AsyncClient(transport=transport) as c:
+            return await watch.build_report(CATALOG, settings, {}, c, "2026-12-14")
+
+    report, _ = asyncio.run(go())
+    status = {g.model: g.status for g in report.gone}
+    assert status == {
+        CEREBRAS_OLD.model: "gone",
+        GROQ.model: "answers",
+        OPENAI.model: "not_probed",
+    }
+    assert [g.model for g in report.really_gone] == [CEREBRAS_OLD.model]
+    text = render(report)
+    gone_section = text.split("## Gone at the provider")[1].split("##")[0]
+    assert CEREBRAS_OLD.model in gone_section
+    assert OPENAI.model not in gone_section and GROQ.model not in gone_section
+    assert f"{GROQ.model} (in " in text and "still answers" in text
+    assert "hailiq-check-models --include-paid --alias fast" in text
+    assert "replace openai/" not in text and "replace groq/" not in text
+    s = watch.summary(report)
+    assert "1 gone" in s and "1 paid not listed (check by hand)" in s
+    assert f"Gone: {OPENAI.model}" not in s
+
+
+def test_only_unlisted_answers_and_paid_mean_no_alert():
+    report = watch.Report(
+        date="d",
+        failing=[],
+        checked=1,
+        gone=[
+            watch.Gone("openai/gpt-mini-latest", ["fast"], [], status="not_probed"),
+            watch.Gone("groq/alias-latest", ["fast"], [], status="answers"),
+        ],
+        new={},
+        baseline={},
+        unchecked={},
+        probes={},
+        tiers={},
+    )
+    assert report.problems is False

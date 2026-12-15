@@ -6,7 +6,9 @@ Weekly on Voyager:
 
 1. Probes every free model in models.yaml (a plain reply, and a tool call for `tools: true`).
 2. Asks each provider for the models its key can use, and compares:
-   - gone: in models.yaml but no longer listed by the provider
+   - gone: in models.yaml, not listed by the provider, and not answering
+   - unlisted: not in the provider's list but answering (an alias like `*-latest` that the
+     list leaves out), or paid and so not probed: worth a manual check, not an alert
    - new:  listed now but not last week (first run only saves the list)
 3. Suggests replacements for gone models (same provider, closest name) and probes the
    suggestions and new models that look free. Paid models are never probed.
@@ -68,6 +70,9 @@ class Gone:
     aliases: list[str]
     suggestions: list[str]  # full LiteLLM model names, best first
     needs_tools: bool = False  # the gone model was tools: true, so a replacement must be too
+    # gone: unlisted and failing its probe | answers: unlisted but its probe passed (an alias
+    # the list leaves out) | not_probed: unlisted and paid, so it can't be probed for free
+    status: str = "gone"
 
 
 @dataclass
@@ -84,8 +89,16 @@ class Report:
     notes: list[str] = field(default_factory=list)
 
     @property
+    def really_gone(self) -> list[Gone]:
+        return [g for g in self.gone if g.status == "gone"]
+
+    @property
+    def unlisted(self) -> list[Gone]:
+        return [g for g in self.gone if g.status != "gone"]
+
+    @property
     def problems(self) -> bool:
-        return bool(self.failing or self.gone)
+        return bool(self.failing or self.really_gone)
 
 
 # --- Reading provider lists -------------------------------------------------------------
@@ -293,16 +306,27 @@ def render(report: Report) -> str:
         out.append("All answered (and tool-tagged ones called the tool).")
     out.append("")
     out.append("## Gone at the provider")
-    if not report.gone:
+    if not report.really_gone:
         out.append("None.")
-    for g in report.gone:
+    for g in report.really_gone:
         need = ", needs tools" if g.needs_tools else ""
         out.append(f"- **{g.model}** (in {', '.join(g.aliases)}{need})")
-        for s in g.suggestions:
-            state = _state(report.probes.get(s))
-            out.append(f"  - lead: {s} ({report.tiers.get(s, '?')}; {state})")
-        if not g.suggestions:
-            out.append("  - no replacement found at that provider")
+        _leads(out, report, g)
+    if report.unlisted:
+        out.append("")
+        out.append("## Not in the provider's list")
+        out.append("Providers leave some IDs (aliases like `*-latest`) out of their lists.")
+        for g in report.unlisted:
+            where = f"in {', '.join(g.aliases)}"
+            if g.status == "answers":
+                out.append(f"- {g.model} ({where}): still answers. Nothing to do.")
+            else:
+                alias = g.aliases[0] if g.aliases else "<alias>"
+                out.append(
+                    f"- **{g.model}** ({where}): paid, so not probed. Check it with "
+                    f"`hailiq-check-models --include-paid --alias {alias}`."
+                )
+                _leads(out, report, g)
     out.append("")
     out.append("## New at providers")
     if not report.new:
@@ -327,7 +351,7 @@ def render(report: Report) -> str:
     # Only models that passed what the old one needed (an answer, and a tool call if it was
     # tools: true) become copyable YAML. The rest stay leads above, to try by hand.
     suggestion_lines = []
-    for g in report.gone:
+    for g in report.really_gone:
         pick = next(
             (s for s in g.suggestions if _passes(report.probes.get(s), g.needs_tools)), None
         )
@@ -348,17 +372,27 @@ def render(report: Report) -> str:
     return "\n".join(out) + "\n"
 
 
+def _leads(out: list[str], report: Report, g: Gone) -> None:
+    for s in g.suggestions:
+        out.append(f"  - lead: {s} ({report.tiers.get(s, '?')}; {_state(report.probes.get(s))})")
+    if not g.suggestions:
+        out.append("  - no replacement found at that provider")
+
+
 def summary(report: Report) -> str:
     parts = [
         f"{len(report.failing)} of {report.checked} models failing",
-        f"{len(report.gone)} gone",
+        f"{len(report.really_gone)} gone",
         f"{sum(len(v) for v in report.new.values())} new",
     ]
+    paid_unlisted = [g for g in report.unlisted if g.status == "not_probed"]
+    if paid_unlisted:
+        parts.append(f"{len(paid_unlisted)} paid not listed (check by hand)")
     if report.unchecked:
         parts.append(f"{len(report.unchecked)} providers not checked")
     lines = [", ".join(parts) + "."]
     lines += [f"Failing: {m}" for m, _ in report.failing[:5]]
-    lines += [f"Gone: {g.model}" for g in report.gone[:5]]
+    lines += [f"Gone: {g.model}" for g in report.really_gone[:5]]
     return "\n".join(lines)
 
 
@@ -388,9 +422,17 @@ async def build_report(
         listings[provider] = (
             await fetch_listing(provider, key, client)
             if key
-            else Listing(provider, error="no key in .env")
+            else Listing(provider, error="no key set")
         )
     gone, new, baseline = compare(catalog, listings, previous)
+    # A model missing from the list may still answer: providers leave aliases out.
+    answered = {e.model for e, p in zip(current, current_probes, strict=True) if p.answers == "ok"}
+    tier_of = {e.model: e.tier for e in catalog.models()}
+    for g in gone:
+        if g.model in answered:
+            g.status = "answers"
+        elif tier_of.get(g.model) != "free":
+            g.status = "not_probed"
 
     # 3. Probe suggestions and new models the provider's own list shows as free.
     tiers: dict[str, str] = {}
