@@ -24,14 +24,30 @@ total_timeout_seconds: 120     # one deadline for a request across all its fallb
 paid_max_output_tokens: 8192   # paid calls get this output limit unless they ask for less
 
 # Default data policy per provider; a model entry can override it.
-# VERIFY each provider's current API data policy before trusting a no-train tag.
+# no-train tags are checked against the provider's own terms; recheck them when those change.
+# Checked Dec 14, 2026:
+#   groq:   Services Agreement s4.2 (last modified June 22, 2026): "Groq is not permitted to use
+#           Inputs or Outputs for training or fine-tuning any AI Model Services or other models,
+#           unless explicitly granted permission or instructed by Customer."
+#           https://console.groq.com/docs/legal/services-agreement
+#           Retention: none by default; up to 30 days for reliability/abuse logs; ZDR in Data
+#           Controls. https://console.groq.com/docs/your-data
+#   openai: "data sent to the OpenAI API is not used to train or improve OpenAI models (unless
+#           you explicitly opt in to share data with us)." Abuse-monitoring logs, which may hold
+#           prompts and responses, kept up to 30 days; ZDR needs OpenAI's approval.
+#           https://developers.openai.com/api/docs/guides/your-data
+#   cerebras: its privacy policy says inference inputs and outputs aren't retained, but no
+#           training commitment was found in Cerebras's own terms, so it stays may-train.
+#   gemini, nvidia_nim, openrouter: free tiers with no such commitment (Gemini's free tier
+#           may be used to improve Google products; OpenRouter :free models are served by
+#           many hosts), so may-train.
 providers:
   groq:       { data: no-train }
-  openai:     { data: no-train }    # API data is not used for training by default
+  openai:     { data: no-train }
   cerebras:   { data: may-train }
-  gemini:     { data: may-train }   # free tier may be used to improve Google products
+  gemini:     { data: may-train }
   nvidia_nim: { data: may-train }
-  openrouter: { data: may-train }   # :free models are served by many hosts; some log prompts
+  openrouter: { data: may-train }
 
 # Order matters: HailIQ tries each model in turn. Model IDs change often:
 # run hailiq-check-models after editing.
