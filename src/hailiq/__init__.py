@@ -6,4 +6,4 @@ import os
 # Use the bundled copy: no network calls at startup, and tests stay offline.
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
