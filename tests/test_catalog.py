@@ -192,6 +192,8 @@ def test_repo_whisper_alias_is_free_no_train_transcription():
     # ScribeIQ's Free cloud sends no-train requests: Whisper must be reachable at that level
     assert all(e.tier == "free" and e.data == "no-train" for e in whisper)
     assert not set(catalog.aliases) & set(catalog.transcription)
+    # long episodes (ScribeIQ, up to ~2 h 15 min in 25 MB) take ElevenLabs several minutes
+    assert catalog.transcription_timeout_seconds >= 1800
 
 
 def test_transcription_section_is_optional_and_separate():
