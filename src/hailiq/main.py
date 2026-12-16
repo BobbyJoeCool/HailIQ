@@ -3,6 +3,8 @@
 import asyncio
 import contextlib
 import logging
+import math
+import os
 import signal
 import time
 from contextlib import asynccontextmanager
@@ -10,8 +12,9 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.datastructures import UploadFile
 
-from . import __version__, admin, providers, router
+from . import __version__, admin, providers, router, transcribe
 from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
 from .auth import require_admin, require_app
 from .catalog import Catalog, load_catalog
@@ -81,7 +84,12 @@ def create_app(
     )
     install_handlers(app)
     admin.install(app)
-    app.add_middleware(BodyLimit, limit=settings.hailiq_max_request_bytes)
+    app.add_middleware(
+        BodyLimit,
+        limit=settings.hailiq_max_request_bytes,
+        # The file plus room for the other form fields and multipart boundaries.
+        path_limits={AUDIO_PATH: settings.hailiq_max_audio_bytes + AUDIO_FORM_OVERHEAD},
+    )
     started_at = int(time.time())
 
     @app.get("/health")
@@ -140,8 +148,10 @@ def create_app(
                         {"model": e.model, "tier": e.tier, "data": e.data, "tools": e.tools}
                         for e in entries
                     ],
+                    "kind": kind,
                 }
-                for alias, entries in gw.catalog.aliases.items()
+                for kind in ("chat", "transcription")
+                for alias, entries in gw.catalog.section(kind).items()
             ],
         }
 
@@ -149,18 +159,7 @@ def create_app(
     async def chat_completions(
         body: ChatCompletionRequest, request: Request, caller: Annotated[App, Depends(require_app)]
     ):
-        privacy = (
-            body.privacy
-            or _header(request, "x-hailiq-privacy", PRIVACY_LEVELS)
-            or caller.default_privacy
-        )
-        if caller.min_privacy == "no-train" and privacy != "no-train":
-            raise GatewayError(
-                403,
-                f"App '{caller.name}' may only send privacy 'no-train' requests.",
-                "permission_error",
-                "privacy_below_app_minimum",
-            )
+        privacy = _privacy(caller, request, body.privacy)
         job = router.Job(
             app=caller,
             alias=body.model,
@@ -173,7 +172,151 @@ def create_app(
         )
         return await router.run(app.state.gateway, job)
 
+    @app.post(AUDIO_PATH)
+    async def audio_transcriptions(request: Request, caller: Annotated[App, Depends(require_app)]):
+        """OpenAI's transcription endpoint: a multipart upload with `file` and `model` (a
+        transcription alias), plus HailIQ's `mode` and `privacy`."""
+        audio, fields = await _audio_form(request, settings.hailiq_max_audio_bytes)
+        privacy = _privacy(caller, request, fields.get("privacy"))
+        job = router.Job(
+            app=caller,
+            alias=fields["model"],
+            mode=fields.get("mode")
+            or _header(request, "x-hailiq-mode", MODES)
+            or caller.default_mode,
+            privacy=privacy,
+            messages=[],
+            params={},
+            stream=False,
+            kind="transcription",
+            audio=audio,
+        )
+        return await router.run(app.state.gateway, job)
+
     return app
+
+
+AUDIO_PATH = "/v1/audio/transcriptions"
+AUDIO_FORM_OVERHEAD = 256 * 1024
+AUDIO_FIELDS = (
+    "file",
+    "model",
+    "response_format",
+    "timestamp_granularities[]",
+    "timestamp_granularities",
+    "language",
+    "prompt",
+    "temperature",
+    "mode",
+    "privacy",
+)
+
+
+def _bad(message: str, param: str | None = None, code: str = "invalid_request") -> GatewayError:
+    return GatewayError(400, message, "invalid_request_error", code, extra={"param": param})
+
+
+async def _audio_form(request: Request, max_bytes: int) -> tuple[transcribe.Audio, dict]:
+    """Read and check the upload. Fields HailIQ doesn't know get a 400 rather than being
+    ignored, as in chat."""
+    try:
+        form = await request.form(max_files=1, max_fields=len(AUDIO_FIELDS) + 4)
+    except Exception:  # noqa: BLE001 - malformed multipart, too many parts
+        raise _bad("Send the audio as multipart/form-data with a file and a model.") from None
+    for name in form.keys():
+        if name not in AUDIO_FIELDS:
+            raise _bad(f"{name} is not supported by HailIQ", name)
+
+    def text(name: str, limit: int) -> str | None:
+        values = form.getlist(name)
+        if not values:
+            return None
+        if len(values) > 1 or not isinstance(values[0], str):
+            raise _bad(f"{name} must be given once, as text", name)
+        value = values[0].strip()
+        if len(value) > limit:
+            raise _bad(f"{name} is too long", name)
+        return value or None
+
+    fields: dict = {}
+    fields["model"] = text("model", 100)
+    if not fields["model"]:
+        raise _bad("model is required: a transcription alias such as 'whisper'", "model")
+    for name, allowed in (("mode", MODES), ("privacy", PRIVACY_LEVELS)):
+        value = text(name, 20)
+        if value is not None and value.lower() not in allowed:
+            raise _bad(f"{name} must be one of: {', '.join(allowed)}", name)
+        fields[name] = value.lower() if value else None
+
+    response_format = (text("response_format", 20) or "json").lower()
+    if response_format not in transcribe.RESPONSE_FORMATS:
+        raise _bad(
+            f"response_format must be one of: {', '.join(transcribe.RESPONSE_FORMATS)}",
+            "response_format",
+        )
+    granularities = []
+    for value in form.getlist("timestamp_granularities[]") + form.getlist(
+        "timestamp_granularities"
+    ):
+        value = value.strip().lower() if isinstance(value, str) else ""
+        if value not in transcribe.GRANULARITIES:
+            raise _bad(
+                f"timestamp_granularities must be from: {', '.join(transcribe.GRANULARITIES)}",
+                "timestamp_granularities",
+            )
+        if value not in granularities:
+            granularities.append(value)
+    if granularities and response_format != "verbose_json":
+        raise _bad(
+            "timestamp_granularities needs response_format verbose_json",
+            "timestamp_granularities",
+        )
+
+    options: dict = {}
+    if (language := text("language", 16)) is not None:
+        options["language"] = language
+    if (prompt := text("prompt", 2000)) is not None:
+        options["prompt"] = prompt
+    if (temperature := text("temperature", 10)) is not None:
+        try:
+            options["temperature"] = float(temperature)
+        except ValueError:
+            options["temperature"] = math.nan
+        if not 0 <= options["temperature"] <= 1:
+            raise _bad("temperature must be a number from 0 to 1", "temperature")
+
+    files = form.getlist("file")
+    if len(files) != 1 or not isinstance(files[0], UploadFile):
+        raise _bad("file is required: one audio file", "file")
+    upload = files[0]
+    content = await upload.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise GatewayError(
+            413,
+            f"The audio file is over {max_bytes // 1_000_000} MB. Compress it (mono 16 kHz Opus "
+            "or MP3) or split it into parts.",
+            "invalid_request_error",
+            "audio_too_large",
+        )
+    if not content:
+        raise _bad("The audio file is empty.", "file")
+    # Providers tell the format from the extension; keep only a short base name.
+    filename = os.path.basename(upload.filename or "").strip()[-100:] or "audio"
+    audio = transcribe.Audio(filename, content, response_format, tuple(granularities), options)
+    return audio, fields
+
+
+def _privacy(caller: App, request: Request, asked: str | None) -> str:
+    header = _header(request, "x-hailiq-privacy", PRIVACY_LEVELS)
+    privacy = asked or header or caller.default_privacy
+    if caller.min_privacy == "no-train" and privacy != "no-train":
+        raise GatewayError(
+            403,
+            f"App '{caller.name}' may only send privacy 'no-train' requests.",
+            "permission_error",
+            "privacy_below_app_minimum",
+        )
+    return privacy
 
 
 def _header(request: Request, name: str, allowed: tuple[str, ...]) -> str | None:

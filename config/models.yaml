@@ -22,6 +22,7 @@ request_timeout_seconds: 60
 monthly_paid_cap_usd: 10.00
 total_timeout_seconds: 120     # one deadline for a request across all its fallback attempts
 paid_max_output_tokens: 8192   # paid calls get this output limit unless they ask for less
+transcription_timeout_seconds: 300  # one deadline for an audio request across its attempts
 
 # Default data policy per provider; a model entry can override it.
 # no-train tags are checked against the provider's own terms; recheck them when those change.
@@ -83,3 +84,11 @@ aliases:
     - { model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b,      tier: free, tools: true }
     - { model: cerebras/qwen-3.8-27b,                    tier: free, tools: true }
     - { model: openai/gpt-mini-latest,                   tier: paid, tools: true }
+
+# Audio to text: POST /v1/audio/transcriptions. These aliases take audio only; chat aliases
+# above take messages only. Paid transcription models aren't supported yet (no cap reservation).
+transcription:
+  # Groq's hosted Whisper, free tier (25 MB per file). Word and segment timestamps.
+  whisper:
+    - { model: groq/whisper-large-v3-turbo,              tier: free }
+    - { model: groq/whisper-large-v3,                    tier: free }
