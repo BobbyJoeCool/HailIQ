@@ -17,7 +17,18 @@
   file name or transcript text is stored.
 - `hailiq-check-models` probes transcription models with one second of silence.
 - `GET /v1/models` marks each alias `kind: chat` or `kind: transcription`.
-- New dependency: `python-multipart`, for the upload.
+- A `scribe` transcription alias: ElevenLabs Scribe (`elevenlabs/scribe_v3`) on its free
+  plan, tagged `may-train` (its terms allow training on inputs unless the account opts out).
+  `diarize=true` (and `num_speakers`, 1 to 32) asks for speaker labels; each word and segment
+  then carries `speaker`, and segments are grouped from ElevenLabs' words by speaker, pause and
+  sentence. Providers that don't label speakers ignore the fields.
+- Credit check before every ElevenLabs upload: the file's length is read from its headers, the
+  month's remaining credits from ElevenLabs, and a file that won't fit (keeping
+  `reserve_minutes`) gets a 402 `provider_credits_exhausted` before anything is sent. Uploads
+  in flight hold their credits, and finished ones keep holding them for 10 minutes while the
+  usage numbers catch up. `credits_per_minute` and `reserve_minutes` are set per provider in
+  `models.yaml`. A file whose length can't be read gets a 400 `audio_unreadable`.
+- New dependencies: `python-multipart`, for the upload, and `tinytag` (MIT), for audio length.
 
 ## 1.1.0 (Dec 14, 2026)
 

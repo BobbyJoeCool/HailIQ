@@ -5,6 +5,7 @@ import contextlib
 import logging
 import math
 import os
+import re
 import signal
 import time
 from contextlib import asynccontextmanager
@@ -209,6 +210,8 @@ AUDIO_FIELDS = (
     "temperature",
     "mode",
     "privacy",
+    "diarize",
+    "num_speakers",
 )
 
 
@@ -285,6 +288,23 @@ async def _audio_form(request: Request, max_bytes: int) -> tuple[transcribe.Audi
         if not 0 <= options["temperature"] <= 1:
             raise _bad("temperature must be a number from 0 to 1", "temperature")
 
+    # HailIQ's speaker fields: used by providers that label speakers (ElevenLabs), ignored by
+    # the rest, whose replies then have no `speaker`.
+    diarize = (text("diarize", 5) or "false").lower()
+    if diarize not in ("true", "false"):
+        raise _bad("diarize must be true or false", "diarize")
+    num_speakers = None
+    if (value := text("num_speakers", 3)) is not None:
+        if diarize != "true":
+            raise _bad("num_speakers needs diarize=true", "num_speakers")
+        # ASCII digits only: str.isdigit() also passes '²', which int() can't read.
+        if not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= transcribe.MAX_SPEAKERS:
+            raise _bad(
+                f"num_speakers must be a whole number from 1 to {transcribe.MAX_SPEAKERS}",
+                "num_speakers",
+            )
+        num_speakers = int(value)
+
     files = form.getlist("file")
     if len(files) != 1 or not isinstance(files[0], UploadFile):
         raise _bad("file is required: one audio file", "file")
@@ -302,7 +322,15 @@ async def _audio_form(request: Request, max_bytes: int) -> tuple[transcribe.Audi
         raise _bad("The audio file is empty.", "file")
     # Providers tell the format from the extension; keep only a short base name.
     filename = os.path.basename(upload.filename or "").strip()[-100:] or "audio"
-    audio = transcribe.Audio(filename, content, response_format, tuple(granularities), options)
+    audio = transcribe.Audio(
+        filename,
+        content,
+        response_format,
+        tuple(granularities),
+        options,
+        diarize=diarize == "true",
+        num_speakers=num_speakers,
+    )
     return audio, fields
 
 
