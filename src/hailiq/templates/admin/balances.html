@@ -1,0 +1,43 @@
+{% extends "admin/base.html" %}
+{% block title %}Balances{% endblock %}
+{% block main %}
+<h1>Balances</h1>
+<p class="muted">What's left at each provider HailIQ has a key for. ElevenLabs and OpenRouter
+report a balance; the others have none a normal key can read, so only HailIQ's own logged spend
+is shown. Readings are kept for 5 minutes.</p>
+<form method="post" action="/admin/balances/refresh" class="filters">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Check again now</button>
+</form>
+
+{% macro amount(unit, value) -%}
+{%- if unit == "USD" %}${{ "{:,.2f}".format(value) }}{% else %}{{ "{:,.0f}".format(value) }} credits{% endif -%}
+{%- endmacro %}
+
+{% if rows %}
+<table>
+  <thead><tr><th>Provider</th><th class="num">Left</th><th class="num">Used of total</th><th>Resets</th><th>Checked (UTC)</th><th class="num">HailIQ spend this month</th></tr></thead>
+  <tbody>{% for row in rows %}
+    <tr>
+      <td>{{ row.provider }}</td>
+      {% if row.status == "ok" %}
+      <td class="num"><strong>{{ amount(row.unit, row.remaining) }}</strong>
+        {% if row.audio_minutes_left is defined %}<br><span class="muted small">about {{ "{:,}".format(row.audio_minutes_left) }} min of transcription after the reserve</span>{% endif %}
+        {% if row.note %}<br><span class="muted small">{{ row.note }}</span>{% endif %}</td>
+      <td class="num">{{ amount(row.unit, row.used) }} of {{ amount(row.unit, row.total) }}</td>
+      <td>{{ row.resets or "–" }}</td>
+      {% elif row.status == "not_reported" %}
+      <td class="num muted" colspan="3">Not reported by the provider</td>
+      {% else %}
+      <td class="num" colspan="3"><span class="error">{% if row.status == "auth_failed" %}The provider rejected the key{% else %}Couldn't read the balance{% endif %}{% if row.http_status %} (HTTP {{ row.http_status }}){% endif %}.</span>
+        {% if row.http_status == 403 %}<br><span class="muted small">An organization account needs a management key for this.</span>{% endif %}</td>
+      {% endif %}
+      <td>{{ row.checked_at or "–" }}</td>
+      <td class="num">${{ "%.4f"|format(row.month_spend_usd) }}</td>
+    </tr>
+  {% endfor %}</tbody>
+</table>
+{% else %}
+<p class="muted">No provider keys are set.</p>
+{% endif %}
+{% endblock %}

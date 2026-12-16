@@ -200,6 +200,19 @@ class Ledger:
     async def month_spend(self, now: datetime | None = None) -> float:
         return await asyncio.to_thread(self._month_spend, month_start_iso(now))
 
+    def _month_spend_by_model(self, since: str) -> dict[str, float]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT model_used, COALESCE(SUM(cost_usd), 0) FROM requests"
+                " WHERE ts >= ? AND model_used IS NOT NULL GROUP BY model_used",
+                (since,),
+            ).fetchall()
+        return {model: float(cost) for model, cost in rows}
+
+    async def month_spend_by_model(self, now: datetime | None = None) -> dict[str, float]:
+        """This month's logged cost per model that answered (provider balances page)."""
+        return await asyncio.to_thread(self._month_spend_by_model, month_start_iso(now))
+
     def _writable(self) -> bool:
         with self._connect() as conn:
             conn.execute("INSERT OR REPLACE INTO health_check (id, ts) VALUES (1, ?)", (now_iso(),))

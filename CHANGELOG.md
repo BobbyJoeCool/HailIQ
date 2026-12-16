@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Added
+- Provider balances (#38): a Balances page on the dashboard and `GET /balances` (admin key)
+  show, for each provider with a key, what's left where the provider reports it: ElevenLabs'
+  monthly plan credits and reset date (plus about how many minutes of transcription that
+  leaves after the reserve and uploads in flight), and OpenRouter's prepaid credit
+  (`/api/v1/credits`). Providers with no balance a normal key can read show "not reported".
+  Every row has HailIQ's logged spend there this month. Readings are cached for 5 minutes (a
+  failed one for 1); replacing or removing a key drops its reading. No key or provider error
+  text is shown or logged.
 - `POST /v1/audio/transcriptions` (OpenAI-compatible): a multipart upload with `file` and a
   transcription alias as `model`, plus `mode` and `privacy`. Returns `json`, `text` or
   `verbose_json` with segment and word timestamps, in one shape whichever model answered, and
