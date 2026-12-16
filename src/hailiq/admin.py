@@ -29,6 +29,7 @@ from fastapi.templating import Jinja2Templates
 from . import __version__
 from . import keys as appkeys
 from .apps import MODES, PRIVACY_LEVELS, AppRegistry
+from .balances import BalanceBook, balances_report
 from .config import PROVIDER_KEY_FIELDS
 from .cooldown import provider_key
 from .db import now_iso
@@ -445,6 +446,7 @@ async def set_key(
             status=500,
         )
     gw.cooldowns.clear(provider_key(provider))  # an auth cooldown was about the old key
+    request.app.state.balances.forget(provider)  # the balance belonged to the old key
     await audit(request, "key_set", "ok", provider)
     log.info("Key for %s replaced from the dashboard", provider)
     return RedirectResponse(f"/admin/keys?done=saved&provider={provider}", status_code=303)
@@ -478,6 +480,7 @@ async def remove_key(
             error_provider=provider,
             status=500,
         )
+    request.app.state.balances.forget(provider)
     await audit(request, "key_remove", "ok" if removed else "not_set", provider)
     if removed:
         log.info("Key for %s removed from the dashboard", provider)
@@ -704,11 +707,42 @@ async def usage(
     )
 
 
+# --- balances ----------------------------------------------------------------------
+
+
+@router.get("/balances")
+async def balances(request: Request, session: Annotated[Session, Depends(current_session)]):
+    state = request.app.state
+    async with state.admin_http() as client:
+        report = await balances_report(state.gateway, state.settings, state.balances, client)
+    return render(
+        request,
+        "admin/balances.html",
+        {
+            "csrf": session.csrf,
+            "page": "balances",
+            "rows": report["data"],
+            "untraced": report["untraced_spend_usd"],
+        },
+    )
+
+
+@router.post("/balances/refresh")
+async def refresh_balances(
+    request: Request,
+    session: Annotated[Session, Depends(current_session)],
+    _: Annotated[dict, Depends(checked_form)],
+):
+    request.app.state.balances.forget()
+    return RedirectResponse("/admin/balances", status_code=303)
+
+
 def install(app: FastAPI) -> None:
     app.state.admin_sessions = Sessions()
     app.state.admin_throttle = Throttle()
-    # The HTTP client for key test calls; tests swap in a mock transport.
+    # The HTTP client for key test calls and balance checks; tests swap in a mock transport.
     app.state.admin_http = lambda: httpx.AsyncClient(follow_redirects=False)
+    app.state.balances = BalanceBook()
     app.include_router(router)
     app.mount("/admin/static", StaticFiles(directory=HERE / "static"), name="admin-static")
 

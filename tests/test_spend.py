@@ -264,3 +264,65 @@ def test_failed_paid_attempt_is_booked_on_the_same_request(settings, registry, l
     assert len(rows) == 1 and rows[0][0] == "ok"
     assert rows[0][1] == pytest.approx(0.22, rel=0.05)  # the timed-out call's worst case
     assert app.state.gateway.spend.reserved == pytest.approx(0.0)
+
+
+def attempt_costs(ledger) -> list[tuple[str, str, float]]:
+    import sqlite3
+
+    with sqlite3.connect(ledger.path) as conn:
+        return conn.execute(
+            "SELECT model, outcome, cost_usd FROM attempts ORDER BY rowid"
+        ).fetchall()
+
+
+def test_each_charge_is_logged_on_the_attempt_that_made_it(settings, registry, ledger, monkeypatch):
+    """A timed-out paid attempt keeps its worst case; the model that answered gets only its own
+    cost, so spend per provider (balances page) is right after a fallback."""
+    from fastapi.testclient import TestClient
+
+    from hailiq.catalog import Catalog
+
+    second = ModelEntry("openai/gpt-paid-2", "paid", "no-train")
+    litellm.register_model(
+        {
+            second.model: {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "litellm_provider": "openai",
+                "mode": "chat",
+            }
+        }
+    )
+    catalog = Catalog(
+        aliases={"p": (OPENAI, second)}, monthly_paid_cap_usd=1.0, paid_max_output_tokens=200_000
+    )
+
+    async def acompletion(**kw):
+        if kw["model"] == OPENAI.model:
+            raise err(litellm.Timeout, kw["model"])
+        return fake_reply(kw["model"], {"prompt_tokens": 10, "completion_tokens": 10})
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    app = create_app(settings, registry, catalog, ledger)
+    r = TestClient(app).post(
+        "/v1/chat/completions", headers=auth(SCRIBE_KEY), json=PAID_BODY | {"model": "p"}
+    )
+    assert r.status_code == 200
+    (m1, o1, c1), (m2, o2, c2) = attempt_costs(ledger)
+    assert (m1, o1) == (OPENAI.model, "timeout") and c1 == pytest.approx(0.22, rel=0.05)
+    assert (m2, o2) == (second.model, "ok") and c2 == pytest.approx(10e-6 + 20e-6)
+    by_model, untraced = asyncio.run(ledger.month_spend_by_model())
+    assert by_model[OPENAI.model] == pytest.approx(c1) and by_model[second.model] == c2
+    assert untraced == pytest.approx(0.0)
+    assert sum(by_model.values()) == pytest.approx(asyncio.run(ledger.month_spend()))
+
+
+def test_a_failed_request_keeps_its_charge_on_the_attempt(client, ledger, monkeypatch):
+    async def acompletion(**kw):
+        raise err(litellm.Timeout, kw["model"])
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    r = client.post("/v1/chat/completions", json=PAID_BODY, headers=auth(SCRIBE_KEY))
+    assert r.status_code == 503
+    by_model, untraced = asyncio.run(ledger.month_spend_by_model())
+    assert by_model == {OPENAI.model: pytest.approx(0.22, rel=0.05)} and untraced == 0

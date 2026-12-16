@@ -18,6 +18,7 @@ from starlette.datastructures import UploadFile
 from . import __version__, admin, providers, router, transcribe
 from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
 from .auth import require_admin, require_app
+from .balances import balances_report
 from .catalog import Catalog, load_catalog
 from .config import Settings, get_settings
 from .cooldown import Cooldowns, model_key, provider_key
@@ -133,6 +134,12 @@ def create_app(
     @app.get("/usage")
     async def usage(_: Annotated[None, Depends(require_admin)], since: str | None = None):
         return await usage_report(app.state.gateway, parse_since(since) if since else None)
+
+    @app.get("/balances")
+    async def balances(_: Annotated[None, Depends(require_admin)]):
+        state = app.state
+        async with state.admin_http() as client:
+            return await balances_report(state.gateway, state.settings, state.balances, client)
 
     @app.get("/v1/models")
     async def list_models(_: Annotated[App, Depends(require_app)]):

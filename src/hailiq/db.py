@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   model       TEXT,
   outcome     TEXT,
   http_status INTEGER,
-  latency_ms  INTEGER
+  latency_ms  INTEGER,
+  cost_usd    REAL DEFAULT 0  -- this attempt's share of the request's cost_usd
 );
 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
 -- Dashboard changes and sign-ins: what was done, never a key or any other value.
@@ -88,6 +89,7 @@ class Attempt:
     outcome: str  # ok | rate_limited | timeout | auth_failed | ... | skipped_cooldown | no_key
     http_status: int | None = None
     latency_ms: int = 0
+    cost_usd: float = 0.0  # what this attempt was charged (or booked at worst case)
 
 
 @dataclass
@@ -117,6 +119,10 @@ class Ledger:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
+            # Logs from before per-attempt cost: add the column (old rows keep 0).
+            have = {row[1] for row in conn.execute("PRAGMA table_info(attempts)")}
+            if "cost_usd" not in have:
+                conn.execute("ALTER TABLE attempts ADD COLUMN cost_usd REAL DEFAULT 0")
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=5)
@@ -146,10 +152,10 @@ class Ledger:
                 ),
             )
             conn.executemany(
-                "INSERT INTO attempts (request_id, model, outcome, http_status, latency_ms)"
-                " VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO attempts (request_id, model, outcome, http_status, latency_ms,"
+                " cost_usd) VALUES (?, ?, ?, ?, ?, ?)",
                 [
-                    (cur.lastrowid, a.model, a.outcome, a.http_status, a.latency_ms)
+                    (cur.lastrowid, a.model, a.outcome, a.http_status, a.latency_ms, a.cost_usd)
                     for a in rec.attempts
                 ],
             )
@@ -199,6 +205,31 @@ class Ledger:
 
     async def month_spend(self, now: datetime | None = None) -> float:
         return await asyncio.to_thread(self._month_spend, month_start_iso(now))
+
+    def _month_spend_by_model(self, since: str) -> tuple[dict[str, float], float]:
+        with self._connect() as conn:
+            conn.execute("BEGIN")  # one snapshot, so the two sums agree
+            rows = conn.execute(
+                "SELECT a.model, SUM(a.cost_usd) FROM attempts a"
+                " JOIN requests r ON r.id = a.request_id"
+                " WHERE r.ts >= ? AND a.cost_usd > 0 GROUP BY a.model",
+                (since,),
+            ).fetchall()
+            total = conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0) FROM requests WHERE ts >= ?", (since,)
+            ).fetchone()[0]
+            conn.execute("COMMIT")
+        by_model = {model: float(cost) for model, cost in rows}
+        return by_model, max(0.0, float(total) - sum(by_model.values()))
+
+    async def month_spend_by_model(
+        self, now: datetime | None = None
+    ) -> tuple[dict[str, float], float]:
+        """This month's logged cost per model that was charged, from each attempt (a failed
+        paid attempt booked at its worst case counts against its own model, not the one that
+        answered), and the part of the month's spend no attempt carries (rows logged before
+        attempts had a cost), so the two add up to `month_spend()`."""
+        return await asyncio.to_thread(self._month_spend_by_model, month_start_iso(now))
 
     def _writable(self) -> bool:
         with self._connect() as conn:
