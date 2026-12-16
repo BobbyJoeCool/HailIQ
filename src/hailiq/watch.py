@@ -215,8 +215,8 @@ def compare(
             _, mid = provider_id(entry.model)
             if mid in listing.models:
                 continue
-            aliases = [a for a, es in catalog.aliases.items() if entry in es]
-            taken = {e.model for a in aliases for e in catalog.aliases[a]}
+            aliases = [a for a, es in catalog.all_aliases().items() if entry in es]
+            taken = {e.model for a in aliases for e in catalog.all_aliases()[a]}
             pool = [
                 f"{provider}/{m}"
                 for m, listed in listing.models.items()

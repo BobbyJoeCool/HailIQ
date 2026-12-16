@@ -3,16 +3,19 @@
 Run it on Voyager after editing models.yaml: docker compose exec hailiq hailiq-check-models
 Paid models are skipped unless you pass --include-paid (they cost a fraction of a cent each).
 With --tools, each model must call a test tool instead; use the result to set `tools: true`.
+Transcription models get one second of silence instead of a prompt.
 """
 
 import argparse
 import asyncio
+import io
 import json
 import sys
 import time
+import wave
 from typing import Any
 
-from . import providers
+from . import providers, transcribe
 from .catalog import ModelEntry, load_catalog
 from .config import get_settings
 from .keystore import KeyStoreError
@@ -33,6 +36,17 @@ TOOL = {
     },
 }
 TOOL_PARAMS = {"tools": [TOOL], "tool_choice": "required", "max_tokens": 1000}
+
+
+def silent_wav(seconds: float = 1.0, rate: int = 16000) -> bytes:
+    """A tiny mono 16-bit WAV of silence: a free probe that sends no real audio."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"\x00\x00" * int(seconds * rate))
+    return buf.getvalue()
 
 
 def judge_tool_reply(reply: Any) -> str:
@@ -62,6 +76,10 @@ async def _check(entry: ModelEntry, settings, timeout_s: float, tools: bool = Fa
     messages, params = (TOOL_PROBE, TOOL_PARAMS) if tools else (PROBE, {"max_tokens": 200})
     t0 = time.monotonic()
     try:
+        if entry.kind == "transcription":
+            audio = transcribe.Audio("probe.wav", silent_wav(), "verbose_json")
+            await transcribe.call(entry, audio, key, timeout_s)
+            return "ok", int((time.monotonic() - t0) * 1000)
         reply = await providers.complete(entry, messages, params, key, timeout_s)
     except Exception as exc:  # noqa: BLE001
         failure = providers.classify(exc, entry)
@@ -95,11 +113,14 @@ async def _main(include_paid: bool, alias: str | None, tools: bool = False) -> i
         print(exc, file=sys.stderr)
         return 2
     catalog = load_catalog(settings.models_file)
-    if alias and alias not in catalog.aliases:
-        print(f"No alias {alias!r}. Aliases: {', '.join(catalog.aliases)}", file=sys.stderr)
+    every = catalog.all_aliases()
+    if alias and alias not in every:
+        print(f"No alias {alias!r}. Aliases: {', '.join(every)}", file=sys.stderr)
         return 2
-    entries = list(dict.fromkeys(catalog.aliases[alias])) if alias else catalog.models()
+    entries = list(dict.fromkeys(every[alias])) if alias else catalog.models()
     entries = [e for e in entries if include_paid or e.tier == "free"]
+    if tools:  # tool calling is a chat feature
+        entries = [e for e in entries if e.kind == "chat"]
     if not entries:
         print("No models to check (paid models are skipped without --include-paid).")
         return 0

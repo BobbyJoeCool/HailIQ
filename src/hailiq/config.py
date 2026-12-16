@@ -72,6 +72,8 @@ class Settings(BaseSettings):
 
     # Request limits. Bodies over this many bytes get 413 before they are parsed.
     hailiq_max_request_bytes: int = 4 * 1024 * 1024
+    # Audio uploads (POST /v1/audio/transcriptions): the largest file Groq's free tier takes.
+    hailiq_max_audio_bytes: int = 25 * 1000 * 1000
     # Requests one app may have in flight at once; more get 429.
     hailiq_max_inflight_per_app: int = 8
 

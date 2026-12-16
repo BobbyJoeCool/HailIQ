@@ -15,7 +15,7 @@ import anyio
 import litellm
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import providers
+from . import providers, transcribe
 from .apps import App
 from .catalog import Catalog, ModelEntry
 from .config import Settings
@@ -107,6 +107,8 @@ class Job:
     params: dict[str, Any]
     stream: bool
     wants_usage: bool = False
+    kind: str = "chat"  # chat | transcription
+    audio: transcribe.Audio | None = None  # transcription only; never logged
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
 
@@ -125,15 +127,16 @@ class Gateway:
 
 
 async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
-    entries = gw.catalog.aliases.get(job.alias)
+    section = gw.catalog.section(job.kind)
+    entries = section.get(job.alias)
     if entries is None:
-        names = ", ".join(sorted(gw.catalog.aliases))
-        raise GatewayError(
-            400,
-            f"Unknown model '{job.alias}'. Use one of: {names}.",
-            "invalid_request_error",
-            "model_not_found",
-        )
+        names = ", ".join(sorted(section)) or "(none configured)"
+        other = "chat" if job.kind == "transcription" else "transcription"
+        if job.alias in gw.catalog.section(other):
+            message = f"'{job.alias}' is a {other} model. For {job.kind}, use one of: {names}."
+        else:
+            message = f"Unknown model '{job.alias}'. Use one of: {names}."
+        raise GatewayError(400, message, "invalid_request_error", "model_not_found")
 
     allowed = [e for e in entries if job.privacy == "open" or e.data == "no-train"]
     if not allowed:
@@ -274,14 +277,19 @@ class Carry:
 
 async def run(gw: Gateway, job: Job):
     started = time.monotonic()
-    deadline = started + gw.catalog.total_timeout_seconds
+    total = (
+        gw.catalog.transcription_timeout_seconds
+        if job.kind == "transcription"
+        else gw.catalog.total_timeout_seconds
+    )
+    deadline = started + total
     attempts: list[Attempt] = []
     carry = Carry()
 
     def record(status: str, cost_usd: float = 0.0, **kw) -> RequestRecord:
         return RequestRecord(
             app=job.app.name,
-            endpoint="chat",
+            endpoint=job.kind,
             alias=job.alias,
             mode=job.mode,
             privacy=job.privacy,
@@ -352,14 +360,18 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
         upstream = None
         buffered: list[dict[str, Any]] = []
         try:
-            response = await providers.complete(
-                entry,
-                job.messages,
-                params,
-                api_key,
-                min(gw.catalog.request_timeout_seconds, remaining),
-                stream=job.stream,
-            )
+            if job.kind == "transcription":
+                # One attempt may use what's left of the deadline: audio takes a while.
+                response = await transcribe.call(entry, job.audio, api_key, remaining)
+            else:
+                response = await providers.complete(
+                    entry,
+                    job.messages,
+                    params,
+                    api_key,
+                    min(gw.catalog.request_timeout_seconds, remaining),
+                    stream=job.stream,
+                )
             if job.stream:
                 upstream = response
                 iterator = response.__aiter__()
@@ -444,6 +456,23 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 media_type="text/event-stream",
                 headers=_headers(job, entry, attempts) | {"Cache-Control": "no-cache"},
             )
+
+        if job.kind == "transcription":
+            data = transcribe.clean(response, entry)
+            await _save(
+                gw,
+                record("ok", model_used=entry.model, audio_seconds=data["duration"]),
+                carry.reserved,
+            )
+            log.info(
+                "request=%s app=%s alias=%s model=%s ok attempts=%d",
+                job.request_id,
+                job.app.name,
+                job.alias,
+                entry.model,
+                len(attempts),
+            )
+            return transcribe.reply(data, job.audio, _headers(job, entry, attempts))
 
         data = providers.clean(response.model_dump(), entry.model)
         usage = data.get("usage") or {}

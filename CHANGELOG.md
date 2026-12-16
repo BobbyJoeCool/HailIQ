@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `POST /v1/audio/transcriptions` (OpenAI-compatible): a multipart upload with `file` and a
+  transcription alias as `model`, plus `mode` and `privacy`. Returns `json`, `text` or
+  `verbose_json` with segment and word timestamps, in one shape whichever model answered, and
+  `model` naming the entry that did. Same privacy filter, modes, fallback and cooldowns as chat.
+- A `transcription:` section in `models.yaml`, kept apart from chat aliases (a chat alias
+  can't be sent audio, and the reverse), with a `whisper` alias: Groq's hosted Whisper on its
+  free tier. Paid transcription models are refused for now. `transcription_timeout_seconds`
+  (300) is the deadline for one audio request.
+- Audio uploads up to 25 MB (`HAILIQ_MAX_AUDIO_BYTES`); a larger file gets a 413
+  `audio_too_large` that says to compress or split it. Chat keeps its 4 MB limit.
+- The request log fills `audio_seconds` for transcriptions, and `/usage` totals it. No audio,
+  file name or transcript text is stored.
+- `hailiq-check-models` probes transcription models with one second of silence.
+- `GET /v1/models` marks each alias `kind: chat` or `kind: transcription`.
+- New dependency: `python-multipart`, for the upload.
+
 ## 1.1.0 (Dec 14, 2026)
 
 ### Added

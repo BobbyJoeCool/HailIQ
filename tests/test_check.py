@@ -150,3 +150,26 @@ def test_unknown_alias_and_empty_selection_are_handled(tmp_path, monkeypatch, ca
     assert "No alias 'nope'" in capsys.readouterr().err
     assert check.main(["--alias", "paidonly"]) == 0
     assert "No models to check" in capsys.readouterr().out
+
+
+def test_transcription_models_get_silence_not_a_prompt(settings, monkeypatch):
+    import wave
+    from io import BytesIO
+
+    from hailiq.catalog import ModelEntry
+
+    sent = {}
+
+    async def fake_call(entry, audio, key, timeout_s):
+        sent.update(model=entry.model, audio=audio, key=key)
+
+    async def no_chat(*args, **kwargs):
+        raise AssertionError("a transcription model was sent a chat probe")
+
+    monkeypatch.setattr(check.transcribe, "call", fake_call)
+    monkeypatch.setattr(check.providers, "complete", no_chat)
+    entry = ModelEntry("groq/whisper-a", "free", "no-train", kind="transcription")
+    result, _ = asyncio.run(check._check(entry, settings, 30))
+    assert result == "ok"
+    with wave.open(BytesIO(sent["audio"].content)) as w:
+        assert w.getnchannels() == 1 and w.getnframes() == w.getframerate()  # 1 s of silence

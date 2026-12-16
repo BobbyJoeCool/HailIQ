@@ -174,3 +174,60 @@ def test_duplicate_yaml_keys_are_rejected(tmp_path):
     )
     with pytest.raises(CatalogError, match="duplicate key 'monthly_paid_cap_usd'"):
         load_catalog(path)
+
+
+# --- transcription aliases -------------------------------------------------------------------
+
+BASE = {"aliases": {"fast": [{"model": "groq/chat-a", "tier": "free", "data": "no-train"}]}}
+
+
+def with_transcription(section):
+    return {**BASE, "transcription": section}
+
+
+def test_repo_whisper_alias_is_free_no_train_transcription():
+    catalog = load_catalog(REPO_MODELS)
+    whisper = catalog.transcription["whisper"]
+    assert whisper and all(e.kind == "transcription" for e in whisper)
+    # ScribeIQ's Free cloud sends no-train requests: Whisper must be reachable at that level
+    assert all(e.tier == "free" and e.data == "no-train" for e in whisper)
+    assert not set(catalog.aliases) & set(catalog.transcription)
+
+
+def test_transcription_section_is_optional_and_separate():
+    catalog = parse_catalog(
+        with_transcription({"whisper": [{"model": "groq/whisper-x", "tier": "free"}]})
+        | {"providers": {"groq": {"data": "no-train"}}}
+    )
+    assert catalog.transcription["whisper"][0].kind == "transcription"
+    assert catalog.aliases["fast"][0].kind == "chat"
+    assert catalog.section("transcription") is catalog.transcription
+    assert {e.model for e in catalog.models()} == {"groq/chat-a", "groq/whisper-x"}
+    assert parse_catalog(BASE).transcription == {}
+    assert catalog.transcription_timeout_seconds == 300.0
+
+
+@pytest.mark.parametrize(
+    ("section", "message"),
+    [
+        ({"whisper": [{"model": "groq/w", "tier": "paid", "data": "no-train"}]}, "paid"),
+        (
+            {"whisper": [{"model": "groq/w", "tier": "free", "data": "no-train", "tools": True}]},
+            "tools",
+        ),
+        ({"fast": [{"model": "groq/w", "tier": "free", "data": "no-train"}]}, "both"),
+        (
+            {"whisper": [{"model": "groq/chat-a", "tier": "free", "data": "no-train"}]},
+            "described differently",
+        ),
+        ({"whisper": []}, "has no models"),
+    ],
+)
+def test_bad_transcription_entries_are_refused(section, message):
+    with pytest.raises(CatalogError, match=message):
+        parse_catalog(with_transcription(section))
+
+
+def test_transcription_must_be_a_mapping():
+    with pytest.raises(CatalogError, match="transcription must be a mapping"):
+        parse_catalog(with_transcription([{"model": "groq/w"}]))

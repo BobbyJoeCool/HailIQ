@@ -101,6 +101,7 @@ class RequestRecord:
     model_used: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    audio_seconds: float | None = None
     latency_ms: int = 0
     error: str | None = None
     cost_usd: float = 0.0
@@ -124,8 +125,8 @@ class Ledger:
         with self._connect() as conn:
             cur = conn.execute(
                 "INSERT INTO requests (ts, app, endpoint, alias, mode, privacy, model_used,"
-                " attempts, prompt_tokens, completion_tokens, latency_ms, status, error, cost_usd)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " attempts, prompt_tokens, completion_tokens, audio_seconds, latency_ms, status,"
+                " error, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     rec.ts,
                     rec.app,
@@ -137,6 +138,7 @@ class Ledger:
                     len(rec.attempts),
                     rec.prompt_tokens,
                     rec.completion_tokens,
+                    rec.audio_seconds,
                     rec.latency_ms,
                     rec.status,
                     rec.error,
@@ -231,6 +233,7 @@ class Ledger:
                 " SUM(status != 'ok') AS errors,"
                 " COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,"
                 " COALESCE(SUM(completion_tokens), 0) AS completion_tokens,"
+                " ROUND(COALESCE(SUM(audio_seconds), 0), 1) AS audio_seconds,"
                 " ROUND(COALESCE(SUM(cost_usd), 0), 6) AS cost_usd"
             )
             totals = rows(f"SELECT {sums} FROM requests WHERE {window}", since, until)[0]  # noqa: S608

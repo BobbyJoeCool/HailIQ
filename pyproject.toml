@@ -13,6 +13,7 @@ dependencies = [
     "litellm>=1.112,!=1.107.0",
     "pydantic-settings>=2.10",
     "pyyaml>=6.0",
+    "python-multipart>=0.0.34",
 ]
 
 [project.scripts]

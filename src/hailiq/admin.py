@@ -363,7 +363,7 @@ async def keys_page(
     gw = state.gateway
     active = gw.cooldowns.active()
     used_by: dict[str, list[str]] = {p: [] for p in PROVIDER_KEY_FIELDS}
-    for alias, entries in gw.catalog.aliases.items():
+    for alias, entries in gw.catalog.all_aliases().items():
         for provider in dict.fromkeys(e.provider for e in entries):
             used_by.setdefault(provider, []).append(alias)
     rows = [

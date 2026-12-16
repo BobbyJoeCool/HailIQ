@@ -84,9 +84,10 @@ class BodyLimit:
     """Refuse request bodies over `limit` bytes with a 413, before anything parses them.
     The body is read here (bounded) and replayed to the app."""
 
-    def __init__(self, app, limit: int):
+    def __init__(self, app, limit: int, path_limits: dict[str, int] | None = None):
         self.app = app
         self.limit = limit
+        self.path_limits = path_limits or {}
 
     async def _reject(self, send, status: int, message: str, code: str) -> None:
         body = json.dumps(error_body(message, "invalid_request_error", code)).encode()
@@ -102,17 +103,24 @@ class BodyLimit:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        limit = self.path_limits.get(scope.get("path", ""), self.limit)
+        if limit != self.limit:
+            refusal = (
+                f"The upload is over {limit // 1_000_000} MB. Compress the audio (mono 16 kHz "
+                "Opus or MP3) or split it into parts."
+            )
+            code = "audio_too_large"
+        else:
+            refusal, code = f"Request body is over {limit} bytes.", "request_too_large"
         headers = dict(scope.get("headers") or [])
         declared = headers.get(b"content-length")
         if declared is not None:
             try:
-                too_big = int(declared) > self.limit
+                too_big = int(declared) > limit
             except ValueError:
                 return await self._reject(send, 400, "Bad Content-Length.", "invalid_request")
             if too_big:
-                return await self._reject(
-                    send, 413, f"Request body is over {self.limit} bytes.", "request_too_large"
-                )
+                return await self._reject(send, 413, refusal, code)
         chunks: list[bytes] = []
         size = 0
         while True:
@@ -121,10 +129,8 @@ class BodyLimit:
                 return  # client disconnected
             chunk = message.get("body", b"")
             size += len(chunk)
-            if size > self.limit:
-                return await self._reject(
-                    send, 413, f"Request body is over {self.limit} bytes.", "request_too_large"
-                )
+            if size > limit:
+                return await self._reject(send, 413, refusal, code)
             chunks.append(chunk)
             if not message.get("more_body"):
                 break
