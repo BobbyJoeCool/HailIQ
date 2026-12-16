@@ -172,6 +172,27 @@ def test_forget_drops_one_provider_or_all(fake, clock):
     assert fake.hosts().count("api.elevenlabs.io") == 4
 
 
+@pytest.mark.parametrize("which", ["openrouter", None])
+def test_a_check_forgotten_while_it_runs_is_not_cached(fake, clock, monkeypatch, which):
+    """A key replaced (or "Check again now") while a check waits on the provider: the old
+    reading answers its own caller but must not be served afterwards."""
+    book = BalanceBook(clock)
+    real = balances.READERS["openrouter"]
+
+    async def slow_reader(client, key, now):
+        got = await real(client, key, now)
+        book.forget(which)  # lands while the old check is still in flight
+        return got
+
+    monkeypatch.setitem(balances.READERS, "openrouter", slow_reader)
+    assert read(book, "openrouter", fake, key="old").status == "ok"
+    assert "openrouter" not in book._cached
+    monkeypatch.setitem(balances.READERS, "openrouter", real)
+    read(book, "openrouter", fake, key="new")
+    assert [c.headers["authorization"] for c in fake.calls] == ["Bearer old", "Bearer new"]
+    assert "openrouter" in book._cached  # a check nothing interrupted is cached
+
+
 def test_page_loads_at_once_make_one_call(fake, clock):
     book = BalanceBook(clock)
 

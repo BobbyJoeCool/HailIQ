@@ -111,7 +111,11 @@ def _iso(unix: float) -> str:
 
 
 class BalanceBook:
-    """Reads balances and remembers them for a while. `forget()` after a key changes."""
+    """Reads balances and remembers them for a while. `forget()` after a key changes.
+
+    Each provider has a generation that `forget()` bumps. A check started before a `forget()`
+    still answers its own caller but isn't cached, so a reading made with a replaced key (or
+    from before "Check again now") can't come back."""
 
     def __init__(
         self,
@@ -124,12 +128,19 @@ class BalanceBook:
         self.retry_seconds = retry_seconds
         self._cached: dict[str, tuple[float, Balance]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._generation: dict[str, int] = {}
+        self._all_generation = 0  # bumped by forget() with no provider
+
+    def _gen(self, provider: str) -> tuple[int, int]:
+        return (self._all_generation, self._generation.get(provider, 0))
 
     def forget(self, provider: str | None = None) -> None:
         if provider is None:
             self._cached.clear()
+            self._all_generation += 1
         else:
             self._cached.pop(provider, None)
+            self._generation[provider] = self._generation.get(provider, 0) + 1
 
     def _fresh(self, provider: str) -> Balance | None:
         entry = self._cached.get(provider)
@@ -148,6 +159,7 @@ class BalanceBook:
             if (cached := self._fresh(provider)) is not None:
                 return cached
             now = self.clock()
+            started = self._gen(provider)
             try:
                 with anyio.fail_after(READ_TIMEOUT_SECONDS):
                     got = await reader(client, key, now)
@@ -166,7 +178,8 @@ class BalanceBook:
                     balance.status,
                     balance.http_status or "none",
                 )
-            self._cached[provider] = (now, balance)
+            if self._gen(provider) == started:  # not forgotten while it ran
+                self._cached[provider] = (now, balance)
             return balance
 
 
