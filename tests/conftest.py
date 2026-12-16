@@ -4,7 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hailiq.apps import App, AppRegistry, hash_key
-from hailiq.catalog import Catalog, ModelEntry
+from hailiq.catalog import Catalog, CreditPlan, ModelEntry
 from hailiq.config import Settings
 from hailiq.cooldown import Cooldowns
 from hailiq.db import Ledger
@@ -36,6 +36,9 @@ OPENAI = ModelEntry("openai/gpt-paid", "paid", "no-train")
 WHISPER = ModelEntry("groq/whisper-a", "free", "no-train", kind="transcription")
 WHISPER_B = ModelEntry("groq/whisper-b", "free", "no-train", kind="transcription")
 GEMINI_STT = ModelEntry("gemini/stt-open", "free", "may-train", kind="transcription")
+ELEVEN = ModelEntry("elevenlabs/scribe-a", "free", "may-train", kind="transcription")
+# 60 credits a minute, keep 1 minute (60 credits) unspent
+ELEVEN_PLAN = CreditPlan(credits_per_minute=60.0, reserve_minutes=1.0)
 
 CATALOG = Catalog(
     aliases={
@@ -48,7 +51,10 @@ CATALOG = Catalog(
     transcription={
         "whisper": (WHISPER, WHISPER_B),
         "open-stt": (GEMINI_STT,),
+        "scribe": (ELEVEN,),
+        "whisper-then-scribe": (WHISPER, ELEVEN),
     },
+    credit_plans={"elevenlabs": ELEVEN_PLAN},
     cooldown_seconds=300,
     request_timeout_seconds=30,
     monthly_paid_cap_usd=1.0,
@@ -71,6 +77,7 @@ def settings(tmp_path):
         groq_api_key="gsk-test",
         gemini_api_key="gem-test",
         openai_api_key="sk-openai-test",
+        elevenlabs_api_key="el-test",
         hailiq_config_dir=tmp_path,
         hailiq_db_path=tmp_path / "hailiq.db",
     )
@@ -176,7 +183,44 @@ class Transcriber:
         self.calls.append(kwargs)
         if kwargs["model"] in self.script:
             raise self.script[kwargs["model"]]
+        if kwargs["model"].startswith("elevenlabs/"):
+            return elevenlabs_response()
         return litellm.TranscriptionResponse(**TRANSCRIPT)
+
+
+# ElevenLabs' own reply. LiteLLM keeps it whole in hidden params and converts only the words.
+ELEVEN_REPLY = {
+    "language_code": "eng",
+    "text": "Hello there. General Kenobi. You are a bold one.",
+    "words": [
+        {"text": "Hello", "start": 0.0, "end": 0.4, "type": "word", "speaker_id": "speaker_0"},
+        {"text": " ", "start": 0.4, "end": 0.5, "type": "spacing", "speaker_id": "speaker_0"},
+        {"text": "there.", "start": 0.5, "end": 1.0, "type": "word", "speaker_id": "speaker_0"},
+        {"text": "(laughs)", "start": 1.0, "end": 1.2, "type": "audio_event"},
+        {"text": "General", "start": 1.3, "end": 1.8, "type": "word", "speaker_id": "speaker_1"},
+        {"text": "Kenobi.", "start": 1.9, "end": 2.4, "type": "word", "speaker_id": "speaker_1"},
+        {"text": "You", "start": 4.0, "end": 4.2, "type": "word", "speaker_id": "speaker_1"},
+        {"text": "are", "start": 4.2, "end": 4.4, "type": "word", "speaker_id": "speaker_1"},
+        {"text": "a", "start": 4.4, "end": 4.5, "type": "word", "speaker_id": "speaker_1"},
+        {"text": "bold", "start": 4.5, "end": 4.8, "type": "word", "speaker_id": "speaker_1"},
+        {"text": "one.", "start": 4.8, "end": 5.1, "type": "word", "speaker_id": "speaker_1"},
+    ],
+}
+
+
+def elevenlabs_response():
+    response = litellm.TranscriptionResponse(
+        text=ELEVEN_REPLY["text"],
+        task="transcribe",
+        language="eng",
+        words=[
+            {"word": w["text"], "start": w["start"], "end": w["end"]}
+            for w in ELEVEN_REPLY["words"]
+            if w["type"] == "word"
+        ],
+    )
+    response._hidden_params = {**ELEVEN_REPLY, "headers": {}}
+    return response
 
 
 @pytest.fixture(autouse=True)

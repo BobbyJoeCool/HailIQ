@@ -39,6 +39,12 @@ transcription_timeout_seconds: 300  # one deadline for an audio request across i
 #           https://developers.openai.com/api/docs/guides/your-data
 #   cerebras: its privacy policy says inference inputs and outputs aren't retained, but no
 #           training commitment was found in Cerebras's own terms, so it stays may-train.
+#   elevenlabs (checked Dec 15, 2026): Terms s4(d) license covers using Content "to improve the
+#           Services", and the privacy policy s3(a) says inputs are used to "train and improve
+#           our AI models". Only Enterprise is excluded by default; any account can opt out
+#           (Terms s4(i): profile > Terms and privacy > Data use > "Improve the models for
+#           everyone"). Until that opt-out is confirmed on HailIQ's account: may-train.
+#           https://elevenlabs.io/terms  https://elevenlabs.io/privacy-policy
 #   gemini, nvidia_nim, openrouter: free tiers with no such commitment (Gemini's free tier
 #           may be used to improve Google products; OpenRouter :free models are served by
 #           many hosts), so may-train.
@@ -49,6 +55,10 @@ providers:
   gemini:     { data: may-train }
   nvidia_nim: { data: may-train }
   openrouter: { data: may-train }
+  # Free plan: no money, a monthly credit pool shared by every ElevenLabs product. HailIQ reads
+  # what's left before each upload and refuses a file that won't fit (keeping the reserve).
+  # About 4,000 credits an hour of speech-to-text (ScribeIQ, Dec 3, 2026).
+  elevenlabs: { data: may-train, credits_per_minute: 66.7, reserve_minutes: 5 }
 
 # Order matters: HailIQ tries each model in turn. Model IDs change often:
 # run hailiq-check-models after editing.
@@ -92,3 +102,9 @@ transcription:
   whisper:
     - { model: groq/whisper-large-v3-turbo,              tier: free }
     - { model: groq/whisper-large-v3,                    tier: free }
+
+  # ElevenLabs Scribe on the free plan: speaker labels (diarize=true), and each upload is
+  # checked against the month's credits first. Only ElevenLabs here, so an app that asks for
+  # `scribe` knows exactly where its audio goes.
+  scribe:
+    - { model: elevenlabs/scribe_v3,                     tier: free }

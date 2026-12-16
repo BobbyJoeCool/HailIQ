@@ -14,6 +14,15 @@ from .config import PROVIDER_KEY_FIELDS
 TIERS = ("free", "paid")
 DATA_POLICIES = ("no-train", "may-train")
 KINDS = ("chat", "transcription")
+# Providers whose remaining monthly credits HailIQ can read (credits.py). A transcription model
+# from one of these needs a credit plan under providers:, so every upload is checked first.
+CREDIT_PROVIDERS = ("elevenlabs",)
+
+
+@dataclass(frozen=True)
+class CreditPlan:
+    credits_per_minute: float  # what one minute of audio costs in the provider's credits
+    reserve_minutes: float = 0.0  # always keep this much audio's worth of credits unspent
 
 
 class CatalogError(ValueError):
@@ -37,6 +46,7 @@ class ModelEntry:
 class Catalog:
     aliases: dict[str, tuple[ModelEntry, ...]]
     transcription: dict[str, tuple[ModelEntry, ...]] = field(default_factory=dict)
+    credit_plans: dict[str, CreditPlan] = field(default_factory=dict)
     cooldown_seconds: float = 300.0
     request_timeout_seconds: float = 60.0
     monthly_paid_cap_usd: float = 10.0
@@ -108,6 +118,7 @@ def _number(data: dict, key: str, default: float, minimum: float = 0.0) -> float
 
 def parse_catalog(data: dict) -> Catalog:
     defaults: dict[str, str] = {}
+    credit_plans: dict[str, CreditPlan] = {}
     providers = data.get("providers") or {}
     if not isinstance(providers, dict):
         raise CatalogError("models.yaml: providers must be a mapping")
@@ -120,6 +131,22 @@ def parse_catalog(data: dict) -> Catalog:
                 f"models.yaml: provider {provider!r} data must be one of {DATA_POLICIES}"
             )
         defaults[provider] = policy
+        extra = set(conf) - {"data", "credits_per_minute", "reserve_minutes"}
+        if extra:
+            raise CatalogError(f"models.yaml: provider {provider!r}: unknown {sorted(extra)}")
+        if "credits_per_minute" in conf or "reserve_minutes" in conf:
+            if provider not in CREDIT_PROVIDERS:
+                raise CatalogError(
+                    f"models.yaml: provider {provider!r}: HailIQ can't read its credits, so "
+                    "credits_per_minute and reserve_minutes don't apply"
+                )
+            where = f"providers.{provider}"
+            if "credits_per_minute" not in conf:
+                raise CatalogError(f"models.yaml: {where} needs credits_per_minute")
+            rate = _number(conf, "credits_per_minute", 0.0)
+            if rate <= 0:
+                raise CatalogError(f"models.yaml: {where}.credits_per_minute must be above 0")
+            credit_plans[provider] = CreditPlan(rate, _number(conf, "reserve_minutes", 0.0))
 
     raw_aliases = data.get("aliases") or {}
     if not raw_aliases or not isinstance(raw_aliases, dict):
@@ -132,10 +159,19 @@ def parse_catalog(data: dict) -> Catalog:
     transcription = _parse_section(raw_transcription, "transcription", defaults, seen)
     for name in aliases.keys() & transcription.keys():
         raise CatalogError(f"models.yaml: alias {name!r} is under both aliases: and transcription:")
+    for entries in transcription.values():
+        for e in entries:
+            if e.provider in CREDIT_PROVIDERS and e.provider not in credit_plans:
+                raise CatalogError(
+                    f"models.yaml: {e.model} needs a credit plan (credits_per_minute, "
+                    f"reserve_minutes) under providers.{e.provider}, so uploads are checked "
+                    "against the month's credits"
+                )
 
     return Catalog(
         aliases=aliases,
         transcription=transcription,
+        credit_plans=credit_plans,
         cooldown_seconds=_number(data, "cooldown_seconds", 300.0),
         request_timeout_seconds=_number(data, "request_timeout_seconds", 60.0, minimum=1.0),
         monthly_paid_cap_usd=_number(data, "monthly_paid_cap_usd", 10.0),

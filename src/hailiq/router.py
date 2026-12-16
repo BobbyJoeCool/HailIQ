@@ -12,9 +12,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import anyio
+import httpx
 import litellm
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from . import credits as creditlib
 from . import providers, transcribe
 from .apps import App
 from .catalog import Catalog, ModelEntry
@@ -120,10 +122,15 @@ class Gateway:
     cooldowns: Cooldowns
     spend: SpendGuard | None = None
     slots: Slots | None = None
+    credits: creditlib.CreditGuard | None = None
+    # Client for HailIQ's own calls to providers (credit checks); tests swap in a mock.
+    http: Callable[[], httpx.AsyncClient] | None = None
 
     def __post_init__(self):
         self.spend = self.spend or SpendGuard(self.ledger)
         self.slots = self.slots or Slots(self.settings.hailiq_max_inflight_per_app)
+        self.credits = self.credits or creditlib.CreditGuard()
+        self.http = self.http or (lambda: httpx.AsyncClient(follow_redirects=False))
 
 
 async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
@@ -273,6 +280,7 @@ class Carry:
 
     cost: float = 0.0
     reserved: float = 0.0
+    credit_refusal: str | None = None  # why a credit-checked model was skipped, for the 402
 
 
 async def run(gw: Gateway, job: Job):
@@ -322,6 +330,55 @@ async def run(gw: Gateway, job: Job):
             release_slot()
 
 
+async def _hold_credits(gw, job, entry, api_key, attempts, record, carry):
+    """For a provider with a credit plan: measure the file and hold its credits. Returns the
+    Hold, or None if this model is skipped (credits short, or they couldn't be read)."""
+    try:
+        seconds = job.audio.seconds()
+    except transcribe.UnreadableAudio:
+        attempts.append(Attempt(entry.model, "audio_unreadable"))
+        await _save(gw, record("error", error="audio_unreadable"), carry.reserved)
+        raise GatewayError(
+            400,
+            f"HailIQ couldn't read this file's length, so it can't check the {entry.provider} "
+            "credits before sending it. Send MP3, M4A, Ogg/Opus, FLAC or WAV.",
+            "invalid_request_error",
+            "audio_unreadable",
+            headers=_headers(job, entry, attempts),
+        ) from None
+    plan = gw.catalog.credit_plans[entry.provider]
+    try:
+        async with gw.http() as client:
+            return await gw.credits.hold(entry.provider, plan, seconds, api_key, client)
+    except creditlib.Exhausted as exc:
+        attempts.append(Attempt(entry.model, "credits_exhausted"))
+        carry.credit_refusal = str(exc)
+        log.warning(
+            "request=%s app=%s model=%s credits short: need=%d available=%d",
+            job.request_id,
+            job.app.name,
+            entry.model,
+            exc.need,
+            exc.available,
+        )
+    except creditlib.CheckFailed as exc:
+        attempts.append(Attempt(entry.model, exc.outcome, exc.http_status))
+        log.warning(
+            "request=%s app=%s model=%s credit check failed: outcome=%s http=%s",
+            job.request_id,
+            job.app.name,
+            entry.model,
+            exc.outcome,
+            exc.http_status,
+        )
+        if exc.outcome == "auth_failed":
+            log.error(
+                "Gateway key for %s was rejected: replace it on the dashboard", entry.provider
+            )
+            gw.cooldowns.block(provider_key(entry.provider), gw.catalog.cooldown_seconds)
+    return None
+
+
 async def _try_models(gw, job, chosen, attempts, record, carry, deadline, release_slot):
     for entry in chosen:
         if gw.cooldowns.blocked(model_key(entry.model)) or gw.cooldowns.blocked(
@@ -356,6 +413,12 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 continue
             reserved = estimate
 
+        hold = None
+        if job.kind == "transcription" and entry.provider in gw.catalog.credit_plans:
+            hold = await _hold_credits(gw, job, entry, api_key, attempts, record, carry)
+            if hold is None:
+                continue
+
         t0 = time.monotonic()
         upstream = None
         buffered: list[dict[str, Any]] = []
@@ -385,6 +448,8 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                             break
         except BaseException as exc:
             if not isinstance(exc, Exception):  # cancelled: the client went away
+                if hold is not None:
+                    hold.done()  # the provider may still finish and charge the credits
                 if upstream is not None:
                     await _close(upstream)
                 attempts.append(Attempt(entry.model, "client_disconnected", None, _ms(t0)))
@@ -404,6 +469,8 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
             elif isinstance(exc, TimeoutError):
                 exc = litellm.Timeout("no output before the deadline", entry.model, entry.provider)
             failure = providers.classify(exc, entry)
+            if hold is not None:  # refused up front: nothing was used; otherwise it may have been
+                hold.cancel() if failure.outcome in _REFUSED_BEFORE_WORK else hold.done()
             attempts.append(Attempt(entry.model, failure.outcome, failure.http_status, _ms(t0)))
             log.warning(
                 "request=%s app=%s alias=%s model=%s outcome=%s http=%s",
@@ -434,6 +501,8 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
             continue
 
         attempts.append(Attempt(entry.model, "ok", 200, _ms(t0)))
+        if hold is not None:
+            hold.done()
         if job.stream:
             gen = _stream(
                 gw,
@@ -458,7 +527,7 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
             )
 
         if job.kind == "transcription":
-            data = transcribe.clean(response, entry)
+            data = transcribe.clean(response, entry, job.audio)
             await _save(
                 gw,
                 record("ok", model_used=entry.model, audio_seconds=data["duration"]),
@@ -502,6 +571,9 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
     if "deadline" in outcomes:
         status, code = 504, "deadline_exceeded"
         message = f"No model behind '{job.alias}' answered within the gateway's time limit."
+    elif "credits_exhausted" in outcomes:
+        status, code = 402, "provider_credits_exhausted"
+        message = carry.credit_refusal or "The provider's monthly credits are used up."
     elif "cap_reached" in outcomes:
         status, code = 402, "paid_cap_reached"
         message = "The monthly paid spending cap leaves no room for this request."
