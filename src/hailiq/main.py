@@ -5,6 +5,7 @@ import contextlib
 import logging
 import math
 import os
+import re
 import signal
 import time
 from contextlib import asynccontextmanager
@@ -296,7 +297,8 @@ async def _audio_form(request: Request, max_bytes: int) -> tuple[transcribe.Audi
     if (value := text("num_speakers", 3)) is not None:
         if diarize != "true":
             raise _bad("num_speakers needs diarize=true", "num_speakers")
-        if not value.isdigit() or not 1 <= int(value) <= transcribe.MAX_SPEAKERS:
+        # ASCII digits only: str.isdigit() also passes '²', which int() can't read.
+        if not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= transcribe.MAX_SPEAKERS:
             raise _bad(
                 f"num_speakers must be a whole number from 1 to {transcribe.MAX_SPEAKERS}",
                 "num_speakers",

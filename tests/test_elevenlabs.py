@@ -143,6 +143,8 @@ def test_groq_ignores_diarize(client, transcriber):
         {"diarize": "true", "num_speakers": "0"},
         {"diarize": "true", "num_speakers": "33"},
         {"diarize": "true", "num_speakers": "two"},
+        {"diarize": "true", "num_speakers": "²"},  # isdigit() but not int()
+        {"diarize": "true", "num_speakers": "٣"},  # a non-ASCII digit
     ],
 )
 def test_bad_speaker_fields_are_400(client, transcriber, account, data):
