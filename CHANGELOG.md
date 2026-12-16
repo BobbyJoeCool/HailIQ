@@ -8,9 +8,14 @@
   monthly plan credits and reset date (plus about how many minutes of transcription that
   leaves after the reserve and uploads in flight), and OpenRouter's prepaid credit
   (`/api/v1/credits`). Providers with no balance a normal key can read show "not reported".
-  Every row has HailIQ's logged spend there this month. Readings are cached for 5 minutes (a
+  Every row has HailIQ's logged spend there this month, counted per attempt, so a paid
+  attempt that failed is charged to its own provider, not the one that answered. Readings are cached for 5 minutes (a
   failed one for 1); replacing or removing a key drops its reading. No key or provider error
   text is shown or logged.
+- The `attempts` log table has a `cost_usd` column: each attempt's share of its request's
+  cost (a failed paid attempt's worst case, or the answering model's cost). An existing log
+  gets the column on start; its older rows keep 0, and the Balances page shows their spend as
+  not traced to a provider.
 - `POST /v1/audio/transcriptions` (OpenAI-compatible): a multipart upload with `file` and a
   transcription alias as `model`, plus `mode` and `privacy`. Returns `json`, `text` or
   `verbose_json` with segment and word timestamps, in one shape whichever model answered, and

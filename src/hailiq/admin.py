@@ -718,7 +718,12 @@ async def balances(request: Request, session: Annotated[Session, Depends(current
     return render(
         request,
         "admin/balances.html",
-        {"csrf": session.csrf, "page": "balances", "rows": report["data"]},
+        {
+            "csrf": session.csrf,
+            "page": "balances",
+            "rows": report["data"],
+            "untraced": report["untraced_spend_usd"],
+        },
     )
 
 

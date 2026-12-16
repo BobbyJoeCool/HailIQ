@@ -13,6 +13,7 @@ from pydantic import SecretStr
 
 from hailiq import admin, balances
 from hailiq.balances import BalanceBook
+from hailiq.db import Attempt
 from hailiq.main import create_app
 from tests.conftest import CATALOG, GOOD_KEY, auth
 from tests.test_admin import ADMIN_KEY, SAME, csrf_of
@@ -231,6 +232,11 @@ def dash(app):
     return client
 
 
+def charged(model, cost, **kw):
+    """A logged request whose one attempt carries its cost, as the router writes it."""
+    return rec(model=model, cost=cost, attempts=[Attempt(model, "ok", 200, 5, cost)], **kw)
+
+
 def by_provider(body):
     return {row["provider"]: row for row in body["data"]}
 
@@ -243,10 +249,15 @@ def test_balances_endpoint_needs_the_admin_key(api, fake):
 
 
 def test_balances_endpoint_lists_every_provider_with_a_key(api, ledger, fake):
-    asyncio.run(ledger.record(rec(model="openai/paid-x", cost=0.25)))
-    asyncio.run(ledger.record(rec(model="openai/paid-y", cost=0.5)))
-    asyncio.run(ledger.record(rec(model="groq/fast-a", cost=0.0)))
-    asyncio.run(ledger.record(rec(model="openai/paid-x", cost=9.0, ts="2020-01-01T00:00:00Z")))
+    asyncio.run(ledger.record(charged("openai/paid-x", 0.25)))
+    asyncio.run(ledger.record(charged("openai/paid-y", 0.5)))
+    asyncio.run(ledger.record(charged("groq/fast-a", 0.0)))
+    asyncio.run(ledger.record(charged("openai/paid-x", 9.0, ts="2020-01-01T00:00:00Z")))
+    # a paid timeout at OpenAI booked on a request Gemini answered: OpenAI's spend, not Gemini's
+    fallback = charged("gemini/fast-c", 0.0)
+    fallback.attempts.insert(0, Attempt("openai/paid-x", "timeout", None, 5, 0.125))
+    fallback.cost_usd = 0.125
+    asyncio.run(ledger.record(fallback))
     r = api.get("/balances", headers=auth(ADMIN_KEY))
     assert r.status_code == 200
     body = r.json()
@@ -256,8 +267,9 @@ def test_balances_endpoint_lists_every_provider_with_a_key(api, ledger, fake):
     assert set(rows) == {"openrouter", "groq", "gemini", "openai", "elevenlabs"}
     assert rows["openrouter"]["status"] == "ok" and rows["openrouter"]["remaining"] == 7.5
     assert rows["openai"]["status"] == "not_reported" and rows["openai"]["remaining"] is None
-    assert rows["openai"]["month_spend_usd"] == 0.75  # this month only
-    assert rows["groq"]["month_spend_usd"] == 0
+    assert rows["openai"]["month_spend_usd"] == 0.875  # this month only
+    assert rows["groq"]["month_spend_usd"] == 0 and rows["gemini"]["month_spend_usd"] == 0
+    assert body["untraced_spend_usd"] == 0
     eleven = rows["elevenlabs"]
     assert (eleven["remaining"], eleven["resets"]) == (9_000, "2027-01-10")
     # 9,000 left, less a 1-minute reserve at 60 credits a minute
@@ -337,3 +349,50 @@ def test_every_reader_is_for_a_known_provider():
     from hailiq.config import PROVIDER_KEY_FIELDS
 
     assert set(balances.READERS) <= set(PROVIDER_KEY_FIELDS)
+
+
+# --- spend per provider ------------------------------------------------------------------------
+
+
+def test_logs_from_before_attempt_costs_are_migrated(tmp_path):
+    import sqlite3
+
+    from hailiq.db import Ledger
+
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE requests (id INTEGER PRIMARY KEY, ts TEXT NOT NULL, app TEXT NOT NULL,
+              endpoint TEXT NOT NULL, alias TEXT, mode TEXT, privacy TEXT, model_used TEXT,
+              attempts INTEGER, prompt_tokens INTEGER, completion_tokens INTEGER,
+              audio_seconds REAL, latency_ms INTEGER, status TEXT NOT NULL, error TEXT,
+              cost_usd REAL DEFAULT 0);
+            CREATE TABLE attempts (request_id INTEGER REFERENCES requests(id), model TEXT,
+              outcome TEXT, http_status INTEGER, latency_ms INTEGER);
+            """
+        )
+        conn.execute(
+            "INSERT INTO requests (id, ts, app, endpoint, status, model_used, cost_usd)"
+            " VALUES (1, '2999-01-01T00:00:00Z', 'a', 'chat', 'ok', 'openai/x', 0.5)"
+        )
+        conn.execute("INSERT INTO attempts VALUES (1, 'openai/x', 'ok', 200, 5)")
+    ledger = Ledger(path)
+    with sqlite3.connect(path) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(attempts)")}
+    assert "cost_usd" in cols
+    Ledger(path)  # opening again doesn't try to add it twice
+    by_model, untraced = asyncio.run(ledger.month_spend_by_model())
+    assert by_model == {} and untraced == 0.5  # old rows can't be tied to a provider
+
+
+def test_untraced_spend_is_reported_beside_the_providers(api, dash, ledger):
+    import sqlite3
+
+    asyncio.run(ledger.record(rec(model="openai/paid-x", cost=0.25)))
+    with sqlite3.connect(ledger.path) as conn:  # as if logged before attempts had a cost
+        conn.execute("UPDATE attempts SET cost_usd = 0")
+    body = api.get("/balances", headers=auth(ADMIN_KEY)).json()
+    assert by_provider(body)["openai"]["month_spend_usd"] == 0
+    assert body["untraced_spend_usd"] == 0.25
+    assert "Plus $0.2500 this month logged before" in dash.get("/admin/balances").text

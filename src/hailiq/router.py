@@ -295,6 +295,10 @@ async def run(gw: Gateway, job: Job):
     carry = Carry()
 
     def record(status: str, cost_usd: float = 0.0, **kw) -> RequestRecord:
+        # cost_usd is the last attempt's charge (the one that answered, streamed or was left
+        # when the client went away); earlier attempts' charges are already on their own.
+        if cost_usd and attempts:
+            attempts[-1].cost_usd = cost_usd
         return RequestRecord(
             app=job.app.name,
             endpoint=job.kind,
@@ -502,6 +506,7 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 else:  # it may have been billed: book the worst case with this request
                     carry.cost += reserved
                     carry.reserved += reserved
+                    attempts[-1].cost_usd = reserved
             if not failure.retryable:
                 await _save(gw, record("error", error=failure.code), carry.reserved)
                 raise GatewayError(

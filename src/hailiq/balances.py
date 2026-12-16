@@ -192,8 +192,9 @@ async def balances_report(gw, settings, book: BalanceBook, client: httpx.AsyncCl
     this month either way. Providers are asked at the same time."""
     providers = [p for p in PROVIDER_KEY_FIELDS if settings.key_for(p)]
     readings = await asyncio.gather(*(book.read(p, settings.key_for(p), client) for p in providers))
+    by_model, untraced = await gw.ledger.month_spend_by_model()
     spend: dict[str, float] = {}
-    for model, cost in (await gw.ledger.month_spend_by_model()).items():
+    for model, cost in by_model.items():
         spend[_provider_of(model)] = spend.get(_provider_of(model), 0.0) + cost
     rows = []
     for balance in readings:
@@ -205,4 +206,5 @@ async def balances_report(gw, settings, book: BalanceBook, client: httpx.AsyncCl
             usable = max(0.0, balance.remaining - creditlib.reserve_credits(plan) - held)
             row["audio_minutes_left"] = math.floor(usable / plan.credits_per_minute)
         rows.append(row)
-    return {"object": "balances", "data": rows}
+    # Spend logged before attempts carried their own cost can't be tied to a provider.
+    return {"object": "balances", "data": rows, "untraced_spend_usd": round(untraced, 6)}

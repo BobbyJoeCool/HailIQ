@@ -37,6 +37,7 @@ is shown. Readings are kept for 5 minutes.</p>
     </tr>
   {% endfor %}</tbody>
 </table>
+{% if untraced %}<p class="muted small">Plus ${{ "%.4f"|format(untraced) }} this month logged before HailIQ recorded which provider each charge came from.</p>{% endif %}
 {% else %}
 <p class="muted">No provider keys are set.</p>
 {% endif %}
