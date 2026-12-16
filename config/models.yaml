@@ -22,7 +22,8 @@ request_timeout_seconds: 60
 monthly_paid_cap_usd: 10.00
 total_timeout_seconds: 120     # one deadline for a request across all its fallback attempts
 paid_max_output_tokens: 8192   # paid calls get this output limit unless they ask for less
-transcription_timeout_seconds: 300  # one deadline for an audio request across its attempts
+transcription_timeout_seconds: 1800  # one deadline for an audio request across its attempts;
+                                     # ElevenLabs takes minutes on a long episode
 
 # Default data policy per provider; a model entry can override it.
 # no-train tags are checked against the provider's own terms; recheck them when those change.
