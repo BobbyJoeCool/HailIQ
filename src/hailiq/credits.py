@@ -22,6 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+import anyio
 import httpx
 
 from .catalog import CreditPlan
@@ -183,13 +184,27 @@ class CreditGuard:
         seconds: float,
         key: str,
         client: httpx.AsyncClient,
+        timeout_s: float,
     ) -> Hold:
-        """Hold this file's credits, or raise Exhausted / CheckFailed. Nothing is sent before."""
+        """Hold this file's credits, or raise Exhausted / CheckFailed. Nothing is sent before.
+
+        Waiting for the lock and reading the usage both count against `timeout_s` (what's
+        left of the request's deadline); past it, TimeoutError, raised before anything is
+        held, so a timed-out check never leaves credits held."""
         need = estimate(plan, seconds)
-        async with self._lock:
-            usage = await READERS[provider](client, key, self.clock())
+        with anyio.fail_after(max(0.0, timeout_s)):
+            await self._lock.acquire()
+            try:
+                usage = await READERS[provider](client, key, self.clock())
+            except BaseException:
+                self._lock.release()
+                raise
+        # No await from here on: the hold is taken and returned in one step.
+        try:
             available = max(0, usage.remaining - reserve_credits(plan) - self.held.get(provider, 0))
             if need > available:
                 raise Exhausted(provider, need, available, usage.resets)
             self.held[provider] = self.held.get(provider, 0) + need
-        return Hold(self, provider, need)
+            return Hold(self, provider, need)
+        finally:
+            self._lock.release()

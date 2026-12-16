@@ -330,9 +330,10 @@ async def run(gw: Gateway, job: Job):
             release_slot()
 
 
-async def _hold_credits(gw, job, entry, api_key, attempts, record, carry):
+async def _hold_credits(gw, job, entry, api_key, attempts, record, carry, deadline):
     """For a provider with a credit plan: measure the file and hold its credits. Returns the
-    Hold, or None if this model is skipped (credits short, or they couldn't be read)."""
+    Hold, or None if this model is skipped (credits short, or they couldn't be read). Raises
+    TimeoutError, with nothing held, if the check runs past the request's deadline."""
     try:
         seconds = job.audio.seconds()
     except transcribe.UnreadableAudio:
@@ -349,7 +350,9 @@ async def _hold_credits(gw, job, entry, api_key, attempts, record, carry):
     plan = gw.catalog.credit_plans[entry.provider]
     try:
         async with gw.http() as client:
-            return await gw.credits.hold(entry.provider, plan, seconds, api_key, client)
+            return await gw.credits.hold(
+                entry.provider, plan, seconds, api_key, client, deadline - time.monotonic()
+            )
     except creditlib.Exhausted as exc:
         attempts.append(Attempt(entry.model, "credits_exhausted"))
         carry.credit_refusal = str(exc)
@@ -415,9 +418,21 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
 
         hold = None
         if job.kind == "transcription" and entry.provider in gw.catalog.credit_plans:
-            hold = await _hold_credits(gw, job, entry, api_key, attempts, record, carry)
+            try:
+                hold = await _hold_credits(
+                    gw, job, entry, api_key, attempts, record, carry, deadline
+                )
+            except TimeoutError:
+                attempts.append(Attempt(entry.model, "deadline"))
+                break
             if hold is None:
                 continue
+            # The check took time: the upload gets only what's left, and none if that's gone.
+            remaining = deadline - time.monotonic()
+            if remaining < 1:
+                hold.cancel()
+                attempts.append(Attempt(entry.model, "deadline"))
+                break
 
         t0 = time.monotonic()
         upstream = None

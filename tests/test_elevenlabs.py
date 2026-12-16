@@ -387,3 +387,68 @@ def test_litellm_sends_elevenlabs_fields_and_keeps_speakers(monkeypatch):
         "speaker": "speaker_1",
     }
     assert data["duration"] == 6.0
+
+
+# --- the credit check counts against the request's deadline ----------------------------------
+
+
+@pytest.fixture
+def short_client(settings, registry, ledger, clock):
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from hailiq.cooldown import Cooldowns
+    from hailiq.main import create_app
+
+    from .conftest import CATALOG
+
+    catalog = replace(CATALOG, transcription_timeout_seconds=1.5)
+    return TestClient(create_app(settings, registry, catalog, ledger, Cooldowns(clock)))
+
+
+def slow_reader(delay):
+    async def read(client, key, now):
+        await asyncio.sleep(delay)
+        return credits.Usage(used=0, limit=10_000, resets=None)
+
+    return read
+
+
+def test_slow_credit_check_ends_at_the_deadline_without_uploading(
+    short_client, transcriber, monkeypatch
+):
+    monkeypatch.setitem(credits.READERS, "elevenlabs", slow_reader(5))
+    r = post(short_client)
+    assert r.status_code == 504
+    assert r.json()["error"]["code"] == "deadline_exceeded"
+    assert transcriber.calls == []
+    assert short_client.app.state.gateway.credits.held.get("elevenlabs", 0) == 0
+
+
+def test_check_that_leaves_no_time_releases_its_hold(short_client, transcriber, monkeypatch):
+    monkeypatch.setitem(credits.READERS, "elevenlabs", slow_reader(0.8))  # leaves < 1 s
+    r = post(short_client)
+    assert r.status_code == 504
+    assert transcriber.calls == []
+    assert short_client.app.state.gateway.credits.held.get("elevenlabs", 0) == 0
+
+
+def test_upload_gets_only_the_time_left_after_the_check(client, transcriber, monkeypatch):
+    monkeypatch.setitem(credits.READERS, "elevenlabs", slow_reader(0.3))
+    assert post(client).status_code == 200
+    assert transcriber.calls[0]["timeout"] <= 300 - 0.3
+
+
+def test_waiting_for_the_lock_times_out_with_nothing_held():
+    guard = credits.CreditGuard()
+
+    async def run():
+        await guard._lock.acquire()  # another upload's check is running
+        with pytest.raises(TimeoutError):
+            await guard.hold("elevenlabs", ELEVEN_PLAN, 60, "k", None, timeout_s=0.05)
+        guard._lock.release()
+        assert not guard._lock.locked()
+
+    asyncio.run(run())
+    assert guard.held == {}
