@@ -1,4 +1,5 @@
-"""`hailiq-alert`: check that HailIQ is up and that paid spend is under 80% of the cap.
+"""`hailiq-alert`: check that HailIQ is up, that paid spend is under 80% of the cap, and that
+every free credential profile has a current zero-overage approval (warns 7 days before expiry).
 
 Runs from the host on a schedule, in a throwaway container from the same image, so it still
 works when the HailIQ container is down:
@@ -14,11 +15,21 @@ import sys
 
 import httpx
 
-from .config import get_settings
+from .billing import verification_issues
+from .catalog import load_catalog
+from .config import Settings, get_settings
 from .notify import notify
 
 
 def _json(response: httpx.Response) -> dict | None:
+    """Decode an HTTP response for the scheduled alert check.
+
+    Args:
+        response: Response from a gateway endpoint.
+
+    Returns:
+        The decoded JSON, or the fallback for an invalid response.
+    """
     try:
         data = response.json()
     except ValueError:
@@ -29,7 +40,17 @@ def _json(response: httpx.Response) -> dict | None:
 def check(
     base_url: str, admin_key: str | None, threshold: float, client: httpx.Client
 ) -> tuple[list[str], list[str]]:
-    """Return (problems, summary lines). Any reply that isn't what HailIQ sends is a problem."""
+    """Check gateway liveness, readiness and budget usage over HTTP.
+
+    Args:
+        base_url: Gateway base URL
+        admin_key: Optional credential for the usage endpoint
+        threshold: Percentage of the budget that triggers an alert
+        client: HTTP client for the gateway checks.
+
+    Returns:
+        Lists of problems and summary lines suitable for an alert.
+    """
     problems: list[str] = []
     summary: list[str] = []
     try:
@@ -85,6 +106,10 @@ def check(
     line = f"Paid spend this month: ${spend:.2f} of the ${cap:.2f} cap"
     if percent is not None:
         line += f" ({percent:.0f}%)"
+    if month.get("paid_blocked_after_restore"):
+        problems.append(
+            "Paid dispatch is paused for this UTC billing month after a backup restore."
+        )
     if percent is not None and percent >= threshold:
         problems.append(line + f", at or above the {threshold:.0f}% alert line.")
     else:
@@ -99,8 +124,36 @@ def check(
     return problems, summary
 
 
+def check_verifications(settings: Settings) -> list[str]:
+    """Report free profiles whose approval is missing, incomplete or about to expire.
+
+    Reads the catalog and the provider key store from disk (the cron job mounts both), so it
+    works even when the HailIQ container is down.
+
+    Args:
+        settings: Settings pointing at the catalog and the data directory.
+
+    Returns:
+        One problem line per affected profile, or one line saying the check couldn't run.
+        Never contains key values.
+    """
+    try:
+        catalog = load_catalog(settings.models_file)
+        settings.attach_keystore()
+        return [issue.message() for issue in verification_issues(catalog, settings)]
+    except Exception as exc:  # noqa: BLE001 - report any failure as one alert line, not a crash
+        return [f"Free-route approvals could not be checked ({type(exc).__name__})."]
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Exit 0 all good, 1 a problem was found, 2 the alert could not be delivered."""
+    """Run the scheduled checks and print or send an ntfy notification.
+
+    Args:
+        argv: Command-line arguments, or None to use the current process arguments.
+
+    Returns:
+        Exit status 0 for a healthy check, 1 for reported problems, or 2 for notification failure.
+    """
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -120,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     admin = settings.hailiq_admin_key.get_secret_value() if settings.hailiq_admin_key else None
     with httpx.Client(timeout=15) as client:
         problems, summary = check(base_url, admin, args.spend_alert_percent, client)
+    problems += check_verifications(settings)
     if args.no_spend_check:
         problems = [p for p in problems if not p.startswith("Spend is not being checked")]
     configured = bool((settings.hailiq_ntfy_url or "").strip())

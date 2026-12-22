@@ -1,3 +1,4 @@
+/* Dashboard color tokens, layout, controls and responsive styles. */
 :root {
   --bg: #fbfbfa; --fg: #1d1d1b; --muted: #6b6b66; --line: #e2e1dc; --accent: #2f5d8a;
   --bad: #a3322a; --good: #2e6b3a; --warn: #8a5a00; --panel: #ffffff;

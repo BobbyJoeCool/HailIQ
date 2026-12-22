@@ -10,7 +10,7 @@ Audio and transcript text are never logged or stored.
 import io
 import math
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, BinaryIO
 
 import litellm
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -33,10 +33,20 @@ class UnreadableAudio(ValueError):
 
 @dataclass
 class Audio:
-    """One uploaded file and what the app asked for. Lives only for the request."""
+    """One uploaded file and what the app asked for. Lives only for the request.
+
+    Attributes:
+        filename: Sanitized upload name used in provider multipart data.
+        content: Upload bytes or an open file supplied by the caller.
+        response_format: Transcription format requested by the client.
+        granularities: Requested word and segment timestamp granularity.
+        options: Validated provider-facing speech options.
+        diarize: Whether the client requested speaker labels.
+        num_speakers: Optional requested speaker count for diarization.
+    """
 
     filename: str
-    content: bytes
+    content: bytes | BinaryIO
     response_format: str = "json"
     granularities: tuple[str, ...] = ()
     options: dict[str, Any] = field(default_factory=dict)
@@ -44,14 +54,38 @@ class Audio:
     num_speakers: int | None = None
     _seconds: float | None = field(default=None, repr=False)
 
+    def required_capabilities(self) -> frozenset[str]:
+        """Identify the provider features needed for explicit speech options.
+
+        Returns:
+            Names of required optional transcription capabilities.
+        """
+        required = set(self.options) & {"prompt"}
+        if self.diarize:
+            required.add("diarization")
+        if self.num_speakers is not None:
+            required.add("num_speakers")
+        return frozenset(required)
+
     def seconds(self) -> float:
-        """The audio's length from its headers (MP3, M4A, Ogg/Opus, FLAC, WAV, AIFF). The
-        format comes from the bytes, not the file name. Raises UnreadableAudio."""
+        """Read and cache the input duration from its audio headers and rewind file input.
+
+        Returns:
+            Duration in seconds.
+
+        Raises:
+            UnreadableAudio: Audio format or duration cannot be determined.
+            OSError: The input cannot be rewound.
+        """
         if self._seconds is None:
+            source = io.BytesIO(self.content) if isinstance(self.content, bytes) else self.content
             try:
-                tag = TinyTag.get(file_obj=io.BytesIO(self.content), tags=False)
+                source.seek(0)
+                tag = TinyTag.get(file_obj=source, tags=False)
             except (TinyTagException, OSError, ValueError, EOFError):
                 raise UnreadableAudio from None
+            finally:
+                source.seek(0)
             if tag.duration is None or not math.isfinite(tag.duration) or tag.duration <= 0:
                 raise UnreadableAudio
             self._seconds = float(tag.duration)
@@ -59,8 +93,22 @@ class Audio:
 
 
 async def call(entry: ModelEntry, audio: Audio, api_key: str, timeout_s: float) -> Any:
-    """One provider attempt, asking for everything the one reply shape needs; the reply is
-    trimmed to what the app wanted afterwards."""
+    """Send an audio attempt with the options supported by its provider adapter.
+
+    Args:
+        entry: Capability-checked model.
+        audio: Original upload and requested response options.
+        api_key: Selected provider credential.
+        timeout_s: Time remaining to finish this attempt.
+
+    Returns:
+        Provider response to normalize.
+
+    Raises:
+        OSError: The audio file cannot be rewound for an attempt.
+    """
+    if not isinstance(audio.content, bytes):
+        audio.content.seek(0)
     kwargs: dict[str, Any] = {
         "model": entry.model,
         "file": (audio.filename, audio.content),
@@ -89,6 +137,14 @@ async def call(entry: ModelEntry, audio: Audio, api_key: str, timeout_s: float) 
 
 
 def _as_dict(response: Any) -> dict[str, Any]:
+    """Read known transcription fields from a dictionary or SDK response.
+
+    Args:
+        response: Raw provider response or one of its timestamp records.
+
+    Returns:
+        The response as a dictionary, including supported SDK extras.
+    """
     if isinstance(response, dict):
         return dict(response)
     dump = getattr(response, "model_dump", None)
@@ -101,6 +157,14 @@ def _as_dict(response: Any) -> dict[str, Any]:
 
 
 def _seconds(value: Any) -> float | None:
+    """Normalize provider timestamp or duration values.
+
+    Args:
+        value: Provider-supplied time value in seconds.
+
+    Returns:
+        Finite non-negative seconds, or None for an invalid value.
+    """
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     value = float(value)
@@ -108,6 +172,15 @@ def _seconds(value: Any) -> float | None:
 
 
 def _duration(data: dict[str, Any], response: Any) -> float | None:
+    """Extract duration from the provider result, usage data or hidden metadata.
+
+    Args:
+        data: Normalized provider response fields
+        response: Original response retaining SDK metadata.
+
+    Returns:
+        Reported duration in seconds, or None if unavailable.
+    """
     found = _seconds(data.get("duration"))
     if found is None:
         usage = data.get("usage")
@@ -120,6 +193,14 @@ def _duration(data: dict[str, Any], response: Any) -> float | None:
 
 
 def _segments(raw: Any) -> list[dict[str, Any]]:
+    """Normalize valid segment timestamps and assign sequential IDs.
+
+    Args:
+        raw: Provider segment list with timestamps and text.
+
+    Returns:
+        OpenAI-style segment records.
+    """
     out = []
     for item in raw if isinstance(raw, list) else []:
         item = _as_dict(item)
@@ -132,6 +213,14 @@ def _segments(raw: Any) -> list[dict[str, Any]]:
 
 
 def _words(raw: Any) -> list[dict[str, Any]]:
+    """Normalize timestamped word records.
+
+    Args:
+        raw: Provider word list.
+
+    Returns:
+        Valid word objects with text, start and end time.
+    """
     out = []
     for item in raw if isinstance(raw, list) else []:
         item = _as_dict(item)
@@ -144,8 +233,14 @@ def _words(raw: Any) -> list[dict[str, Any]]:
 
 
 def _raw_elevenlabs_words(response: Any) -> list[dict[str, Any]]:
-    """ElevenLabs' own word list. LiteLLM's conversion drops `speaker_id` and spacing, but
-    keeps the full reply in the response's hidden params."""
+    """Recover ElevenLabs' raw words before SDK normalization discards speaker IDs and spacing.
+
+    Args:
+        response: ElevenLabs response with hidden metadata or raw word fields.
+
+    Returns:
+        A list of raw word, spacing and audio event dictionaries.
+    """
     hidden = getattr(response, "_hidden_params", None) or {}
     raw = hidden.get("words") if isinstance(hidden, dict) else None
     if raw is None and isinstance(response, dict):
@@ -154,8 +249,15 @@ def _raw_elevenlabs_words(response: Any) -> list[dict[str, Any]]:
 
 
 def speaker_words(raw: list[dict[str, Any]], diarize: bool) -> list[dict[str, Any]]:
-    """ElevenLabs words (type word | spacing | audio_event) as HailIQ words, with `speaker`
-    when speakers were asked for."""
+    """Convert ElevenLabs words to HailIQ's timed word records.
+
+    Args:
+        raw: Provider word, spacing and audio event records
+        diarize: Whether to include speaker labels.
+
+    Returns:
+        Normalized timed words with speaker IDs when requested.
+    """
     out = []
     for item in raw:
         if item.get("type", "word") != "word":
@@ -173,13 +275,20 @@ def speaker_words(raw: list[dict[str, Any]], diarize: bool) -> list[dict[str, An
 
 
 def group_segments(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Segments like Whisper's from a word list: a new one when the speaker changes, after a
-    pause of PAUSE seconds, or at a sentence end once a segment runs past MAX_SEGMENT."""
+    """Group words by speaker changes, silence gaps and sentence boundaries.
+
+    Args:
+        words: Normalized timed words in transcript order.
+
+    Returns:
+        Ordered transcription segments with timestamps.
+    """
     segments: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
     parts: list[str] = []
 
     def close() -> None:
+        """Finalize the current segment and reset accumulators for the next one."""
         if current is not None and parts:
             segments.append({**current, "id": len(segments), "text": " ".join(parts)})
 
@@ -206,7 +315,16 @@ def group_segments(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def clean(response: Any, entry: ModelEntry, audio: Audio | None = None) -> dict[str, Any]:
-    """The provider's reply in HailIQ's one transcription shape. Nothing else is kept."""
+    """Normalize a provider reply into HailIQ's shared transcription representation.
+
+    Args:
+        response: Provider transcription response
+        entry: Catalog model and provider used for the attempt
+        audio: Original audio and requested speech options.
+
+    Returns:
+        Text, duration and normalized timestamp records.
+    """
     data = _as_dict(response)
     if entry.provider == "elevenlabs":
         words = speaker_words(_raw_elevenlabs_words(response), bool(audio and audio.diarize))
@@ -241,8 +359,16 @@ def clean(response: Any, entry: ModelEntry, audio: Audio | None = None) -> dict[
 
 
 def reply(data: dict[str, Any], audio: Audio, headers: dict[str, str]):
-    """Trim the cleaned reply to what the app asked for, the way OpenAI does: `json` is just
-    the text; `verbose_json` has segments by default and words only when asked for."""
+    """Build the requested transcription format and include selected timestamp granularities.
+
+    Args:
+        data: Normalized transcription fields
+        audio: Original request with response format and timestamp options
+        headers: Gateway headers describing the request and chosen model.
+
+    Returns:
+        The OpenAI-compatible JSON or plain-text response.
+    """
     if audio.response_format == "text":
         return PlainTextResponse(data["text"], headers=headers)
     if audio.response_format == "json":

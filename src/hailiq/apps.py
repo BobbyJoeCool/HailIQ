@@ -16,6 +16,14 @@ PRIVACY_LEVELS = ("open", "no-train")
 
 
 def hash_key(key: str) -> str:
+    """Derive the digest stored in the app registry from a raw app credential.
+
+    Args:
+        key: Raw application key.
+
+    Returns:
+        The app key's SHA-256 hex digest.
+    """
     return hashlib.sha256(key.encode()).hexdigest()
 
 
@@ -23,11 +31,25 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class RegistryError(ValueError):
+    """Report invalid app registry contents or an unsafe reload."""
+
     pass
 
 
 @dataclass(frozen=True)
 class App:
+    """Store one application's key digest, enabled state, and routing and privacy policy.
+
+    Attributes:
+        name: Application identifier used in the registry and request reports.
+        key_sha256: SHA-256 digest of the bearer key.
+        enabled: Whether the app is allowed to authenticate.
+        default_mode: Billing mode used when the app supplies no override.
+        default_privacy: Privacy policy used when the app supplies no override.
+        paid_allowed: Whether the app can use paid model routes.
+        min_privacy: Optional minimum privacy level required on every request.
+    """
+
     name: str
     key_sha256: str
     enabled: bool = True
@@ -40,6 +62,20 @@ class App:
 
 
 def _bool(name: str, entry: dict, key: str, default: bool) -> bool:
+    """Read a strict boolean from an app entry.
+
+    Args:
+        name: App name used in the error
+        entry: App mapping from YAML
+        key: Name of the boolean setting
+        default: Value used when the setting is omitted.
+
+    Returns:
+        The configured flag or its default.
+
+    Raises:
+        RegistryError: The field is present with a non-boolean value.
+    """
     value = entry.get(key, default)
     if not isinstance(value, bool):
         raise RegistryError(f"apps.yaml: app {name!r} {key} must be true or false, not {value!r}")
@@ -47,6 +83,18 @@ def _bool(name: str, entry: dict, key: str, default: bool) -> bool:
 
 
 def parse_registry(data, *, where: str = "apps.yaml") -> list[App]:
+    """Validate app identities, digests and policy settings.
+
+    Args:
+        data: Decoded YAML document
+        where: Source label included in validation errors.
+
+    Returns:
+        The parsed list of application records.
+
+    Raises:
+        RegistryError: An entry has invalid settings or a duplicate key digest.
+    """
     if data is None:
         raise RegistryError(f"{where} is empty")
     if not isinstance(data, dict) or not isinstance(data.get("apps", {}) or {}, dict):
@@ -97,13 +145,31 @@ def parse_registry(data, *, where: str = "apps.yaml") -> list[App]:
 
 
 class AppRegistry:
+    """Store app policy and look up callers by hashed credentials."""
+
     def __init__(self, apps: list[App]):
+        """Keep the parsed application records for registry lookups.
+
+        Args:
+            apps: Applications to make available to the gateway.
+        """
         self._apps = apps
 
     @classmethod
     def from_file(cls, path: Path, *, reload: bool = False) -> "AppRegistry":
-        """At startup a missing file means "no apps yet". On reload it is an error, so a file
-        caught mid-edit or deleted by mistake never replaces a working registry."""
+        """Load and validate an app registry from disk.
+
+        Args:
+            path: Path to the app registry
+            reload: Require an existing registry when replacing running configuration.
+
+        Returns:
+            The parsed registry, or an empty registry at startup if the file is absent.
+
+        Raises:
+            RegistryError: Reload has no file or the registry is invalid.
+            OSError: The file cannot be read.
+        """
         if not path.exists():
             if reload:
                 raise RegistryError(f"{path} is missing")
@@ -112,7 +178,14 @@ class AppRegistry:
         return cls(parse_registry(load_yaml(path.read_text()), where=str(path.name)))
 
     def find(self, key: str) -> App | None:
-        """Return the app this key belongs to. Compares every hash in constant time."""
+        """Compare the presented key digest with each registered digest in constant time.
+
+        Args:
+            key: Raw bearer credential presented by an app.
+
+        Returns:
+            The matching app or None.
+        """
         candidate = hash_key(key)
         match = None
         for app in self._apps:
@@ -121,13 +194,36 @@ class AppRegistry:
         return match
 
     def get(self, name: str) -> App | None:
+        """Look up an app by registered name.
+
+        Args:
+            name: Registered app identifier.
+
+        Returns:
+            The application record or None.
+        """
         return next((a for a in self._apps if a.name == name), None)
 
     def apps(self) -> list[App]:
+        """List applications registered with the gateway.
+
+        Returns:
+            A list of application records, including disabled apps.
+        """
         return list(self._apps)
 
     def enabled_count(self) -> int:
+        """Count registered apps that can authenticate.
+
+        Returns:
+            The number of enabled apps.
+        """
         return sum(a.enabled for a in self._apps)
 
     def __len__(self) -> int:
+        """Count every registered app.
+
+        Returns:
+            The number of enabled and disabled apps.
+        """
         return len(self._apps)

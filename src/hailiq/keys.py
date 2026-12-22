@@ -24,52 +24,68 @@ NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 
 
 def new_key() -> str:
+    """Generate a random bearer key for an app.
+
+    Returns:
+        The raw app key to display once.
+    """
     return "hq_" + secrets.token_urlsafe(24)  # 32 random URL-safe characters
 
 
 def new_admin_key() -> str:
+    """Generate a random bearer key for gateway administration.
+
+    Returns:
+        The raw admin key to place in settings.
+    """
     return "hqa_" + secrets.token_urlsafe(32)  # 43 random URL-safe characters
 
 
 @contextlib.contextmanager
 def _locked(path: Path):
-    """Hold an exclusive lock on apps.yaml. Re-open if another writer replaced the file
-    while we waited, so we never edit a copy that is no longer the live one."""
+    """Lock a sibling file so writers serialize across atomic registry replacements.
+
+    Args:
+        path: App registry path.
+
+    Yields:
+        The current registry text, or an empty string for a new registry.
+
+    Raises:
+        OSError: The directory, lock or existing registry cannot be accessed.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    while True:
-        handle = path.open("a+")
+    lock = path.with_name(path.name + ".lock")
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
-            same = os.fstat(handle.fileno()).st_ino == os.stat(path).st_ino
+            current = path.read_text()
         except FileNotFoundError:
-            same = False
-        if same:
-            break
-        handle.close()
-    try:
-        yield handle
-    finally:
-        handle.close()
+            current = ""
+        yield current
 
 
-def _publish(path: Path, handle, text: str) -> None:
-    """Replace apps.yaml in one step (temp file + rename). If the folder isn't writable
-    (only the file is), rewrite it in place under the lock instead."""
+def _publish(path: Path, text: str) -> None:
+    """Write and atomically replace the app registry while the writer lock is held.
+
+    Args:
+        path: Destination registry in a writable directory.
+        text: Complete, validated YAML.
+
+    Raises:
+        PermissionError: The directory does not allow atomic replacement.
+        OSError: The temporary file could not be written or published.
+    """
     try:
         fd, tmp = tempfile.mkstemp(prefix=".apps-", suffix=".yaml", dir=path.parent)
-    except PermissionError:
-        handle.seek(0)
-        handle.truncate()
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-        return
+    except PermissionError as exc:
+        raise PermissionError("The app registry directory must allow atomic replacement.") from exc
     try:
         with os.fdopen(fd, "w") as out:
             out.write(text)
             out.flush()
             os.fsync(out.fileno())
-        os.chmod(tmp, os.stat(path).st_mode & 0o777)
+        os.chmod(tmp, path.stat().st_mode & 0o777 if path.exists() else 0o600)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
@@ -78,11 +94,17 @@ def _publish(path: Path, handle, text: str) -> None:
 
 
 def update_apps(path: Path, change) -> None:
-    """Edit apps.yaml under its lock: `change(apps)` edits the dict of app entries in place.
-    The result is checked like the gateway would load it before it replaces the file."""
-    with _locked(path) as handle:
-        handle.seek(0)
-        current = handle.read()
+    """Lock the app registry, apply an edit, validate the result and atomically publish the YAML.
+
+    Args:
+        path: Path to the active apps.yaml file
+        change: Callback that mutates the existing app map while the lock is held.
+
+    Raises:
+        ValueError: The original or edited registry is invalid.
+        OSError: The registry cannot be read, locked or replaced.
+    """
+    with _locked(path) as current:
         data = (load_yaml(current) if current.strip() else None) or {}
         if not isinstance(data, dict):
             raise ValueError(f"{path} is not a valid apps file; fix it by hand first.")
@@ -93,22 +115,54 @@ def update_apps(path: Path, change) -> None:
         change(apps)
         text = yaml.safe_dump(data, sort_keys=False)
         parse_registry(load_yaml(text))  # never publish a file the gateway would reject
-        _publish(path, handle, text)
+        _publish(path, text)
 
 
 def check_name(name: str) -> str:
+    """Validate a new app's registry name.
+
+    Args:
+        name: Proposed application identifier.
+
+    Returns:
+        The app name after validation.
+
+    Raises:
+        ValueError: The name has unsupported characters or length.
+    """
     if not NAME.match(name):
         raise ValueError("App name must be lowercase letters, digits, '-' or '_' (max 40).")
     return name
 
 
 def add_app(path: Path, name: str, rotate: bool = False, settings: dict | None = None) -> str:
-    """Add an app (or, with rotate, give an existing one a new key). Returns the raw key,
-    which is stored nowhere: only its hash goes into apps.yaml."""
+    """Create an app or rotate its credential and store only the key digest in YAML.
+
+    Args:
+        path: Registry file to update
+        name: App identifier to create or rotate
+        rotate: Whether to replace an existing app's key
+        settings: Optional policy values for a new app.
+
+    Returns:
+        The new raw app key for one-time display.
+
+    Raises:
+        ValueError: The name, requested operation or resulting registry is invalid.
+        OSError: The registry cannot be read, locked or replaced.
+    """
     check_name(name)
     key = new_key()
 
     def change(apps: dict) -> None:
+        """Apply the requested key digest and any new-app defaults to the registry map.
+
+        Args:
+            apps: App entries being edited in place.
+
+        Raises:
+            ValueError: The app already exists or rotation targets an unknown app.
+        """
         if name in apps and not rotate:
             raise ValueError(f"App '{name}' already exists. Use --rotate to replace its key.")
         if rotate and name not in apps:
@@ -131,6 +185,15 @@ SETTINGS = ("enabled", "default_mode", "default_privacy", "paid_allowed", "min_p
 
 
 def _apply(entry: dict, settings: dict) -> None:
+    """Set supplied policy values on an existing application entry.
+
+    Args:
+        entry: App mapping to mutate
+        settings: Policy changes to apply.
+
+    Raises:
+        ValueError: A policy field is unknown.
+    """
     for field, value in settings.items():
         if field not in SETTINGS:
             raise ValueError(f"Unknown app setting '{field}'.")
@@ -141,9 +204,27 @@ def _apply(entry: dict, settings: dict) -> None:
 
 
 def edit_app(path: Path, name: str, settings: dict) -> None:
-    """Change an app's settings (not its key). Checked before the file is replaced."""
+    """Update an app's policy settings and atomically replace the validated registry.
+
+    Args:
+        path: Registry file to update
+        name: Existing app to edit
+        settings: Policy changes to validate and persist.
+
+    Raises:
+        ValueError: The app or requested policy is invalid.
+        OSError: The registry cannot be read, locked or replaced.
+    """
 
     def change(apps: dict) -> None:
+        """Apply the supplied settings to the selected entry.
+
+        Args:
+            apps: App entries being edited in place.
+
+        Raises:
+            ValueError: The named app does not exist.
+        """
         if name not in apps:
             raise ValueError(f"No app named '{name}'.")
         _apply(apps[name], settings)
@@ -152,6 +233,17 @@ def edit_app(path: Path, name: str, settings: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the key generation command, writing app digests to YAML and printing a raw key once.
+
+    Args:
+        argv: Command-line arguments, or None to use the current process arguments.
+
+    Returns:
+        The process exit status.
+
+    Raises:
+        SystemExit: The arguments are invalid or request CLI help.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", nargs="?", help="app name, e.g. localdeviq")
     parser.add_argument("--rotate", action="store_true", help="replace an existing app's key")
@@ -168,8 +260,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.app:
         parser.error("give an app name, or --admin")
-    path = args.file or get_settings().apps_file
     try:
+        path = args.file or get_settings().apps_file
         key = add_app(path, args.app, args.rotate)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

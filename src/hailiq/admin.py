@@ -22,14 +22,17 @@ from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
 from . import keys as appkeys
 from .apps import MODES, PRIVACY_LEVELS, AppRegistry
 from .balances import BalanceBook, balances_report
+from .billing import verification_issues
 from .config import PROVIDER_KEY_FIELDS
 from .cooldown import provider_key
 from .db import now_iso
@@ -73,6 +76,14 @@ SECURITY_HEADERS = {
 
 @dataclass
 class Session:
+    """Store the CSRF token and monotonic creation and activity times for one admin session.
+
+    Attributes:
+        csrf: Token checked on authenticated admin form submissions.
+        created: Monotonic time when the session began.
+        seen: Monotonic time of the last authenticated request.
+    """
+
     csrf: str
     created: float
     seen: float
@@ -80,14 +91,33 @@ class Session:
 
 @dataclass
 class Sessions:
+    """Manage hashed session tokens, idle expiry, and the maximum number of admin sessions.
+
+    Attributes:
+        clock: Clock used for creation and expiration.
+    """
+
     clock: Any = time.monotonic
     _by_hash: dict[str, Session] = field(default_factory=dict)
 
     @staticmethod
     def _hash(token: str) -> str:
+        """Hash a session token for in-memory lookup.
+
+        Args:
+            token: Raw admin session token.
+
+        Returns:
+            The token's SHA-256 hex digest.
+        """
         return hashlib.sha256(token.encode()).hexdigest()
 
     def create(self) -> tuple[str, Session]:
+        """Create a session and evict the oldest ones if the store is full.
+
+        Returns:
+            The raw cookie token and its in-memory session.
+        """
         now = self.clock()
         self._expire(now)
         while len(self._by_hash) >= MAX_SESSIONS:  # drop the oldest
@@ -99,6 +129,14 @@ class Sessions:
         return token, session
 
     def get(self, token: str | None) -> Session | None:
+        """Look up a valid session, expire stale sessions, and refresh the session's activity time.
+
+        Args:
+            token: Raw token from the admin cookie.
+
+        Returns:
+            The matching active session or None.
+        """
         if not token or len(token) > 128:
             return None
         now = self.clock()
@@ -109,37 +147,81 @@ class Sessions:
         return session
 
     def drop(self, token: str | None) -> None:
+        """Remove the session associated with a cookie token.
+
+        Args:
+            token: Raw token from the admin cookie.
+        """
         if token:
             self._by_hash.pop(self._hash(token), None)
 
     def _expire(self, now: float) -> None:
+        """Remove sessions that exceeded their total or idle lifetime.
+
+        Args:
+            now: Current monotonic time in seconds.
+        """
         for h, s in list(self._by_hash.items()):
             if now - s.created > SESSION_MAX_SECONDS or now - s.seen > SESSION_IDLE_SECONDS:
                 del self._by_hash[h]
 
     def __len__(self) -> int:
+        """Count the entries currently stored in the session table.
+
+        Returns:
+            The number of stored sessions before further expiry.
+        """
         return len(self._by_hash)
 
 
 @dataclass
 class Throttle:
+    """Track recent sign-in failures per client address and across the dashboard.
+
+    Attributes:
+        clock: Clock used for calculating the sign-in failure window.
+    """
+
     clock: Any = time.monotonic
     _fails: deque = field(default_factory=deque)  # (time, client)
 
     def _trim(self, now: float) -> None:
+        """Discard sign-in failures outside the rolling throttle window.
+
+        Args:
+            now: Current monotonic time in seconds.
+        """
         while self._fails and now - self._fails[0][0] > FAIL_WINDOW_SECONDS:
             self._fails.popleft()
 
     def blocked(self, client: str) -> bool:
+        """Prune stale failures and check both dashboard throttling limits.
+
+        Args:
+            client: Address of the client attempting to sign in.
+
+        Returns:
+            Whether this client is blocked by its own or the global limit.
+        """
         now = self.clock()
         self._trim(now)
         mine = sum(1 for _, c in self._fails if c == client)
         return mine >= FAILS_PER_CLIENT or len(self._fails) >= FAILS_TOTAL
 
     def fail(self, client: str) -> None:
+        """Add one sign-in failure to the throttle window.
+
+        Args:
+            client: Address of the client that failed to sign in.
+        """
         self._fails.append((self.clock(), client))
 
     def clear(self, client: str) -> None:
+        """Remove past sign-in failures for the client after a successful login.
+
+        Args:
+            client: Address of the authenticated client.
+        """
         self._fails = deque((t, c) for t, c in self._fails if c != client)
 
 
@@ -147,22 +229,50 @@ class Throttle:
 
 
 class LoginRequired(Exception):
+    """Signal that an admin request needs to redirect to the login page."""
+
     pass
 
 
 class FormError(Exception):
+    """Carry the public status and message for a rejected dashboard form."""
+
     def __init__(self, status: int, message: str):
+        """Record a safe dashboard form error.
+
+        Args:
+            status: HTTP status to return
+            message: Public explanation of the rejection.
+        """
         super().__init__(message)
         self.status = status
         self.message = message
 
 
 def client_of(request: Request) -> str:
+    """Read the peer address from the ASGI request.
+
+    Args:
+        request: Incoming ASGI request.
+
+    Returns:
+        A client address or the fallback label when no peer is available.
+    """
     return request.client.host if request.client else "unknown"
 
 
 async def read_form(request: Request) -> dict[str, str]:
-    """Parse a small urlencoded form (no python-multipart). Duplicate fields are refused."""
+    """Read and validate a small URL-encoded dashboard form.
+
+    Args:
+        request: Incoming ASGI request.
+
+    Returns:
+        The unique form fields and their decoded values.
+
+    Raises:
+        FormError: The form type, size, encoding or fields are invalid.
+    """
     ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if ctype != "application/x-www-form-urlencoded":
         raise FormError(415, "Forms must be sent as application/x-www-form-urlencoded.")
@@ -187,7 +297,17 @@ async def read_form(request: Request) -> dict[str, str]:
 
 
 def same_origin(request: Request) -> bool:
-    """A POST must come from a page on this host: Origin (or Referer) must match Host."""
+    """Check the Origin or Referer against the dashboard Host header.
+
+    Args:
+        request: Dashboard request with Host and Origin or Referer headers.
+
+    Returns:
+        Whether the request came from an HTTP or HTTPS origin on the same host.
+
+    Raises:
+        ValueError: The origin URL is malformed.
+    """
     host = request.headers.get("host", "").lower()
     source = request.headers.get("origin") or request.headers.get("referer")
     if not host or not source or source == "null":
@@ -197,6 +317,17 @@ def same_origin(request: Request) -> bool:
 
 
 def current_session(request: Request) -> Session:
+    """Resolve the dashboard's cookie and refresh its session activity.
+
+    Args:
+        request: Incoming ASGI request.
+
+    Returns:
+        The authenticated admin session.
+
+    Raises:
+        LoginRequired: The cookie is absent, invalid or expired.
+    """
     session = request.app.state.admin_sessions.get(request.cookies.get(COOKIE))
     if session is None:
         raise LoginRequired
@@ -206,7 +337,18 @@ def current_session(request: Request) -> Session:
 async def checked_form(
     request: Request, session: Annotated[Session, Depends(current_session)]
 ) -> dict[str, str]:
-    """For every signed-in POST: same origin, then the session's CSRF token."""
+    """Check the origin and CSRF token before applying any signed-in form action.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+
+    Returns:
+        The decoded and verified form fields.
+
+    Raises:
+        FormError: The origin, form data or CSRF token is invalid.
+    """
     if not same_origin(request):
         raise FormError(403, "This form must be sent from the dashboard itself.")
     form = await read_form(request)
@@ -216,17 +358,47 @@ async def checked_form(
 
 
 async def audit(request: Request, action: str, outcome: str, target: str | None = None) -> None:
+    """Write the dashboard action, outcome, target and client address to SQLite.
+
+    Args:
+        request: Incoming ASGI request.
+        action: Kind of dashboard action
+        outcome: Safe label for the result
+        target: Optional provider or app identifier.
+
+    Raises:
+        sqlite3.Error: The audit write fails.
+    """
     await request.app.state.gateway.ledger.audit(action, outcome, target, client_of(request))
 
 
 def render(
     request: Request, name: str, context: dict[str, Any] | None = None, status: int = 200
 ) -> HTMLResponse:
+    """Render an admin template with the gateway version in its context.
+
+    Args:
+        request: Incoming ASGI request.
+        name: Template path under the package's templates directory
+        context: Additional values exposed to the template
+        status: HTTP status for the response.
+
+    Returns:
+        The HTML response with the requested status.
+    """
     ctx = {"version": __version__, **(context or {})}
     return templates.TemplateResponse(request, name, ctx, status_code=status)
 
 
 def _admin_key(request: Request) -> bytes | None:
+    """Read the configured admin key as bytes for constant-time comparison.
+
+    Args:
+        request: Incoming ASGI request.
+
+    Returns:
+        Trimmed key bytes or None when the dashboard is disabled.
+    """
     key = request.app.state.settings.hailiq_admin_key
     return key.get_secret_value().strip().encode() if key else None
 
@@ -256,11 +428,24 @@ MANIFEST = {
 
 @router.get("/manifest.webmanifest")
 async def manifest():
+    """Serve the dashboard's installable web app manifest.
+
+    Returns:
+        The manifest as a JSON response.
+    """
     return JSONResponse(MANIFEST, media_type="application/manifest+json")
 
 
 @router.get("/login")
 async def login_page(request: Request):
+    """Choose the login page, disabled page or signed-in redirect.
+
+    Args:
+        request: Incoming ASGI request.
+
+    Returns:
+        HTML for the login state or a redirect to the overview.
+    """
     if _admin_key(request) is None:
         return render(request, "admin/off.html", status=503)
     if request.app.state.admin_sessions.get(request.cookies.get(COOKIE)):
@@ -270,6 +455,18 @@ async def login_page(request: Request):
 
 @router.post("/login")
 async def login(request: Request):
+    """Validate an admin sign-in, enforce throttling, audit the result and issue the session cookie.
+
+    Args:
+        request: Incoming ASGI request.
+
+    Returns:
+        The login error page or a redirect with an authenticated cookie.
+
+    Raises:
+        FormError: The origin or submitted form is invalid.
+        sqlite3.Error: The sign-in audit cannot be written.
+    """
     expected = _admin_key(request)
     if expected is None:
         return render(request, "admin/off.html", status=503)
@@ -308,6 +505,18 @@ async def login(request: Request):
 
 @router.post("/logout")
 async def logout(request: Request, _: Annotated[dict, Depends(checked_form)]):
+    """Drop the current session, audit sign-out and clear the browser cookie.
+
+    Args:
+        request: Incoming ASGI request.
+        _: Validated same-origin form with its CSRF token.
+
+    Returns:
+        A redirect to the sign-in page.
+
+    Raises:
+        sqlite3.Error: The sign-out audit cannot be written.
+    """
     request.app.state.admin_sessions.drop(request.cookies.get(COOKIE))
     await audit(request, "logout", "ok")
     response = RedirectResponse("/admin/login", status_code=303)
@@ -317,6 +526,18 @@ async def logout(request: Request, _: Annotated[dict, Depends(checked_form)]):
 
 @router.get("")
 async def home(request: Request, session: Annotated[Session, Depends(current_session)]):
+    """Read usage metadata and render the dashboard overview and recent audit log.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+
+    Returns:
+        The overview HTML response.
+
+    Raises:
+        sqlite3.Error: The audit rows cannot be read.
+    """
     state = request.app.state
     gw = state.gateway
     keys = state.settings.keystore.status() if state.settings.keystore else []
@@ -339,13 +560,25 @@ async def home(request: Request, session: Annotated[Session, Depends(current_ses
 # --- provider keys -------------------------------------------------------------
 
 KEY_NOTICES = {
-    "saved": "The provider accepted the new {provider} key. It's saved and in use now.",
+    "saved": "The provider accepted the new {provider} key. Free routes need billing verification.",
+    "unchecked": "The {provider} key is saved. Verify it in the provider console before use.",
     "removed": "The {provider} key is removed. Models from {provider} are skipped until a key "
     "is set again.",
 }
 
 
 def _known_provider(provider: str) -> str:
+    """Validate the provider name from a dashboard route.
+
+    Args:
+        provider: Provider identifier.
+
+    Returns:
+        The supported provider identifier.
+
+    Raises:
+        FormError: The provider is unknown.
+    """
     if provider not in PROVIDER_KEY_FIELDS:
         raise FormError(404, "HailIQ doesn't know that provider.")
     return provider
@@ -360,6 +593,19 @@ async def keys_page(
     error_provider: str | None = None,
     status: int = 200,
 ):
+    """Render provider key status, aliases and cooldowns with optional feedback.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+        notice: Optional confirmation message
+        error: Optional safe error message
+        error_provider: Provider associated with the error
+        status: HTTP status for the page.
+
+    Returns:
+        The provider keys page with the requested HTTP status.
+    """
     state = request.app.state
     gw = state.gateway
     active = gw.cooldowns.active()
@@ -388,6 +634,9 @@ async def keys_page(
             "notice": notice,
             "error": error,
             "error_provider": error_provider,
+            "approvals": [
+                issue.message() for issue in verification_issues(gw.catalog, state.settings)
+            ],
         },
         status=status,
     )
@@ -400,6 +649,17 @@ async def keys(
     done: str | None = None,
     provider: str | None = None,
 ):
+    """Show provider keys with feedback for the previous action.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+        done: Action code from the redirect
+        provider: Provider affected by that action.
+
+    Returns:
+        The provider keys page.
+    """
     notice = None
     if done in KEY_NOTICES and provider in PROVIDER_KEY_FIELDS:
         notice = KEY_NOTICES[done].format(provider=provider)
@@ -413,6 +673,23 @@ async def set_key(
     session: Annotated[Session, Depends(current_session)],
     form: Annotated[dict, Depends(checked_form)],
 ):
+    """Save a replacement credential and clear stale provider state.
+
+    Use an unmetered credential check when the provider offers one.
+
+    Args:
+        request: Incoming ASGI request.
+        provider: Provider identifier.
+        session: Authenticated admin session.
+        form: Validated dashboard form fields.
+
+    Returns:
+        A redirect after saving or a page explaining validation or persistence failure.
+
+    Raises:
+        FormError: The provider is unknown.
+        sqlite3.Error: The action cannot be audited.
+    """
     provider = _known_provider(provider)
     try:
         value = clean_key(provider, form.get("key", ""))
@@ -422,9 +699,8 @@ async def set_key(
             request, session, error=str(exc), error_provider=provider, status=400
         )
     gw = request.app.state.gateway
-    model = next((e.model for e in gw.catalog.models() if e.provider == provider), None)
     async with request.app.state.admin_http() as client:
-        result = await check_key(provider, value, client, model)
+        result = await check_key(provider, value, client)
     if not result.ok:
         await audit(request, "key_set", result.outcome, provider)
         log.warning(
@@ -445,11 +721,14 @@ async def set_key(
             error_provider=provider,
             status=500,
         )
-    gw.cooldowns.clear(provider_key(provider))  # an auth cooldown was about the old key
+    gw.cooldowns.clear_provider(provider)
     request.app.state.balances.forget(provider)  # the balance belonged to the old key
-    await audit(request, "key_set", "ok", provider)
+    await audit(
+        request, "key_set", result.outcome if result.outcome == "unchecked" else "ok", provider
+    )
     log.info("Key for %s replaced from the dashboard", provider)
-    return RedirectResponse(f"/admin/keys?done=saved&provider={provider}", status_code=303)
+    done = "unchecked" if result.outcome == "unchecked" else "saved"
+    return RedirectResponse(f"/admin/keys?done={done}&provider={provider}", status_code=303)
 
 
 @router.post("/keys/{provider}/remove")
@@ -459,6 +738,21 @@ async def remove_key(
     session: Annotated[Session, Depends(current_session)],
     form: Annotated[dict, Depends(checked_form)],
 ):
+    """Confirm removal, delete the credential and clear provider state.
+
+    Args:
+        request: Incoming ASGI request.
+        provider: Provider identifier.
+        session: Authenticated admin session.
+        form: Validated dashboard form fields.
+
+    Returns:
+        A redirect or a page explaining why removal failed.
+
+    Raises:
+        FormError: The provider is unknown.
+        sqlite3.Error: The action cannot be audited.
+    """
     provider = _known_provider(provider)
     if form.get("confirm") != provider:
         return await keys_page(
@@ -481,6 +775,7 @@ async def remove_key(
             status=500,
         )
     request.app.state.balances.forget(provider)
+    request.app.state.gateway.cooldowns.clear_provider(provider)
     await audit(request, "key_remove", "ok" if removed else "not_set", provider)
     if removed:
         log.info("Key for %s removed from the dashboard", provider)
@@ -493,7 +788,17 @@ APP_NOTICES = {"saved": "Settings for {app} saved and in use."}
 
 
 def _app_settings(form: dict[str, str]) -> dict[str, Any]:
-    """Read an app's settings from a form. Every field must be present and valid."""
+    """Normalize the dashboard's required app settings fields.
+
+    Args:
+        form: Validated dashboard form fields.
+
+    Returns:
+        The validated app policy values.
+
+    Raises:
+        FormError: A required setting is missing or invalid.
+    """
     choices = {
         "enabled": {"on": True, "off": False},
         "paid_allowed": {"yes": True, "no": False},
@@ -511,6 +816,15 @@ def _app_settings(form: dict[str, str]) -> dict[str, Any]:
 
 
 def _reload_registry(request: Request) -> None:
+    """Replace the active registry with a freshly validated copy of the app file.
+
+    Args:
+        request: Incoming ASGI request.
+
+    Raises:
+        RegistryError: The registry is missing, malformed or invalid.
+        OSError: The registry cannot be read.
+    """
     path = request.app.state.settings.apps_file
     request.app.state.registry = AppRegistry.from_file(path, reload=True)
 
@@ -524,6 +838,19 @@ async def apps_page(
     new_key: dict | None = None,
     status: int = 200,
 ):
+    """Read each app's last request time and render its settings and optional one-time key.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+        notice: Optional success message
+        error: Optional safe error message
+        new_key: One-time key and app metadata after add or rotation
+        status: HTTP status for the page.
+
+    Returns:
+        The apps page with the requested status.
+    """
     registry: AppRegistry = request.app.state.registry
     seen = await request.app.state.gateway.ledger.last_seen()
     rows = [{"app": a, "last_seen": seen.get(a.name)} for a in registry.apps()]
@@ -551,6 +878,17 @@ async def apps(
     done: str | None = None,
     app: str | None = None,
 ):
+    """Display registered apps and feedback from the prior action.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+        done: Action code from the redirect
+        app: Name of the affected app.
+
+    Returns:
+        The apps management page.
+    """
     notice = None
     registry: AppRegistry = request.app.state.registry
     if done in APP_NOTICES and app and registry.get(app):
@@ -559,7 +897,21 @@ async def apps(
 
 
 async def _write_apps(request: Request, session: Session, action: str, target: str, write):
-    """Run an apps.yaml write; on a refusal, show why and change nothing."""
+    """Publish an app registry change, reload it and audit the outcome.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+        action: Audit action label
+        target: App whose registration is changing
+        write: Callback that validates and persists the registry change.
+
+    Returns:
+        The operation result and an optional error response. If it failed, the result is None.
+
+    Raises:
+        sqlite3.Error: The action cannot be audited.
+    """
     try:
         result = write()
         _reload_registry(request)
@@ -570,7 +922,14 @@ async def _write_apps(request: Request, session: Session, action: str, target: s
         await audit(request, action, "write_failed", target)
         log.error("apps.yaml not written (%s): %s", action, type(exc).__name__)
         return None, await apps_page(
-            request, session, error="Couldn't write apps.yaml. Nothing changed.", status=500
+            request,
+            session,
+            error=(
+                "The app registry directory must be writable for atomic replacement."
+                if isinstance(exc, PermissionError)
+                else "Couldn't write apps.yaml. Nothing changed."
+            ),
+            status=500,
         )
     await audit(request, action, "ok", target)
     return result, None
@@ -582,6 +941,20 @@ async def add_app(
     session: Annotated[Session, Depends(current_session)],
     form: Annotated[dict, Depends(checked_form)],
 ):
+    """Create an app, save its key hash and display the raw key once.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+        form: Validated dashboard form fields.
+
+    Returns:
+        The updated apps page or an error response.
+
+    Raises:
+        FormError: The app settings are invalid.
+        sqlite3.Error: The action cannot be audited.
+    """
     name = form.get("name", "").strip()
     settings = _app_settings(form)
     path = request.app.state.settings.apps_file
@@ -605,6 +978,21 @@ async def edit_app(
     session: Annotated[Session, Depends(current_session)],
     form: Annotated[dict, Depends(checked_form)],
 ):
+    """Update an existing app's settings without replacing its key.
+
+    Args:
+        request: Incoming ASGI request.
+        name: Identifier used for this test case.
+        session: Authenticated admin session.
+        form: Validated dashboard form fields.
+
+    Returns:
+        A redirect after publication or an error response.
+
+    Raises:
+        FormError: The app or settings are invalid.
+        sqlite3.Error: The action cannot be audited.
+    """
     if request.app.state.registry.get(name) is None:
         raise FormError(404, "No app by that name.")
     settings = _app_settings(form)
@@ -625,6 +1013,21 @@ async def rotate_app(
     session: Annotated[Session, Depends(current_session)],
     form: Annotated[dict, Depends(checked_form)],
 ):
+    """Check confirmation, then replace an existing app's key and show the replacement once.
+
+    Args:
+        request: Incoming ASGI request.
+        name: Identifier used for this test case.
+        session: Authenticated admin session.
+        form: Validated dashboard form fields.
+
+    Returns:
+        The apps page containing the new key or an error response.
+
+    Raises:
+        FormError: The app is unknown.
+        sqlite3.Error: The action cannot be audited.
+    """
     if request.app.state.registry.get(name) is None:
         raise FormError(404, "No app by that name.")
     if form.get("confirm") != name:
@@ -652,6 +1055,15 @@ RANGES = {
 
 
 def _range_start(name: str, now: datetime) -> str | None:
+    """Find the UTC reporting boundary for a dashboard range.
+
+    Args:
+        name: Requested dashboard reporting range
+        now: Current UTC time.
+
+    Returns:
+        A UTC timestamp or None for the current month.
+    """
     if name == "7d":
         return now_iso(now - timedelta(days=7))
     if name == "24h":
@@ -667,6 +1079,19 @@ async def usage(
     session: Annotated[Session, Depends(current_session)],
     range: str = "month",  # noqa: A002 - the query parameter's name
 ):
+    """Read the usage ledger and render app, model and budget statistics.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+        range: Dashboard date window, with the current month as the default.
+
+    Returns:
+        The usage dashboard page.
+
+    Raises:
+        sqlite3.Error: The usage snapshot cannot be read.
+    """
     if range not in RANGES:
         range = "month"
     gw = request.app.state.gateway
@@ -678,10 +1103,12 @@ async def usage(
     totals = report["totals"]
     month = report["month"]
     pct = month["percent_of_cap"]
-    if pct is None:
+    if month.get("paid_blocked_after_restore"):
+        cap_state = ("critical", "Paid calls paused for this UTC month after a backup restore")
+    elif pct is None:
         cap_state = None
     elif pct >= 100:
-        cap_state = ("critical", "Cap reached: paid calls get 402 until next month")
+        cap_state = ("critical", "Cap reached")
     elif pct >= 80:
         cap_state = ("warning", "Over 80% of the cap")
     else:
@@ -712,6 +1139,18 @@ async def usage(
 
 @router.get("/balances")
 async def balances(request: Request, session: Annotated[Session, Depends(current_session)]):
+    """Fetch provider balances and read recorded per-provider spend.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+
+    Returns:
+        The balances page with readings and availability statuses.
+
+    Raises:
+        sqlite3.Error: The spend ledger cannot be read.
+    """
     state = request.app.state
     async with state.admin_http() as client:
         report = await balances_report(state.gateway, state.settings, state.balances, client)
@@ -733,11 +1172,26 @@ async def refresh_balances(
     session: Annotated[Session, Depends(current_session)],
     _: Annotated[dict, Depends(checked_form)],
 ):
+    """Invalidate cached provider balances and redirect to a fresh view.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+        _: Validated same-origin form authorizing a refresh.
+
+    Returns:
+        A redirect to the balances page.
+    """
     request.app.state.balances.forget()
     return RedirectResponse("/admin/balances", status_code=303)
 
 
 def install(app: FastAPI) -> None:
+    """Mount the dashboard routes, static assets, error handlers and security middleware.
+
+    Args:
+        app: FastAPI app whose state and routing are initialized.
+    """
     app.state.admin_sessions = Sessions()
     app.state.admin_throttle = Throttle()
     # The HTTP client for key test calls and balance checks; tests swap in a mock transport.
@@ -748,18 +1202,69 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(LoginRequired)
     async def _login_required(request: Request, _: LoginRequired):
+        """Clear an invalid admin cookie and redirect to sign-in.
+
+        Args:
+            request: Incoming ASGI request.
+            _: Login requirement raised by the session dependency.
+
+        Returns:
+            A redirect that deletes the session cookie.
+        """
         response = RedirectResponse("/admin/login", status_code=303)
         response.delete_cookie(COOKIE, path="/admin")
         return response
 
     @app.exception_handler(FormError)
     async def _form_error(request: Request, exc: FormError):
+        """Render the dashboard's safe error response for a rejected form.
+
+        Args:
+            request: Incoming ASGI request.
+            exc: Dashboard form failure with a safe explanation.
+
+        Returns:
+            An HTML response with the error's status.
+        """
         return render(request, "admin/error.html", {"message": exc.message}, status=exc.status)
 
-    @app.middleware("http")
-    async def _security_headers(request: Request, call_next) -> Response:
-        response = await call_next(request)
-        if request.url.path == "/admin" or request.url.path.startswith("/admin/"):
-            for name, value in SECURITY_HEADERS.items():
-                response.headers.setdefault(name, value)
-        return response
+    app.add_middleware(AdminSecurityHeaders)
+
+
+class AdminSecurityHeaders:
+    """Apply dashboard security headers without intervening in request body reads."""
+
+    def __init__(self, app: ASGIApp):
+        """Store the downstream application.
+
+        Args:
+            app: ASGI application serving routes and static content.
+        """
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Add security headers when sending an admin response.
+
+        Args:
+            scope: ASGI connection scope.
+            receive: ASGI request receiver.
+            send: ASGI response sender.
+        """
+        path = scope.get("path", "")
+        if scope["type"] != "http" or (path != "/admin" and not path.startswith("/admin/")):
+            await self.app(scope, receive, send)
+            return
+
+        async def with_headers(message: Message) -> None:
+            """Forward a response message, adding headers to the start event.
+
+            Args:
+                message: ASGI response message.
+            """
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in SECURITY_HEADERS.items():
+                    headers.setdefault(name, value)
+            await send(message)
+
+        await self.app(scope, receive, with_headers)

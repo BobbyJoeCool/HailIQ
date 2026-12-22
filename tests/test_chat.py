@@ -1,3 +1,5 @@
+"""End-to-end OpenAI chat API shape and parameter forwarding tests."""
+
 import pytest
 
 from tests.conftest import GROQ, auth
@@ -6,6 +8,12 @@ BODY = {"model": "fast", "messages": [{"role": "user", "content": "Say hi"}]}
 
 
 def test_returns_clean_openai_shape(client, provider):
+    """Return the expected OpenAI identifiers, choices and usage fields for chat.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        provider: Stub chat provider with a programmable response and call history.
+    """
     r = client.post("/v1/chat/completions", json=BODY, headers=auth())
     assert r.status_code == 200
     data = r.json()
@@ -20,6 +28,12 @@ def test_returns_clean_openai_shape(client, provider):
 
 
 def test_sends_provider_key_and_allowed_params_only(client, provider):
+    """Forward allowed chat options using the provider credential and omit gateway-only fields.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        provider: Stub chat provider with a programmable response and call history.
+    """
     body = BODY | {"temperature": 0.2, "max_tokens": 50, "mode": "free", "api_base": "http://evil"}
     client.post("/v1/chat/completions", json=body, headers=auth())
     sent = provider.calls[0]
@@ -30,6 +44,12 @@ def test_sends_provider_key_and_allowed_params_only(client, provider):
 
 
 def test_openai_sdk_can_use_it(client, provider):
+    """Call the chat endpoint successfully through the official OpenAI client.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        provider: Stub chat provider with a programmable response and call history.
+    """
     from openai import OpenAI
 
     sdk = OpenAI(base_url="http://testserver/v1", api_key="hq_test-good-key", http_client=client)
@@ -39,6 +59,12 @@ def test_openai_sdk_can_use_it(client, provider):
 
 
 def test_unknown_alias_lists_valid_ones(client, provider):
+    """Include supported aliases in the response to an unknown model request.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        provider: Stub chat provider with a programmable response and call history.
+    """
     r = client.post("/v1/chat/completions", json=BODY | {"model": "gpt-4o"}, headers=auth())
     assert r.status_code == 400
     error = r.json()["error"]
@@ -57,6 +83,13 @@ def test_unknown_alias_lists_valid_ones(client, provider):
     ],
 )
 def test_invalid_body_is_400_in_openai_shape(client, provider, body):
+    """Return an OpenAI-compatible HTTP 400 response for invalid chat JSON.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        provider: Stub chat provider with a programmable response and call history.
+        body: Request or response payload under test.
+    """
     r = client.post("/v1/chat/completions", json=body, headers=auth())
     assert r.status_code == 400
     assert r.json()["error"]["type"] == "invalid_request_error"
@@ -64,12 +97,23 @@ def test_invalid_body_is_400_in_openai_shape(client, provider, body):
 
 
 def test_bad_header_value_is_400(client, provider):
+    """Reject an unsupported HailIQ header value with HTTP 400.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        provider: Stub chat provider with a programmable response and call history.
+    """
     r = client.post("/v1/chat/completions", json=BODY, headers=auth() | {"X-HailIQ-Mode": "cheap"})
     assert r.status_code == 400
     assert r.json()["error"]["code"] == "invalid_header"
 
 
 def test_models_endpoint_lists_aliases(client):
+    """Return configured aliases through the authenticated model listing.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+    """
     assert client.get("/v1/models").status_code == 401
     data = client.get("/v1/models", headers=auth()).json()
     assert data["object"] == "list"
@@ -85,6 +129,7 @@ def test_models_endpoint_lists_aliases(client):
 
 
 def test_clean_drops_provider_timing_but_keeps_reasoning():
+    """Strip provider timing metadata while preserving supported reasoning content."""
     from hailiq.providers import clean
 
     reply = {

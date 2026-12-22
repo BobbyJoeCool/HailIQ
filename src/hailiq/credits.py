@@ -34,12 +34,25 @@ USAGE_LAG_SECONDS = 600  # keep a finished upload's credits held until the stats
 
 @dataclass(frozen=True)
 class Usage:
+    """Store credit consumption, allowance, and the current subscription window.
+
+    Attributes:
+        used: Credits already consumed in the billing period.
+        limit: Total credits allocated by the plan.
+        resets: Next credit reset date, if known.
+    """
+
     used: int
     limit: int
     resets: str | None  # ISO date of the next reset, if the provider says
 
     @property
     def remaining(self) -> int:
+        """Compute the user's unspent subscription credits.
+
+        Returns:
+            Remaining credits, clamped at zero.
+        """
         return max(0, self.limit - self.used)
 
 
@@ -47,6 +60,12 @@ class CheckFailed(Exception):
     """The credits couldn't be read, so nothing is sent."""
 
     def __init__(self, outcome: str, http_status: int | None = None):
+        """Capture a credit-check failure without disclosing provider reply text.
+
+        Args:
+            outcome: Safe classification of the failed check
+            http_status: Provider HTTP status when available.
+        """
         super().__init__(outcome)
         self.outcome = outcome  # credit_check_failed | auth_failed
         self.http_status = http_status
@@ -56,6 +75,14 @@ class Exhausted(Exception):
     """The file needs more credits than are left this month (after the reserve)."""
 
     def __init__(self, provider: str, need: int, available: int, resets: str | None):
+        """Capture the requested and remaining credits in a billing period.
+
+        Args:
+            provider: Provider that enforces the credit budget
+            need: Credits estimated for the file
+            available: Credits available for admission
+            resets: Timestamp when the balance resets.
+        """
         self.provider = provider
         self.need = need
         self.available = available
@@ -68,8 +95,14 @@ class Exhausted(Exception):
 
 
 def month_before(unix: float) -> float:
-    """The same moment one calendar month earlier (UTC), for the start of the billing month:
-    Dec 29 -> Nov 29, Mar 31 -> Feb 28."""
+    """Shift a Unix timestamp one UTC calendar month back, clamping the day when needed.
+
+    Args:
+        unix: Reference Unix timestamp in seconds.
+
+    Returns:
+        The corresponding timestamp in seconds.
+    """
     when = datetime.fromtimestamp(unix, tz=UTC)
     year, month = (when.year, when.month - 1) if when.month > 1 else (when.year - 1, 12)
     day = min(when.day, calendar.monthrange(year, month)[1])
@@ -77,20 +110,58 @@ def month_before(unix: float) -> float:
 
 
 def month_start(unix: float) -> float:
-    """Midnight UTC on the first of the month containing unix."""
+    """Find midnight UTC at the start of a Unix timestamp's month.
+
+    Args:
+        unix: Reference Unix timestamp in seconds.
+
+    Returns:
+        The beginning of that month as a Unix timestamp.
+    """
     when = datetime.fromtimestamp(unix, tz=UTC)
     return when.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
 def estimate(plan: CreditPlan, seconds: float) -> int:
+    """Estimate the credits needed for an audio upload using the provider's rate.
+
+    Args:
+        plan: Provider's per-minute credit plan
+        seconds: Audio duration in seconds.
+
+    Returns:
+        The charge rounded up to whole credits.
+    """
     return math.ceil(seconds / 60 * plan.credits_per_minute)
 
 
 def reserve_credits(plan: CreditPlan) -> int:
+    """Convert the minimum reserved audio duration into provider credits.
+
+    Args:
+        plan: Provider's credit plan and configured reserve.
+
+    Returns:
+        The number of credits to keep unspent.
+    """
     return math.ceil(plan.reserve_minutes * plan.credits_per_minute)
 
 
 async def _get(client: httpx.AsyncClient, path: str, key: str, params=None) -> dict:
+    """Send an authenticated GET to ElevenLabs and decode the credit-related response.
+
+    Args:
+        client: HTTP client used for the operation.
+        path: Path on the ElevenLabs API
+        key: Provider credential for the request.
+        params: Optional query parameters for the requested usage window.
+
+    Returns:
+        The provider's decoded JSON payload.
+
+    Raises:
+        CheckFailed: Authentication, HTTP transport or payload validation fails.
+    """
     try:
         r = await client.get(
             ELEVENLABS_API + path,
@@ -114,6 +185,19 @@ async def _get(client: httpx.AsyncClient, path: str, key: str, params=None) -> d
 
 
 async def elevenlabs_usage(client: httpx.AsyncClient, key: str, now: float) -> Usage:
+    """Fetch the subscription and current-period usage over HTTP.
+
+    Args:
+        client: HTTP client used for the operation.
+        key: Provider credential for the request.
+        now: Current Unix time used for the reporting window.
+
+    Returns:
+        The provider's limit, used credits and billing window.
+
+    Raises:
+        CheckFailed: Subscription or usage data cannot be retrieved or validated.
+    """
     subscription = await _get(client, "/user/subscription", key)
     reset = subscription.get("next_character_count_reset_unix")
     reset = reset if isinstance(reset, int | float) and not isinstance(reset, bool) else None
@@ -146,17 +230,26 @@ class Hold:
     until the usage stats catch up; `cancel()` after one refused up front frees them now."""
 
     def __init__(self, guard: "CreditGuard", provider: str, amount: int):
+        """Represent the in-flight credit reservation for an admitted upload.
+
+        Args:
+            guard: Credit guard owning the reservation
+            provider: Provider whose credits were held
+            amount: Number of reserved credits.
+        """
         self.guard = guard
         self.provider = provider
         self.amount = amount
         self._open = True
 
     def cancel(self) -> None:
+        """Release a reservation for an upload that did not use credits."""
         if self._open:
             self._open = False
             self.guard.release(self.provider, self.amount)
 
     def done(self) -> None:
+        """Keep completed work reserved briefly while the provider's usage counter catches up."""
         if self._open:
             self._open = False
             try:
@@ -168,13 +261,27 @@ class Hold:
 
 
 class CreditGuard:
+    """Protect monthly subscription credit balances across concurrent uploads."""
+
     def __init__(self, clock: Callable[[], float] = time.time, lag_seconds=USAGE_LAG_SECONDS):
+        """Initialize the credit guard, its admission lock and hold bookkeeping.
+
+        Args:
+            clock: Clock returning current Unix time
+            lag_seconds: How long to retain a completed hold for delayed provider accounting.
+        """
         self.clock = clock
         self.lag_seconds = lag_seconds
         self.held: dict[str, int] = {}
         self._lock = asyncio.Lock()
 
     def release(self, provider: str, amount: int) -> None:
+        """Release held credits for one provider.
+
+        Args:
+            provider: Provider whose reservation is being released
+            amount: Number of credits to release.
+        """
         self.held[provider] = max(0, self.held.get(provider, 0) - amount)
 
     async def hold(
@@ -186,11 +293,24 @@ class CreditGuard:
         client: httpx.AsyncClient,
         timeout_s: float,
     ) -> Hold:
-        """Hold this file's credits, or raise Exhausted / CheckFailed. Nothing is sent before.
+        """Check provider credit usage and reserve an upload under the admission lock.
 
-        Waiting for the lock and reading the usage both count against `timeout_s` (what's
-        left of the request's deadline); past it, TimeoutError, raised before anything is
-        held, so a timed-out check never leaves credits held."""
+        Args:
+            provider: Provider with a subscription credit plan
+            plan: Credit rate and protected reserve
+            seconds: Uploaded audio duration
+            key: Provider API credential
+            client: HTTP client for the usage check
+            timeout_s: Time allowed for admission and the provider reads.
+
+        Returns:
+            A hold representing the credits reserved for this file.
+
+        Raises:
+            CheckFailed: Provider usage could not be read.
+            Exhausted: The upload and reserve exceed available credits.
+            TimeoutError: The lock or usage check ran past the remaining deadline.
+        """
         need = estimate(plan, seconds)
         with anyio.fail_after(max(0.0, timeout_s)):
             await self._lock.acquire()

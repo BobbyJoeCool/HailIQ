@@ -1,3 +1,5 @@
+"""Model catalog parsing, validation and live reload tests."""
+
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,7 @@ REPO_MODELS = Path(__file__).parent.parent / "config" / "models.yaml"
 
 
 def test_repo_models_yaml_is_valid():
+    """Load the checked-in model catalog successfully."""
     catalog = load_catalog(REPO_MODELS)
     assert {"fast", "smart", "cheap"} <= set(catalog.aliases)
     for entries in catalog.aliases.values():
@@ -19,6 +22,7 @@ def test_repo_models_yaml_is_valid():
 
 
 def test_repo_agent_alias_is_usable_for_tool_calls():
+    """Check that the configured agent alias offers models tagged for tools."""
     catalog = load_catalog(REPO_MODELS)
     agent = catalog.aliases["agent"]
     assert all(e.tools for e in agent), "every agent model must be tagged tools: true"
@@ -33,6 +37,7 @@ def test_repo_agent_alias_is_usable_for_tool_calls():
 
 
 def test_provider_default_and_override():
+    """Use the provider privacy default unless the model declares a more specific tag."""
     c = parse_catalog(
         {
             "providers": {"groq": {"data": "no-train"}},
@@ -48,6 +53,7 @@ def test_provider_default_and_override():
 
 
 def test_tools_tag_is_optional_and_defaults_off():
+    """Default tool support to false when a model omits its tools tag."""
     c = parse_catalog(
         {
             "aliases": {
@@ -130,11 +136,25 @@ def test_tools_tag_is_optional_and_defaults_off():
     ],
 )
 def test_invalid_catalog_rejected(data, message):
+    """Reject each malformed catalog configuration during parsing.
+
+    Args:
+        data: Input data to normalize.
+        message: Message submitted in this case.
+    """
     with pytest.raises(CatalogError, match=message):
         parse_catalog(data)
 
 
 def test_reload_keeps_old_config_on_error(settings, registry, ledger, tmp_path):
+    """Keep live model routing unchanged if a config reload fails validation.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+        tmp_path: Temporary test directory.
+    """
     from fastapi.testclient import TestClient
 
     from hailiq.main import create_app
@@ -157,6 +177,14 @@ def test_reload_keeps_old_config_on_error(settings, registry, ledger, tmp_path):
 
 
 def test_startup_fails_on_bad_catalog(settings, registry, ledger, tmp_path):
+    """Stop startup when the model catalog cannot be loaded.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+        tmp_path: Temporary test directory.
+    """
     from hailiq.main import create_app
 
     (tmp_path / "models.yaml").write_text("aliases: {}")
@@ -165,6 +193,11 @@ def test_startup_fails_on_bad_catalog(settings, registry, ledger, tmp_path):
 
 
 def test_duplicate_yaml_keys_are_rejected(tmp_path):
+    """Reject duplicate YAML keys before applying catalog settings.
+
+    Args:
+        tmp_path: Temporary test directory.
+    """
     from hailiq.catalog import load_catalog
 
     path = tmp_path / "models.yaml"
@@ -182,10 +215,19 @@ BASE = {"aliases": {"fast": [{"model": "groq/chat-a", "tier": "free", "data": "n
 
 
 def with_transcription(section):
+    """Add an audio section to the standard catalog fixture.
+
+    Args:
+        section: Transcription alias mapping for this case.
+
+    Returns:
+        A catalog mapping ready to pass to the parser.
+    """
     return {**BASE, "transcription": section}
 
 
 def test_repo_whisper_alias_is_free_no_train_transcription():
+    """Check the Whisper alias's endpoint, billing tier and no-train policy."""
     catalog = load_catalog(REPO_MODELS)
     whisper = catalog.transcription["whisper"]
     assert whisper and all(e.kind == "transcription" for e in whisper)
@@ -197,6 +239,7 @@ def test_repo_whisper_alias_is_free_no_train_transcription():
 
 
 def test_transcription_section_is_optional_and_separate():
+    """Accept a catalog without audio and keep transcription aliases separate when present."""
     catalog = parse_catalog(
         with_transcription({"whisper": [{"model": "groq/whisper-x", "tier": "free"}]})
         | {"providers": {"groq": {"data": "no-train"}}}
@@ -226,10 +269,17 @@ def test_transcription_section_is_optional_and_separate():
     ],
 )
 def test_bad_transcription_entries_are_refused(section, message):
+    """Reject model settings that are invalid for a transcription alias.
+
+    Args:
+        section: Catalog section provided by this case.
+        message: Message submitted in this case.
+    """
     with pytest.raises(CatalogError, match=message):
         parse_catalog(with_transcription(section))
 
 
 def test_transcription_must_be_a_mapping():
+    """Reject a non-mapping top-level transcription catalog section."""
     with pytest.raises(CatalogError, match="transcription must be a mapping"):
         parse_catalog(with_transcription([{"model": "groq/w"}]))

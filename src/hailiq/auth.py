@@ -11,6 +11,18 @@ _UNAUTHORIZED = {"WWW-Authenticate": "Bearer"}
 
 
 def _bearer(request: Request, what: str) -> str:
+    """Extract and trim a bearer credential from the Authorization header.
+
+    Args:
+        request: Incoming ASGI request.
+        what: Credential label used in a client-facing error.
+
+    Returns:
+        The raw key supplied by the caller.
+
+    Raises:
+        GatewayError: The header is missing a bearer key.
+    """
     header = request.headers.get("authorization", "")
     scheme, _, key = header.partition(" ")
     if scheme.lower() != "bearer" or not key.strip():
@@ -25,6 +37,17 @@ def _bearer(request: Request, what: str) -> str:
 
 
 def require_app(request: Request) -> App:
+    """Authenticate the bearer key and attach the app name to request state.
+
+    Args:
+        request: Incoming ASGI request.
+
+    Returns:
+        The enabled application associated with the key.
+
+    Raises:
+        GatewayError: The key is missing, invalid or belongs to a disabled app.
+    """
     key = _bearer(request, "app key")
     registry: AppRegistry = request.app.state.registry
     app = registry.find(key)
@@ -44,7 +67,14 @@ def require_app(request: Request) -> App:
 
 
 def require_admin(request: Request) -> None:
-    """The admin key reads gateway-wide usage. App keys are refused even when valid."""
+    """Authenticate a gateway administrator with the separately configured admin key.
+
+    Args:
+        request: Incoming ASGI request.
+
+    Raises:
+        GatewayError: The key is missing, invalid, an app key, or admin access is disabled.
+    """
     key = _bearer(request, "admin key")
     registry: AppRegistry = request.app.state.registry
     if registry.find(key) is not None:

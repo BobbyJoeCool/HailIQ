@@ -1,4 +1,9 @@
-"""HailIQ FastAPI app."""
+"""Construct the HailIQ ASGI application and expose its OpenAI-compatible endpoints.
+
+The app loads credentials, model aliases and app policies, admits incoming requests, and
+hands validated chat and audio jobs to the router. Admin, health and usage routes share
+the same active gateway state.
+"""
 
 import asyncio
 import contextlib
@@ -11,19 +16,22 @@ import time
 from contextlib import asynccontextmanager
 from typing import Annotated
 
+import anyio
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
-from starlette.datastructures import UploadFile
+from starlette.datastructures import FormData, UploadFile
+from starlette.exceptions import HTTPException
 
 from . import __version__, admin, providers, router, transcribe
 from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
 from .auth import require_admin, require_app
 from .balances import balances_report
-from .catalog import Catalog, load_catalog
+from .billing import verification_issues
+from .catalog import Catalog, load_catalog, secret_provider
 from .config import Settings, get_settings
-from .cooldown import Cooldowns, model_key, provider_key
+from .cooldown import Cooldowns
 from .db import Ledger, parse_since
-from .errors import BodyLimit, GatewayError, install_handlers
+from .errors import BodyLimit, BodyLimitError, GatewayError, SafeHTTP, install_handlers
 from .schemas import ChatCompletionRequest
 from .usage import usage_report
 
@@ -37,24 +45,59 @@ def create_app(
     ledger: Ledger | None = None,
     cooldowns: Cooldowns | None = None,
 ) -> FastAPI:
+    """Build the FastAPI gateway, load local state and install routing, limits and admin handlers.
+
+    Args:
+        settings: Optional settings override
+        registry: Optional preloaded app registry
+        catalog: Optional preloaded model catalog
+        ledger: Optional SQLite ledger for requests and budget
+        cooldowns: Optional in-memory cooldown store.
+
+    Returns:
+        The configured ASGI app.
+
+    Raises:
+        CatalogError: Model routing configuration is invalid.
+        RegistryError: The app registry is invalid.
+        KeyStoreError: The key store cannot be loaded.
+        sqlite3.Error: The SQLite ledger cannot be initialized.
+    """
     settings = settings or get_settings()
     # Fail fast at startup if the config is broken.
     keystore = settings.attach_keystore()
     catalog = catalog or load_catalog(settings.models_file)
     registry = registry if registry is not None else AppRegistry.from_file(settings.apps_file)
+    # Say loudly at startup when free routes will be skipped for lack of a billing approval,
+    # since the requests themselves only show "billing_unverified" attempts.
+    for issue in verification_issues(catalog, settings):
+        log.warning("Free route approval: %s", issue.message())
 
     def reload() -> bool:
-        """Re-read models.yaml, apps.yaml and the provider keys. On any error, keep the
-        running config."""
+        """Reload catalog, app registry and provider credentials and clear stale credential state.
+
+        Returns:
+            Whether the new configuration was installed successfully.
+        """
         try:
             new_catalog = load_catalog(settings.models_file)
             new_registry = AppRegistry.from_file(settings.apps_file, reload=True)
+            old_keys = keystore.identities()
             keystore.reload()  # last: it commits as it succeeds
         except Exception as exc:  # noqa: BLE001
-            log.error("Config reload failed; keeping the current config: %s", exc)
+            log.error("Config reload failed; keeping the current config (%s)", type(exc).__name__)
             return False
         app.state.gateway.catalog = new_catalog
         app.state.registry = new_registry
+        new_keys = keystore.identities()
+        changed = {
+            secret_provider(ref)
+            for ref in old_keys.keys() | new_keys.keys()
+            if old_keys.get(ref) != new_keys.get(ref)
+        }
+        for provider in changed:
+            app.state.balances.forget(provider)
+            app.state.gateway.cooldowns.clear_provider(provider)
         log.info(
             "Config reloaded: %d aliases, %d apps", len(new_catalog.aliases), len(new_registry)
         )
@@ -62,6 +105,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        """Register live reload at startup and drain ledger writes at shutdown.
+
+        Args:
+            _: FastAPI app supplied by the lifespan framework.
+
+        Yields:
+            Control while the application serves traffic.
+        """
         loop = asyncio.get_running_loop()
         hup = False
         with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
@@ -92,35 +143,57 @@ def create_app(
         # The file plus room for the other form fields and multipart boundaries.
         path_limits={AUDIO_PATH: settings.hailiq_max_audio_bytes + AUDIO_FORM_OVERHEAD},
     )
+    app.add_middleware(SafeHTTP)
     started_at = int(time.time())
 
     @app.get("/health")
     async def health():
-        """No key needed, so it says nothing about apps, models or spend: only counts.
+        """Report database liveness and whether enabled apps' defaults can route chat.
 
-        `status` is liveness (the log can be written). `ready` says whether chat can work
-        right now: at least one enabled app, and at least one model with a key that isn't
-        cooling down."""
+        Returns:
+            Counts and readiness without app names, model IDs or live provider probes.
+        """
         gw: router.Gateway = app.state.gateway
         db_ok = await gw.ledger.writable()
         active = gw.cooldowns.active()
-        usable = [
-            alias
-            for alias, entries in gw.catalog.aliases.items()
-            if any(
-                settings.key_for(e.provider)
-                and not gw.cooldowns.blocked(model_key(e.model))
-                and not gw.cooldowns.blocked(provider_key(e.provider))
-                for e in entries
-            )
-        ]
-        apps_enabled = app.state.registry.enabled_count()
+        usable = set()
+        paid_room = None
+        apps = [caller for caller in app.state.registry.apps() if caller.enabled]
+        for alias, entries in gw.catalog.aliases.items():
+            for caller in apps:
+                try:
+                    candidates = router.policy_candidates(
+                        caller,
+                        alias,
+                        caller.default_mode,
+                        "no-train" if caller.min_privacy == "no-train" else caller.default_privacy,
+                        entries,
+                    )
+                except GatewayError:
+                    continue
+                for entry in candidates:
+                    key, _ = router.operational_key(gw, entry)
+                    if key is None:
+                        continue
+                    if entry.tier == "paid":
+                        if paid_room is None:
+                            paid_room = await gw.ledger.paid_room(gw.catalog.monthly_paid_cap_usd)
+                        if not paid_room:
+                            continue
+                        try:
+                            providers.estimate_max_cost(entry, [], {"max_tokens": 1})
+                        except ValueError:
+                            continue
+                    usable.add(alias)
+                    break
+                if alias in usable:
+                    break
         body = {
             "status": "ok" if db_ok else "degraded",
             "version": __version__,
             "db": "ok" if db_ok else "not_writable",
-            "ready": db_ok and apps_enabled > 0 and bool(usable),
-            "apps_enabled": apps_enabled,
+            "ready": db_ok and bool(usable),
+            "apps_enabled": len(apps),
             "aliases_available": len(usable),
             "aliases_total": len(gw.catalog.aliases),
             "cooldowns": {
@@ -133,16 +206,48 @@ def create_app(
 
     @app.get("/usage")
     async def usage(_: Annotated[None, Depends(require_admin)], since: str | None = None):
+        """Read the request and budget report for an authenticated administrator.
+
+        Args:
+            _: Admin authorization result
+            since: Optional date or UTC-convertible start time.
+
+        Returns:
+            Usage metadata for the requested time window.
+
+        Raises:
+            GatewayError: The since parameter does not parse.
+            sqlite3.Error: The usage report cannot be read.
+        """
         return await usage_report(app.state.gateway, parse_since(since) if since else None)
 
     @app.get("/balances")
     async def balances(_: Annotated[None, Depends(require_admin)]):
+        """Fetch provider balances and recorded spend for an administrator.
+
+        Args:
+            _: Admin authorization result.
+
+        Returns:
+            Provider balance and spend metadata.
+
+        Raises:
+            sqlite3.Error: The spend log cannot be read.
+        """
         state = app.state
         async with state.admin_http() as client:
             return await balances_report(state.gateway, state.settings, state.balances, client)
 
     @app.get("/v1/models")
     async def list_models(_: Annotated[App, Depends(require_app)]):
+        """List chat and transcription aliases and their catalog metadata.
+
+        Args:
+            _: Authenticated app authorized to view the model list.
+
+        Returns:
+            An OpenAI-compatible model list with HailIQ routing details.
+        """
         gw: router.Gateway = app.state.gateway
         return {
             "object": "list",
@@ -167,6 +272,19 @@ def create_app(
     async def chat_completions(
         body: ChatCompletionRequest, request: Request, caller: Annotated[App, Depends(require_app)]
     ):
+        """Resolve request policy and dispatch the chat job through the gateway.
+
+        Args:
+            body: Validated OpenAI chat completion request
+            request: Incoming request with optional HailIQ headers
+            caller: Authenticated app whose defaults and permissions apply.
+
+        Returns:
+            An OpenAI JSON or SSE response.
+
+        Raises:
+            GatewayError: Policy validation or provider routing fails.
+        """
         privacy = _privacy(caller, request, body.privacy)
         job = router.Job(
             app=caller,
@@ -182,24 +300,57 @@ def create_app(
 
     @app.post(AUDIO_PATH)
     async def audio_transcriptions(request: Request, caller: Annotated[App, Depends(require_app)]):
-        """OpenAI's transcription endpoint: a multipart upload with `file` and `model` (a
-        transcription alias), plus HailIQ's `mode` and `privacy`."""
-        audio, fields = await _audio_form(request, settings.hailiq_max_audio_bytes)
-        privacy = _privacy(caller, request, fields.get("privacy"))
-        job = router.Job(
-            app=caller,
-            alias=fields["model"],
-            mode=fields.get("mode")
-            or _header(request, "x-hailiq-mode", MODES)
-            or caller.default_mode,
-            privacy=privacy,
-            messages=[],
-            params={},
-            stream=False,
-            kind="transcription",
-            audio=audio,
-        )
-        return await router.run(app.state.gateway, job)
+        """Admit and parse an OpenAI-compatible multipart transcription request.
+
+        Args:
+            request: Incoming audio upload and routing headers.
+            caller: Authenticated app whose intake slot and policy apply.
+
+        Returns:
+            The normalized transcript.
+
+        Raises:
+            GatewayError: Admission, validation or routing failed.
+        """
+        gw: router.Gateway = app.state.gateway
+        release = gw.slots.take(caller.name)
+        try:
+            try:
+                gw.audio_intake.acquire_nowait()
+            except anyio.WouldBlock:
+                raise GatewayError(
+                    429,
+                    "Audio upload capacity is busy. Retry shortly.",
+                    "rate_limit_error",
+                    "audio_intake_busy",
+                    {"Retry-After": "2"},
+                ) from None
+            try:
+                form = await _parse_audio_form(request)
+                try:
+                    audio, fields = await _audio_form(form, settings.hailiq_max_audio_bytes)
+                    privacy = _privacy(caller, request, fields.get("privacy"))
+                    job = router.Job(
+                        app=caller,
+                        alias=fields["model"],
+                        mode=fields.get("mode")
+                        or _header(request, "x-hailiq-mode", MODES)
+                        or caller.default_mode,
+                        privacy=privacy,
+                        messages=[],
+                        params={},
+                        stream=False,
+                        kind="transcription",
+                        audio=audio,
+                    )
+                    return await router.run(gw, job, release_slot=release)
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await form.close()
+            finally:
+                gw.audio_intake.release()
+        finally:
+            release()
 
     return app
 
@@ -223,21 +374,70 @@ AUDIO_FIELDS = (
 
 
 def _bad(message: str, param: str | None = None, code: str = "invalid_request") -> GatewayError:
+    """Build an OpenAI-compatible invalid request exception.
+
+    Args:
+        message: Safe field validation message
+        param: Optional invalid field name
+        code: Machine-readable client error code.
+
+    Returns:
+        A gateway error carrying the given parameter and error code.
+    """
     return GatewayError(400, message, "invalid_request_error", code, extra={"param": param})
 
 
-async def _audio_form(request: Request, max_bytes: int) -> tuple[transcribe.Audio, dict]:
-    """Read and check the upload. Fields HailIQ doesn't know get a 400 rather than being
-    ignored, as in chat."""
+async def _parse_audio_form(request: Request) -> FormData:
+    """Parse multipart after admission. The caller owns the returned form.
+
+    Args:
+        request: Authenticated audio upload.
+
+    Returns:
+        Parsed form and its temporary files.
+
+    Raises:
+        BodyLimitError: The upload exceeds the wire limit.
+        GatewayError: The multipart data is malformed.
+    """
     try:
-        form = await request.form(max_files=1, max_fields=len(AUDIO_FIELDS) + 4)
-    except Exception:  # noqa: BLE001 - malformed multipart, too many parts
+        return await request.form(max_files=1, max_fields=len(AUDIO_FIELDS) + 4)
+    except BodyLimitError:
+        raise
+    except HTTPException:
         raise _bad("Send the audio as multipart/form-data with a file and a model.") from None
+
+
+async def _audio_form(form: FormData, max_bytes: int) -> tuple[transcribe.Audio, dict]:
+    """Validate an admitted upload and prepare its provider options.
+
+    Args:
+        form: Parsed multipart data with one file.
+        max_bytes: Limit on the file itself.
+
+    Returns:
+        Audio input and the validated routing fields.
+
+    Raises:
+        GatewayError: A field or the uploaded file is invalid.
+    """
     for name in form.keys():
         if name not in AUDIO_FIELDS:
             raise _bad(f"{name} is not supported by HailIQ", name)
 
     def text(name: str, limit: int) -> str | None:
+        """Read a single optional text field from the multipart form.
+
+        Args:
+            name: Form field name.
+            limit: Maximum number of characters.
+
+        Returns:
+            Trimmed text, or None for a missing or blank field.
+
+        Raises:
+            GatewayError: The field is repeated, too long or not text.
+        """
         values = form.getlist(name)
         if not values:
             return None
@@ -295,8 +495,7 @@ async def _audio_form(request: Request, max_bytes: int) -> tuple[transcribe.Audi
         if not 0 <= options["temperature"] <= 1:
             raise _bad("temperature must be a number from 0 to 1", "temperature")
 
-    # HailIQ's speaker fields: used by providers that label speakers (ElevenLabs), ignored by
-    # the rest, whose replies then have no `speaker`.
+    # The router requires speaker-label support when diarization is enabled.
     diarize = (text("diarize", 5) or "false").lower()
     if diarize not in ("true", "false"):
         raise _bad("diarize must be true or false", "diarize")
@@ -316,8 +515,8 @@ async def _audio_form(request: Request, max_bytes: int) -> tuple[transcribe.Audi
     if len(files) != 1 or not isinstance(files[0], UploadFile):
         raise _bad("file is required: one audio file", "file")
     upload = files[0]
-    content = await upload.read(max_bytes + 1)
-    if len(content) > max_bytes:
+    size = upload.size or 0
+    if size > max_bytes:
         raise GatewayError(
             413,
             f"The audio file is over {max_bytes // 1_000_000} MB. Compress it (mono 16 kHz Opus "
@@ -325,13 +524,13 @@ async def _audio_form(request: Request, max_bytes: int) -> tuple[transcribe.Audi
             "invalid_request_error",
             "audio_too_large",
         )
-    if not content:
+    if not size:
         raise _bad("The audio file is empty.", "file")
     # Providers tell the format from the extension; keep only a short base name.
     filename = os.path.basename(upload.filename or "").strip()[-100:] or "audio"
     audio = transcribe.Audio(
         filename,
-        content,
+        upload.file,
         response_format,
         tuple(granularities),
         options,
@@ -342,6 +541,19 @@ async def _audio_form(request: Request, max_bytes: int) -> tuple[transcribe.Audi
 
 
 def _privacy(caller: App, request: Request, asked: str | None) -> str:
+    """Apply the request's privacy setting and enforce the app's minimum.
+
+    Args:
+        caller: Authenticated app whose default and minimum apply
+        request: Incoming ASGI request.
+        asked: Privacy value from the request body, if present.
+
+    Returns:
+        The selected privacy mode.
+
+    Raises:
+        GatewayError: The privacy header is invalid or the request conflicts with the app minimum.
+    """
     header = _header(request, "x-hailiq-privacy", PRIVACY_LEVELS)
     privacy = asked or header or caller.default_privacy
     if caller.min_privacy == "no-train" and privacy != "no-train":
@@ -355,6 +567,19 @@ def _privacy(caller: App, request: Request, asked: str | None) -> str:
 
 
 def _header(request: Request, name: str, allowed: tuple[str, ...]) -> str | None:
+    """Read and validate an optional HailIQ routing header.
+
+    Args:
+        request: Incoming ASGI request.
+        name: Header name to look up
+        allowed: Accepted values after trim and lowercase.
+
+    Returns:
+        The normalized value or None if the header was omitted.
+
+    Raises:
+        GatewayError: The header value is not supported.
+    """
     value = request.headers.get(name)
     if value is None:
         return None
@@ -370,6 +595,16 @@ def _header(request: Request, name: str, allowed: tuple[str, ...]) -> str | None
 
 
 def app_factory() -> FastAPI:
+    """Configure gateway logging and construct the application for Uvicorn.
+
+    Returns:
+        A FastAPI app built from process settings.
+
+    Raises:
+        CatalogError: The model catalog is invalid.
+        RegistryError: App configuration is invalid.
+        KeyStoreError: Provider credentials could not be loaded.
+    """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     providers.quiet_libraries()
     return create_app()

@@ -26,4 +26,4 @@ RUN useradd --system --uid 10001 --home /app hailiq && mkdir -p /app/config /app
 USER hailiq
 
 EXPOSE 8080
-CMD ["uvicorn", "hailiq.main:app_factory", "--factory", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["uvicorn", "hailiq.main:app_factory", "--factory", "--no-access-log", "--host", "0.0.0.0", "--port", "8080"]

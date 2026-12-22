@@ -21,6 +21,18 @@ URL = "/v1/audio/transcriptions"
 
 
 def post(client, data=None, files=None, key=GOOD_KEY, headers=None):
+    """Send an authenticated multipart transcription request using fixture audio.
+
+    Args:
+        client: HTTP client used for the operation.
+        data: Optional extra transcription fields
+        files: Optional replacement multipart file map
+        key: App credential
+        headers: Additional routing headers.
+
+    Returns:
+        The transcription endpoint response.
+    """
     files = files if files is not None else {"file": ("call.wav", AUDIO, "audio/wav")}
     data = {"model": "whisper", **(data or {})}
     return client.post(URL, data=data, files=files, headers=auth(key) | (headers or {}))
@@ -30,6 +42,15 @@ LOG_ROWS = "SELECT endpoint, alias, model_used, audio_seconds, status, error FRO
 
 
 def rows(ledger, sql=LOG_ROWS):
+    """Execute a SQL assertion query in the fixture ledger.
+
+    Args:
+        ledger: Isolated SQLite ledger used for the test records.
+        sql: SELECT statement used by the test.
+
+    Returns:
+        Query results in SQLite order.
+    """
     with sqlite3.connect(ledger.path) as conn:
         return conn.execute(sql).fetchall()
 
@@ -38,6 +59,12 @@ def rows(ledger, sql=LOG_ROWS):
 
 
 def test_verbose_json_with_words_and_segments(client, transcriber):
+    """Include both requested timestamp granularities in the verbose transcription response.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     r = post(
         client,
         {"response_format": "verbose_json", "timestamp_granularities[]": ["word", "segment"]},
@@ -58,11 +85,23 @@ def test_verbose_json_with_words_and_segments(client, transcriber):
 
 
 def test_verbose_json_defaults_to_segments_only(client, transcriber):
+    """Include segments by default in the verbose transcription response.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     body = post(client, {"response_format": "verbose_json"}).json()
     assert "segments" in body and "words" not in body
 
 
 def test_words_only_when_only_words_asked(client, transcriber):
+    """Omit segments when the app requests only word timestamps.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     body = post(
         client, {"response_format": "verbose_json", "timestamp_granularities[]": "word"}
     ).json()
@@ -70,17 +109,35 @@ def test_words_only_when_only_words_asked(client, transcriber):
 
 
 def test_json_is_just_the_text(client, transcriber):
+    """Include only the transcript text in a standard JSON transcription result.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     r = post(client)
     assert r.json() == {"text": "Hello there. General Kenobi.", "model": "groq/whisper-a"}
 
 
 def test_text_format_is_plain_text(client, transcriber):
+    """Send raw transcript text with a plain-text Content-Type.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     r = post(client, {"response_format": "text"})
     assert r.headers["content-type"].startswith("text/plain")
     assert r.text == "Hello there. General Kenobi."
 
 
 def test_provider_always_asked_for_verbose_json_with_timestamps(client, transcriber):
+    """Request full timestamps upstream even when the caller selects a compact response.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     post(client, {"language": "en", "prompt": "Names: Kenobi", "temperature": "0.2"})
     call = transcriber.calls[0]
     assert call["model"] == "groq/whisper-a"
@@ -95,11 +152,18 @@ def test_provider_always_asked_for_verbose_json_with_timestamps(client, transcri
 
 
 def test_filename_keeps_only_the_base_name(client, transcriber):
+    """Remove path components from the client-supplied upload filename.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     post(client, files={"file": ("../../etc/meeting.mp3", AUDIO, "audio/mpeg")})
     assert transcriber.calls[0]["file"][0] == "meeting.mp3"
 
 
 def test_clean_fills_duration_from_timestamps_when_missing():
+    """Infer transcript duration from timestamps when the provider omits duration."""
     data = transcribe.clean(
         {"text": "hi", "words": [{"word": "hi", "start": 0.0, "end": 0.8}]}, WHISPER
     )
@@ -108,6 +172,7 @@ def test_clean_fills_duration_from_timestamps_when_missing():
 
 
 def test_clean_drops_malformed_items():
+    """Discard invalid segment and word records while normalizing the provider reply."""
     data = transcribe.clean(
         {
             "text": "x",
@@ -139,6 +204,15 @@ def test_clean_drops_malformed_items():
     ],
 )
 def test_bad_requests_get_400_and_reach_no_provider(client, transcriber, data, files, param):
+    """Reject malformed multipart transcription requests before upload dispatch.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        data: Input data to normalize.
+        files: Multipart files for the test request.
+        param: Field expected in the structured error.
+    """
     if files == {}:  # no file at all: send the fields as multipart anyway
         files = {"other": ("x.txt", b"x", "text/plain")}
         data = {**data}
@@ -151,6 +225,12 @@ def test_bad_requests_get_400_and_reach_no_provider(client, transcriber, data, f
 
 
 def test_chat_alias_is_refused_for_audio(client, transcriber):
+    """Reject a chat alias on the transcription endpoint.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     r = post(client, {"model": "fast"})
     assert r.status_code == 400
     assert "'fast' is a chat model" in r.json()["error"]["message"]
@@ -158,6 +238,12 @@ def test_chat_alias_is_refused_for_audio(client, transcriber):
 
 
 def test_transcription_alias_is_refused_for_chat(client, provider):
+    """Reject an audio alias on the chat completion endpoint.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        provider: Stub chat provider with a programmable response and call history.
+    """
     r = client.post(
         "/v1/chat/completions",
         json={"model": "whisper", "messages": [{"role": "user", "content": "hi"}]},
@@ -168,6 +254,12 @@ def test_transcription_alias_is_refused_for_chat(client, provider):
 
 
 def test_needs_an_app_key(client, transcriber):
+    """Require a valid app credential before reading transcription input.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     r = client.post(URL, data={"model": "whisper"}, files={"file": ("a.wav", AUDIO)})
     assert r.status_code == 401
     assert transcriber.calls == []
@@ -175,11 +267,28 @@ def test_needs_an_app_key(client, transcriber):
 
 @pytest.fixture
 def small_client(settings, registry, ledger, clock):
+    """Create a gateway client with a low upload size limit.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+        clock: Controllable test clock.
+
+    Returns:
+        An in-process client for transcription limit tests.
+    """
     settings.hailiq_max_audio_bytes = 1000
     return TestClient(create_app(settings, registry, CATALOG, ledger, Cooldowns(clock)))
 
 
 def test_file_over_the_audio_limit_is_413(small_client, transcriber):
+    """Return HTTP 413 for a file over the configured upload limit.
+
+    Args:
+        small_client: Gateway client configured with a small upload limit.
+        transcriber: Stub transcription provider with an upload history.
+    """
     r = post(small_client, files={"file": ("big.wav", b"x" * 1001, "audio/wav")})
     assert r.status_code == 413
     assert r.json()["error"]["code"] == "audio_too_large"
@@ -188,6 +297,12 @@ def test_file_over_the_audio_limit_is_413(small_client, transcriber):
 
 
 def test_body_far_over_the_limit_is_413_before_parsing(small_client, transcriber):
+    """Refuse a declared oversized multipart body before parsing it.
+
+    Args:
+        small_client: Gateway client configured with a small upload limit.
+        transcriber: Stub transcription provider with an upload history.
+    """
     r = post(small_client, files={"file": ("big.wav", b"x" * 400_000, "audio/wav")})
     assert r.status_code == 413
     assert r.json()["error"]["code"] == "audio_too_large"
@@ -195,7 +310,12 @@ def test_body_far_over_the_limit_is_413_before_parsing(small_client, transcriber
 
 
 def test_audio_limit_is_its_own(client, provider):
-    """The 25 MB audio limit applies to the transcription route only; chat keeps 4 MB."""
+    """The 25 MB audio limit applies to the transcription route only; chat keeps 4 MB.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        provider: Stub chat provider with a programmable response and call history.
+    """
     big = "x" * (5 * 1024 * 1024)
     r = client.post(
         "/v1/chat/completions",
@@ -210,6 +330,12 @@ def test_audio_limit_is_its_own(client, provider):
 
 
 def test_rate_limit_falls_back_and_cools_down(client, transcriber):
+    """Cool down a rate-limited transcription model and try the next eligible route.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     transcriber.fail("groq/whisper-a", err(litellm.RateLimitError, "groq/whisper-a"))
     r = post(client)
     assert r.status_code == 200
@@ -220,6 +346,12 @@ def test_rate_limit_falls_back_and_cools_down(client, transcriber):
 
 
 def test_bad_request_from_provider_is_returned_not_retried(client, transcriber):
+    """Return a transcription provider's input rejection immediately.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     transcriber.fail("groq/whisper-a", err(litellm.BadRequestError, "groq/whisper-a"))
     r = post(client)
     assert r.status_code == 400
@@ -227,6 +359,12 @@ def test_bad_request_from_provider_is_returned_not_retried(client, transcriber):
 
 
 def test_every_model_failing_is_503(client, transcriber):
+    """Return HTTP 503 when every eligible transcription attempt fails.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     for m in ("groq/whisper-a", "groq/whisper-b"):
         transcriber.fail(m, err(litellm.APIConnectionError, m))
     r = post(client)
@@ -235,6 +373,12 @@ def test_every_model_failing_is_503(client, transcriber):
 
 
 def test_no_train_never_reaches_a_may_train_model(client, transcriber):
+    """Skip transcription routes tagged may-train for a no-train request.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     r = post(client, {"model": "open-stt"}, key=SCRIBE_KEY)  # scribeiq defaults to no-train
     assert r.status_code == 503
     assert r.json()["error"]["code"] == "privacy_excluded_all"
@@ -242,6 +386,12 @@ def test_no_train_never_reaches_a_may_train_model(client, transcriber):
 
 
 def test_privacy_header_and_field_are_honoured(client, transcriber):
+    """Apply transcription privacy options supplied in HTTP headers or multipart fields.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     r = post(client, {"model": "open-stt", "privacy": "no-train"})
     assert r.status_code == 503
     r = post(client, {"model": "open-stt"}, headers={"X-HailIQ-Privacy": "no-train"})
@@ -250,6 +400,13 @@ def test_privacy_header_and_field_are_honoured(client, transcriber):
 
 
 def test_missing_provider_key_skips_the_model(client, transcriber, settings):
+    """Skip a transcription candidate that has no usable provider credential.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        settings: Isolated gateway settings and temporary data paths.
+    """
     settings.keystore.remove("groq")
     r = post(client)
     assert r.status_code == 503
@@ -260,6 +417,13 @@ def test_missing_provider_key_skips_the_model(client, transcriber, settings):
 
 
 def test_log_has_metadata_and_audio_seconds_but_no_content(client, transcriber, ledger):
+    """Persist audio duration and attempt metadata without file contents or transcript text.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     post(client, files={"file": ("secret-meeting.wav", AUDIO, "audio/wav")})
     assert rows(ledger) == [("transcription", "whisper", "groq/whisper-a", 2.5, "ok", None)]
     dump = "\n".join(sqlite3.connect(ledger.path).iterdump())
@@ -268,6 +432,12 @@ def test_log_has_metadata_and_audio_seconds_but_no_content(client, transcriber, 
 
 
 def test_usage_counts_audio_seconds(client, transcriber):
+    """Include the total transcribed audio seconds in usage reporting.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     post(client)
     post(client)
     with sqlite3.connect(client.app.state.gateway.ledger.path) as conn:
@@ -276,6 +446,11 @@ def test_usage_counts_audio_seconds(client, transcriber):
 
 
 def test_models_list_marks_transcription_aliases(client):
+    """Mark transcription aliases with their endpoint kind in the model list.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+    """
     data = client.get("/v1/models", headers=auth()).json()["data"]
     kinds = {m["id"]: m["kind"] for m in data}
     assert kinds["whisper"] == "transcription"
@@ -286,6 +461,12 @@ def test_models_list_marks_transcription_aliases(client):
 
 
 def test_openai_sdk_works_unchanged(client, transcriber):
+    """Call the transcription endpoint through the official OpenAI client.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     sdk = OpenAI(base_url="http://testserver/v1", api_key=GOOD_KEY, http_client=client)
     result = sdk.audio.transcriptions.create(
         model="whisper",
@@ -300,17 +481,36 @@ def test_openai_sdk_works_unchanged(client, transcriber):
 
 
 def test_litellm_sends_word_timestamps_to_groq(monkeypatch):
-    """The real LiteLLM path, on a mock transport: Groq gets timestamp_granularities[]
-    (LiteLLM refuses the named parameter for Groq, so it goes through extra_body)."""
+    """Verify that LiteLLM sends Groq timestamp granularities through extra_body.
+
+    Args:
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
     seen: dict = {}
 
     def groq(request: httpx.Request) -> httpx.Response:
+        """Capture the SDK's Groq multipart payload and return fixture timestamps.
+
+        Args:
+            request: Outbound HTTP request intercepted by the test transport.
+
+        Returns:
+            The synthetic Groq transcription response.
+        """
         seen["url"] = str(request.url)
         seen["fields"] = re.findall(rb'name="([^"]+)"', request.content)
         seen["body"] = request.content
         return httpx.Response(200, json=TRANSCRIPT)
 
     async def with_mock_client(**kwargs):
+        """Invoke the real SDK adapter with a fixture HTTP client.
+
+        Args:
+            **kwargs: Transcription options supplied by the gateway.
+
+        Returns:
+            The response normalized by the SDK.
+        """
         kwargs["client"] = openai.AsyncOpenAI(
             api_key="gsk-test",
             base_url="https://api.groq.com/openai/v1",
@@ -339,6 +539,12 @@ def test_litellm_sends_word_timestamps_to_groq(monkeypatch):
 
 
 def test_openai_sdk_extra_body_carries_privacy(client, transcriber):
+    """Accept a custom privacy field sent through the OpenAI SDK's extra body.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
     sdk = OpenAI(base_url="http://testserver/v1", api_key=GOOD_KEY, http_client=client)
     with pytest.raises(openai.APIStatusError) as caught:
         sdk.audio.transcriptions.create(

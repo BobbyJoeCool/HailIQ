@@ -12,6 +12,14 @@ H1, H2 = hash_key("hq_one"), hash_key("hq_two")
 
 
 def reg(**apps):
+    """Build a minimal app registry for parser, key rotation and auth checks.
+
+    Args:
+        **apps: App mappings keyed by the fixture registration name.
+
+    Returns:
+        The fixture registry used by the application tests.
+    """
     return {"apps": apps}
 
 
@@ -34,16 +42,28 @@ def reg(**apps):
     ],
 )
 def test_bad_registry_is_rejected(data, needle):
+    """Reject malformed app registry documents and invalid settings.
+
+    Args:
+        data: Input data to normalize.
+        needle: Expected text in the returned error.
+    """
     with pytest.raises(RegistryError, match=needle):
         parse_registry(data)
 
 
 def test_quoted_false_no_longer_turns_an_app_on():
+    """Reject a quoted boolean instead of interpreting it as an enabled app."""
     apps = parse_registry(reg(a={"key_sha256": H1, "enabled": False}))
     assert apps[0].enabled is False
 
 
 def test_missing_file_is_fine_at_startup_but_not_on_reload(tmp_path):
+    """Allow first startup without a registry and reject reload when the existing file disappears.
+
+    Args:
+        tmp_path: Temporary test directory.
+    """
     assert len(AppRegistry.from_file(tmp_path / "apps.yaml")) == 0
     with pytest.raises(RegistryError, match="missing"):
         AppRegistry.from_file(tmp_path / "apps.yaml", reload=True)
@@ -53,6 +73,12 @@ def test_missing_file_is_fine_at_startup_but_not_on_reload(tmp_path):
 
 
 def test_reload_with_a_half_written_file_keeps_the_apps(settings, ledger):
+    """Keep the active app registry when the replacement file fails validation.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     from fastapi.testclient import TestClient
 
     from hailiq.main import create_app
@@ -68,11 +94,21 @@ def test_reload_with_a_half_written_file_keeps_the_apps(settings, ledger):
 
 
 def test_key_updates_are_atomic_and_serialized(tmp_path):
+    """Retain every app and key digest when concurrent writers update the registry.
+
+    Args:
+        tmp_path: Temporary test directory.
+    """
     path = tmp_path / "apps.yaml"
     names = [f"app{i}" for i in range(12)]
     errors = []
 
     def mint(name):
+        """Create one app key inside a concurrent registry writer thread.
+
+        Args:
+            name: Unique fixture app name to register.
+        """
         try:
             add_app(path, name)
         except Exception as exc:  # noqa: BLE001
@@ -90,6 +126,11 @@ def test_key_updates_are_atomic_and_serialized(tmp_path):
 
 
 def test_rotate_keeps_settings_and_refuses_a_broken_file(tmp_path):
+    """Preserve app policy on key rotation and reject rotation from an invalid registry.
+
+    Args:
+        tmp_path: Temporary test directory.
+    """
     path = tmp_path / "apps.yaml"
     add_app(path, "lensiq")
     data = yaml.safe_load(path.read_text())

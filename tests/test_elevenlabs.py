@@ -21,6 +21,15 @@ RESET = int(datetime(2027, 1, 10, tzinfo=UTC).timestamp())
 
 
 def wav(seconds: float, rate: int = 8000) -> bytes:
+    """Generate a silent fixture upload with a known duration.
+
+    Args:
+        seconds: Duration in seconds
+        rate: Sample rate in hertz.
+
+    Returns:
+        WAV bytes for the test audio file.
+    """
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
@@ -34,10 +43,25 @@ class ElevenLabsAccount:
     """Answers HailIQ's two usage calls like ElevenLabs does."""
 
     def __init__(self, limit=10_000, used=0, status=200):
+        """Set the fixture account's credit counters and HTTP behavior.
+
+        Args:
+            limit: Monthly credit limit
+            used: Already consumed credits
+            status: HTTP status returned by the stub.
+        """
         self.limit, self.used, self.status = limit, used, status
         self.requests: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        """Return synthetic ElevenLabs credit data and capture its HTTP request.
+
+        Args:
+            request: Outbound HTTP request intercepted by the test transport.
+
+        Returns:
+            The subscription or character usage response.
+        """
         self.requests.append(request)
         if self.status != 200:
             return httpx.Response(self.status, json={"detail": {"message": "no"}})
@@ -58,12 +82,32 @@ class ElevenLabsAccount:
 
 @pytest.fixture
 def account(client):
+    """Attach a fake ElevenLabs credit account to the gateway.
+
+    Args:
+        client: HTTP client used for the operation.
+
+    Returns:
+        The simulated account object.
+    """
     acct = ElevenLabsAccount()
     client.app.state.gateway.http = lambda: httpx.AsyncClient(transport=httpx.MockTransport(acct))
     return acct
 
 
 def post(client, seconds=30.0, data=None, content=None, key=GOOD_KEY):
+    """Upload fixture audio to the transcription endpoint using the selected alias and options.
+
+    Args:
+        client: HTTP client used for the operation.
+        seconds: Generated duration when content is omitted
+        data: Multipart field overrides
+        content: Optional raw upload bytes
+        key: App key used to authenticate.
+
+    Returns:
+        The transcription response.
+    """
     data = {"model": "scribe", **(data or {})}
     audio = content if content is not None else wav(seconds)
     return client.post(URL, data=data, files={"file": ("call.wav", audio)}, headers=auth(key))
@@ -73,6 +117,13 @@ def post(client, seconds=30.0, data=None, content=None, key=GOOD_KEY):
 
 
 def test_diarized_reply_has_speakers_on_words_and_segments(client, transcriber, account):
+    """Carry speaker labels through normalized word and segment timestamps.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
     r = post(
         client,
         10.0,
@@ -102,6 +153,13 @@ def test_diarized_reply_has_speakers_on_words_and_segments(client, transcriber, 
 
 
 def test_without_diarize_there_are_no_speakers(client, transcriber, account):
+    """Omit speaker annotations when diarization is disabled.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
     body = post(
         client, data={"response_format": "verbose_json", "timestamp_granularities[]": "word"}
     ).json()
@@ -112,27 +170,57 @@ def test_without_diarize_there_are_no_speakers(client, transcriber, account):
 
 
 def test_elevenlabs_call_sends_its_own_fields_only(client, transcriber, account):
+    """Forward the supported ElevenLabs speech options without leaking Groq-specific fields.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
     post(
         client,
-        data={"diarize": "true", "num_speakers": "3", "language": "en", "prompt": "Kenobi"},
+        data={"diarize": "true", "num_speakers": "3", "language": "en"},
     )
     call = transcriber.calls[0]
     assert call["model"] == "elevenlabs/scribe-a"
     assert call["api_key"] == "el-test"
     assert (call["diarize"], call["num_speakers"], call["tag_audio_events"]) == ("true", 3, "false")
     assert call["language"] == "en"
-    # ElevenLabs takes no prompt, and Groq's extras must not reach it
+    # Groq's adapter extras must not reach ElevenLabs.
     assert "prompt" not in call and "extra_body" not in call and "response_format" not in call
 
 
-def test_groq_ignores_diarize(client, transcriber):
-    body = post(
-        client,
-        data={"model": "whisper", "diarize": "true", "response_format": "verbose_json"},
-    ).json()
-    assert body["model"] == "groq/whisper-a"
-    assert all("speaker" not in s for s in body["segments"])
-    assert "diarize" not in transcriber.calls[0]
+def test_diarization_rejects_whisper_and_prompt_rejects_scribe(client, transcriber):
+    """Reject unsupported options before any provider upload.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
+    for fields in (
+        {"model": "whisper", "diarize": "true"},
+        {"model": "scribe", "prompt": "Kenobi"},
+    ):
+        response = post(client, data=fields)
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "audio_options_unavailable"
+    assert not transcriber.calls
+
+
+def test_diarization_selects_only_compatible_fallback(client, transcriber, account):
+    """Skip Whisper when the caller needs labels and a speaker count.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
+    response = post(
+        client, data={"model": "whisper-then-scribe", "diarize": "true", "num_speakers": "2"}
+    )
+    assert response.status_code == 200
+    assert [call["model"] for call in transcriber.calls] == [ELEVEN.model]
+    assert transcriber.calls[0]["num_speakers"] == 2
 
 
 @pytest.mark.parametrize(
@@ -148,12 +236,28 @@ def test_groq_ignores_diarize(client, transcriber):
     ],
 )
 def test_bad_speaker_fields_are_400(client, transcriber, account, data):
+    """Reject invalid diarization and speaker counts before upload.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+        data: Input data to normalize.
+    """
     r = post(client, data=data)
     assert r.status_code == 400
     assert transcriber.calls == []
 
 
 def test_log_has_measured_audio_seconds_and_no_text(client, transcriber, account, ledger):
+    """Log measured audio duration without storing transcript or upload contents.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     post(client, 12.0, {"diarize": "true"})
     with sqlite3.connect(ledger.path) as conn:
         row = conn.execute(
@@ -168,6 +272,13 @@ def test_log_has_measured_audio_seconds_and_no_text(client, transcriber, account
 
 
 def test_file_that_fits_is_sent(client, transcriber, account):
+    """Admit a file that fits within the remaining credits after the configured reserve.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
     account.used = 9_800  # 200 left; minus the 60-credit reserve = 140 available
     r = post(client, 120.0)  # 2 minutes = 120 credits
     assert r.status_code == 200
@@ -180,6 +291,13 @@ def test_file_that_fits_is_sent(client, transcriber, account):
 
 
 def test_file_that_wont_fit_is_402_before_upload(client, transcriber, account):
+    """Return HTTP 402 before sending audio that exceeds the available credit budget.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
     account.used = 9_800
     r = post(client, 180.0)  # 3 minutes = 180 credits > 140 available
     assert r.status_code == 402
@@ -193,6 +311,13 @@ def test_file_that_wont_fit_is_402_before_upload(client, transcriber, account):
 
 
 def test_finished_upload_keeps_its_credits_held(client, transcriber, account):
+    """Hold a completed upload's estimated credits while provider usage catches up.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
     account.used = 9_800
     assert post(client, 120.0).status_code == 200  # holds 120 until the stats catch up
     assert post(client, 60.0).status_code == 402  # 140 - 120 = 20 left, needs 60
@@ -200,6 +325,13 @@ def test_finished_upload_keeps_its_credits_held(client, transcriber, account):
 
 
 def test_upload_refused_up_front_frees_its_credits(client, transcriber, account):
+    """Release a credit hold when the provider refuses the upload before work.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
     account.used = 9_800
     transcriber.fail("elevenlabs/scribe-a", err(litellm.RateLimitError, "elevenlabs/scribe-a"))
     assert post(client, 120.0).status_code == 503
@@ -209,6 +341,13 @@ def test_upload_refused_up_front_frees_its_credits(client, transcriber, account)
 
 
 def test_credits_unreadable_means_nothing_sent(client, transcriber, account):
+    """Skip provider uploads when the available credits cannot be checked.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
     account.status = 500
     r = post(client)
     assert r.status_code == 503
@@ -219,6 +358,13 @@ def test_credits_unreadable_means_nothing_sent(client, transcriber, account):
 
 
 def test_rejected_key_on_usage_cools_the_provider_down(client, transcriber, account):
+    """Cool down ElevenLabs after the credit endpoint rejects its credential.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
     account.status = 401
     post(client)
     assert client.app.state.gateway.cooldowns.blocked("provider:elevenlabs")
@@ -226,6 +372,15 @@ def test_rejected_key_on_usage_cools_the_provider_down(client, transcriber, acco
 
 
 def test_unreadable_audio_is_400_for_elevenlabs_but_fine_for_groq(client, transcriber, account):
+    """Require a readable duration for ElevenLabs credit checks.
+
+    With Groq, send the file and let the provider validate it.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
     r = post(client, content=b"not audio at all" * 10)
     assert r.status_code == 400
     assert r.json()["error"]["code"] == "audio_unreadable"
@@ -235,6 +390,13 @@ def test_unreadable_audio_is_400_for_elevenlabs_but_fine_for_groq(client, transc
 
 
 def test_groq_first_alias_never_checks_elevenlabs_credits(client, transcriber, account):
+    """Avoid an ElevenLabs balance lookup when the first Groq attempt succeeds.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        account: Mock ElevenLabs account and usage HTTP handler.
+    """
     r = post(client, data={"model": "whisper-then-scribe"})
     assert r.json()["model"] == "groq/whisper-a"
     assert account.requests == []
@@ -244,7 +406,17 @@ def test_groq_first_alias_never_checks_elevenlabs_credits(client, transcriber, a
 
 
 def test_month_before_handles_short_months():
+    """Clamp calendar arithmetic correctly when the previous month has fewer days."""
+
     def ts(*d):
+        """Create a UTC timestamp for calendar boundary assertions.
+
+        Args:
+            *d: Calendar components passed to datetime.
+
+        Returns:
+            The corresponding Unix time.
+        """
         return datetime(*d, tzinfo=UTC).timestamp()
 
     assert credits.month_before(ts(2027, 3, 31)) == ts(2027, 2, 28)
@@ -252,12 +424,27 @@ def test_month_before_handles_short_months():
 
 
 def test_usage_takes_the_larger_of_stats_and_character_count():
+    """Use the higher charge shown by product statistics or subscription data."""
+
     def answer(request):
+        """Return fixture usage totals for the requested ElevenLabs endpoint.
+
+        Args:
+            request: Outbound HTTP request intercepted by the test transport.
+
+        Returns:
+            A synthetic subscription or character statistics response.
+        """
         if request.url.path.endswith("subscription"):
             return httpx.Response(200, json={"character_limit": 1000, "character_count": 700})
         return httpx.Response(200, json={"usage": {"STT": [100.4]}})
 
     async def run():
+        """Run the credit reader against the mocked usage endpoints.
+
+        Returns:
+            The computed usage totals.
+        """
         async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as c:
             return await credits.elevenlabs_usage(c, "k", datetime(2026, 12, 15).timestamp())
 
@@ -267,12 +454,31 @@ def test_usage_takes_the_larger_of_stats_and_character_count():
 
 @pytest.mark.parametrize("stats", [{"usage": "nope"}, {}, {"usage": {"STT": ["x"]}}])
 def test_malformed_usage_is_a_failed_check(stats):
+    """Treat unrecognized provider usage payloads as failed credit checks.
+
+    Args:
+        stats: Simulated provider usage statistics.
+    """
+
     def answer(request):
+        """Return malformed usage data from the simulated provider.
+
+        Args:
+            request: Outbound HTTP request intercepted by the test transport.
+
+        Returns:
+            A synthetic HTTP response with invalid usage fields.
+        """
         if request.url.path.endswith("subscription"):
             return httpx.Response(200, json={"character_limit": 1000})
         return httpx.Response(200, json=stats)
 
     async def run():
+        """Read the mocked malformed provider usage response.
+
+        Raises:
+            CheckFailed: The invalid provider payload is refused.
+        """
         async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as c:
             await credits.elevenlabs_usage(c, "k", 0)
 
@@ -281,11 +487,13 @@ def test_malformed_usage_is_a_failed_check(stats):
 
 
 def test_estimate_rounds_up():
+    """Round estimated audio usage up to a whole provider credit."""
     assert credits.estimate(CreditPlan(66.7), 60) == 67
     assert credits.reserve_credits(ELEVEN_PLAN) == 60
 
 
 def test_long_single_speaker_segment_ends_at_a_sentence():
+    """Split long same-speaker transcription segments at a sentence boundary."""
     words = []
     t = 0.0
     for i in range(40):
@@ -301,6 +509,15 @@ def test_long_single_speaker_segment_ends_at_a_sentence():
 
 
 def catalog_with(providers, transcription):
+    """Build a catalog fixture with the supplied provider and audio model entries.
+
+    Args:
+        providers: Provider data and credit plans
+        transcription: Transcription model ID under test.
+
+    Returns:
+        A catalog mapping for parser validation tests.
+    """
     return {
         "providers": providers,
         "aliases": {"fast": [{"model": "groq/c", "tier": "free", "data": "no-train"}]},
@@ -312,6 +529,7 @@ SCRIBE = {"scribe": [{"model": "elevenlabs/s", "tier": "free"}]}
 
 
 def test_repo_scribe_alias_is_elevenlabs_only_with_a_plan():
+    """Check that the catalog's Scribe alias uses ElevenLabs and a credit plan."""
     from hailiq.catalog import load_catalog
 
     from .test_catalog import REPO_MODELS
@@ -323,6 +541,7 @@ def test_repo_scribe_alias_is_elevenlabs_only_with_a_plan():
 
 
 def test_elevenlabs_plan_parses():
+    """Load the transcription credit rate and reserve from the provider configuration."""
     catalog = parse_catalog(
         catalog_with(
             {"elevenlabs": {"data": "may-train", "credits_per_minute": 50, "reserve_minutes": 2}},
@@ -349,6 +568,12 @@ def test_elevenlabs_plan_parses():
     ],
 )
 def test_bad_credit_plans_are_refused(providers, message):
+    """Reject invalid provider credit plans during catalog parsing.
+
+    Args:
+        providers: Provider setup to validate.
+        message: Message submitted in this case.
+    """
     with pytest.raises(CatalogError, match=message):
         parse_catalog(catalog_with(providers, SCRIBE))
 
@@ -357,10 +582,22 @@ def test_bad_credit_plans_are_refused(providers, message):
 
 
 def test_litellm_sends_elevenlabs_fields_and_keeps_speakers(monkeypatch):
-    """The real LiteLLM path to ElevenLabs on a mock transport."""
+    """The real LiteLLM path to ElevenLabs on a mock transport.
+
+    Args:
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
     seen: dict = {}
 
     async def elevenlabs(self, request: httpx.Request) -> httpx.Response:
+        """Inspect the SDK's multipart parameters and return scripted speaker data.
+
+        Args:
+            request: Outbound HTTP request intercepted by the test transport.
+
+        Returns:
+            The synthetic provider transcription response.
+        """
         seen["url"] = str(request.url)
         body = await request.aread()
         seen["fields"] = dict(re.findall(rb'name="([^"]+)"\r\n\r\n([^\r]*)', body))
@@ -396,6 +633,17 @@ def test_litellm_sends_elevenlabs_fields_and_keeps_speakers(monkeypatch):
 
 @pytest.fixture
 def short_client(settings, registry, ledger, clock):
+    """Create a gateway client with a short transcription deadline.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+        clock: Controllable test clock.
+
+    Returns:
+        The in-process test client.
+    """
     from dataclasses import replace
 
     from fastapi.testclient import TestClient
@@ -410,7 +658,26 @@ def short_client(settings, registry, ledger, clock):
 
 
 def slow_reader(delay):
+    """Build a simulated credit reader that delays its response.
+
+    Args:
+        delay: Delay in seconds before returning credit usage.
+
+    Returns:
+        An async reader for a provider credit check.
+    """
+
     async def read(client, key, now):
+        """Delay the simulated provider usage read.
+
+        Args:
+            client: Mock HTTP client passed to the credit reader
+            key: Fixture provider credential
+            now: Test clock time passed to the reader.
+
+        Returns:
+            Fixture usage totals after the configured delay.
+        """
         await asyncio.sleep(delay)
         return credits.Usage(used=0, limit=10_000, resets=None)
 
@@ -420,6 +687,13 @@ def slow_reader(delay):
 def test_slow_credit_check_ends_at_the_deadline_without_uploading(
     short_client, transcriber, monkeypatch
 ):
+    """Cancel a slow credit check once the transcription deadline expires and skip upload.
+
+    Args:
+        short_client: Gateway client with a shortened transcription deadline.
+        transcriber: Stub transcription provider with an upload history.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
     monkeypatch.setitem(credits.READERS, "elevenlabs", slow_reader(5))
     r = post(short_client)
     assert r.status_code == 504
@@ -429,6 +703,13 @@ def test_slow_credit_check_ends_at_the_deadline_without_uploading(
 
 
 def test_check_that_leaves_no_time_releases_its_hold(short_client, transcriber, monkeypatch):
+    """Release the credit reservation if admission consumes the remaining upload time.
+
+    Args:
+        short_client: Gateway client with a shortened transcription deadline.
+        transcriber: Stub transcription provider with an upload history.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
     monkeypatch.setitem(credits.READERS, "elevenlabs", slow_reader(0.8))  # leaves < 1 s
     r = post(short_client)
     assert r.status_code == 504
@@ -437,15 +718,24 @@ def test_check_that_leaves_no_time_releases_its_hold(short_client, transcriber, 
 
 
 def test_upload_gets_only_the_time_left_after_the_check(client, transcriber, monkeypatch):
+    """Subtract the credit check time from the timeout sent to the provider.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
     monkeypatch.setitem(credits.READERS, "elevenlabs", slow_reader(0.3))
     assert post(client).status_code == 200
     assert transcriber.calls[0]["timeout"] <= 300 - 0.3
 
 
 def test_waiting_for_the_lock_times_out_with_nothing_held():
+    """Apply the credit admission deadline while waiting for another request's lock."""
     guard = credits.CreditGuard()
 
     async def run():
+        """Hold the credit guard lock while a competing admission hits its deadline."""
         await guard._lock.acquire()  # another upload's check is running
         with pytest.raises(TimeoutError):
             await guard.hold("elevenlabs", ELEVEN_PLAN, 60, "k", None, timeout_s=0.05)

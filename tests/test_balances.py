@@ -27,6 +27,7 @@ class Providers:
     """Answers OpenRouter's /credits and ElevenLabs' two usage calls."""
 
     def __init__(self):
+        """Initialize simulated provider balances and call history."""
         self.eleven = ElevenLabsAccount(limit=10_000, used=1_000)
         self.openrouter_status = 200
         self.openrouter_body: object = {"data": {"total_credits": 10.0, "total_usage": 2.5}}
@@ -34,6 +35,18 @@ class Providers:
         self.calls: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        """Record a balance request and return the fixture payload for that provider.
+
+        Args:
+            request: Outbound HTTP request intercepted by the test transport.
+
+        Returns:
+            A synthetic subscription, usage or credit response.
+
+        Raises:
+            Exception: The fixture is configured with an injected transport error.
+            AssertionError: The call targeted an unrecognized host or endpoint.
+        """
         self.calls.append(request)
         if self.error:
             raise self.error
@@ -47,20 +60,55 @@ class Providers:
         raise AssertionError(f"unexpected call to {request.url.host}")
 
     def hosts(self) -> list[str]:
+        """List the provider hosts queried by the balance reader.
+
+        Returns:
+            HTTP host names in request order.
+        """
         return [c.url.host for c in self.calls]
 
 
 @pytest.fixture
 def fake():
+    """Provide a balance transport stub for the provider APIs.
+
+    Returns:
+        The mock provider with request history.
+    """
     return Providers()
 
 
 def mock(fake):
+    """Construct an asynchronous HTTP client backed by the provider stub.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+
+    Returns:
+        An async client whose requests stay in the test process.
+    """
     return httpx.AsyncClient(transport=httpx.MockTransport(fake))
 
 
 def read(book, provider, fake, key="k-123"):
+    """Read a balance using the selected credential and mocked network client.
+
+    Args:
+        book: Balance cache under test
+        provider: Provider whose balance to query
+        fake: Stub provider with configurable responses and captured requests.
+        key: Fixture provider key.
+
+    Returns:
+        The provider balance result.
+    """
+
     async def go():
+        """Open a mocked async client and perform one balance read.
+
+        Returns:
+            The resulting provider balance.
+        """
         async with mock(fake) as client:
             return await book.read(provider, key, client)
 
@@ -71,6 +119,12 @@ def read(book, provider, fake, key="k-123"):
 
 
 def test_openrouter_reports_credits_left_in_dollars(fake, clock):
+    """Calculate remaining OpenRouter prepaid credit in dollars.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+    """
     b = read(BalanceBook(clock), "openrouter", fake, key="sk-or-abc")
     assert b.status == "ok" and b.unit == "USD"
     assert (b.remaining, b.total, b.used) == (7.5, 10.0, 2.5)
@@ -79,6 +133,12 @@ def test_openrouter_reports_credits_left_in_dollars(fake, clock):
 
 
 def test_openrouter_credit_grants_are_noted(fake, clock):
+    """Show available credit grants separately from OpenRouter's prepaid balance.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+    """
     fake.openrouter_body = {
         "data": {"total_credits": 5, "total_usage": 5, "grant_credits": 3, "grant_usage": 1}
     }
@@ -90,6 +150,15 @@ def test_openrouter_credit_grants_are_noted(fake, clock):
     "status, outcome", [(401, "auth_failed"), (403, "check_failed"), (500, "check_failed")]
 )
 def test_openrouter_refusals_carry_only_outcome_and_status(fake, clock, caplog, status, outcome):
+    """Return sanitized provider balance errors with just outcome and HTTP status.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        caplog: Pytest capture fixture for gateway and server log records.
+        status: HTTP status used for this case.
+        outcome: Expected outcome for this test case.
+    """
     fake.openrouter_status = status
     with caplog.at_level(logging.DEBUG):
         b = read(BalanceBook(clock), "openrouter", fake)
@@ -108,18 +177,37 @@ def test_openrouter_refusals_carry_only_outcome_and_status(fake, clock, caplog, 
     ],
 )
 def test_openrouter_odd_reply_is_a_failed_check(fake, clock, body):
+    """Reject an unexpected OpenRouter balance payload safely.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        body: Request or response payload under test.
+    """
     fake.openrouter_body = body
     b = read(BalanceBook(clock), "openrouter", fake)
     assert (b.status, b.http_status) == ("check_failed", 200)
 
 
 def test_unreachable_provider_is_a_failed_check(fake, clock):
+    """Translate a provider connection failure into an unavailable balance result.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+    """
     fake.error = httpx.ConnectError("boom")
     b = read(BalanceBook(clock), "elevenlabs", fake)
     assert (b.status, b.http_status) == ("check_failed", None)
 
 
 def test_elevenlabs_reports_plan_credits_and_reset(fake, clock):
+    """Combine ElevenLabs usage totals with the plan limit and renewal date.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+    """
     b = read(BalanceBook(clock), "elevenlabs", fake)
     assert b.status == "ok" and b.unit == "credits"
     assert (b.remaining, b.total, b.used) == (9_000, 10_000, 1_000)
@@ -129,6 +217,12 @@ def test_elevenlabs_reports_plan_credits_and_reset(fake, clock):
 
 
 def test_provider_without_a_balance_api_is_not_called(fake, clock):
+    """Report unavailable balance metadata for providers without a supported endpoint.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+    """
     b = read(BalanceBook(clock), "groq", fake)
     assert b.status == "not_reported" and fake.calls == []
 
@@ -137,6 +231,12 @@ def test_provider_without_a_balance_api_is_not_called(fake, clock):
 
 
 def test_a_reading_is_reused_until_it_is_stale(fake, clock):
+    """Reuse a successful balance reading up to its configured TTL.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+    """
     book = BalanceBook(clock, cache_seconds=300)
     read(book, "openrouter", fake)
     clock.now += 299
@@ -148,6 +248,12 @@ def test_a_reading_is_reused_until_it_is_stale(fake, clock):
 
 
 def test_a_failed_check_is_retried_sooner(fake, clock):
+    """Retry a cached error on the shorter failure TTL.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+    """
     book = BalanceBook(clock, cache_seconds=300, retry_seconds=60)
     fake.openrouter_status = 500
     read(book, "openrouter", fake)
@@ -161,6 +267,12 @@ def test_a_failed_check_is_retried_sooner(fake, clock):
 
 
 def test_forget_drops_one_provider_or_all(fake, clock):
+    """Invalidate a selected provider or the entire balance cache.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+    """
     book = BalanceBook(clock)
     read(book, "openrouter", fake)
     read(book, "elevenlabs", fake)
@@ -175,12 +287,28 @@ def test_forget_drops_one_provider_or_all(fake, clock):
 
 @pytest.mark.parametrize("which", ["openrouter", None])
 def test_a_check_forgotten_while_it_runs_is_not_cached(fake, clock, monkeypatch, which):
-    """A key replaced (or "Check again now") while a check waits on the provider: the old
-    reading answers its own caller but must not be served afterwards."""
+    """Keep a reading invalidated mid-flight out of the balance cache.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+        which: Provider to invalidate, or None to invalidate every provider.
+    """
     book = BalanceBook(clock)
     real = balances.READERS["openrouter"]
 
     async def slow_reader(client, key, now):
+        """Invalidate the cache while a provider read is still active.
+
+        Args:
+            client: HTTP client used for the operation.
+            key: Provider credential for the request.
+            now: Current Unix time in seconds.
+
+        Returns:
+            The underlying provider's fixture reading.
+        """
         got = await real(client, key, now)
         book.forget(which)  # lands while the old check is still in flight
         return got
@@ -195,9 +323,20 @@ def test_a_check_forgotten_while_it_runs_is_not_cached(fake, clock, monkeypatch,
 
 
 def test_page_loads_at_once_make_one_call(fake, clock):
+    """Deduplicate concurrent reads for the same provider credential.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+    """
     book = BalanceBook(clock)
 
     async def go():
+        """Start concurrent reads and exercise the balance cache's provider lock.
+
+        Returns:
+            The readings returned to both pending callers.
+        """
         async with mock(fake) as client:
             return await asyncio.gather(*(book.read("openrouter", "k", client) for _ in range(5)))
 
@@ -210,6 +349,18 @@ def test_page_loads_at_once_make_one_call(fake, clock):
 
 @pytest.fixture
 def app(settings, registry, ledger, clock, fake):
+    """Build the fixture gateway with a controllable clock and balance transport.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+        clock: Controllable test clock.
+        fake: Stub provider with configurable responses and captured requests.
+
+    Returns:
+        The FastAPI application used by the balance endpoint tests.
+    """
     settings.hailiq_admin_key = SecretStr(ADMIN_KEY)
     app = create_app(settings, registry, CATALOG, ledger)
     app.state.admin_sessions = admin.Sessions(clock=clock)
@@ -221,11 +372,27 @@ def app(settings, registry, ledger, clock, fake):
 
 @pytest.fixture
 def api(app):
+    """Create an HTTP client for the admin balance API.
+
+    Args:
+        app: FastAPI application under test.
+
+    Returns:
+        The client used for balance requests.
+    """
     return TestClient(app)
 
 
 @pytest.fixture
 def dash(app):
+    """Sign into the admin dashboard used by balance tests.
+
+    Args:
+        app: FastAPI application under test.
+
+    Returns:
+        The authenticated dashboard client.
+    """
     client = TestClient(app, follow_redirects=False)
     r = client.post("/admin/login", content=f"admin_key={ADMIN_KEY}", headers=SAME)
     assert r.status_code == 303
@@ -233,15 +400,38 @@ def dash(app):
 
 
 def charged(model, cost, **kw):
-    """A logged request whose one attempt carries its cost, as the router writes it."""
+    """Construct a logged request with its cost assigned to the charged model attempt.
+
+    Args:
+        model: Model that incurred the charge
+        cost: Cost of the attempt in dollars.
+        **kw: Keyword arguments supplied by the operation under test.
+
+    Returns:
+        The request record to insert in the test ledger.
+    """
     return rec(model=model, cost=cost, attempts=[Attempt(model, "ok", 200, 5, cost)], **kw)
 
 
 def by_provider(body):
+    """Index balance response rows by provider.
+
+    Args:
+        body: Decoded balances endpoint response.
+
+    Returns:
+        Balance objects keyed by provider ID.
+    """
     return {row["provider"]: row for row in body["data"]}
 
 
 def test_balances_endpoint_needs_the_admin_key(api, fake):
+    """Require an admin key for the JSON balance endpoint.
+
+    Args:
+        api: In-process client for the balance API.
+        fake: Stub provider with configurable responses and captured requests.
+    """
     assert api.get("/balances").status_code == 401
     r = api.get("/balances", headers=auth(GOOD_KEY))
     assert r.status_code == 403 and r.json()["error"]["code"] == "admin_key_required"
@@ -249,6 +439,13 @@ def test_balances_endpoint_needs_the_admin_key(api, fake):
 
 
 def test_balances_endpoint_lists_every_provider_with_a_key(api, ledger, fake):
+    """List balances or safe availability statuses for configured provider keys.
+
+    Args:
+        api: In-process client for the balance API.
+        ledger: Isolated SQLite ledger used for the test records.
+        fake: Stub provider with configurable responses and captured requests.
+    """
     asyncio.run(ledger.record(charged("openai/paid-x", 0.25)))
     asyncio.run(ledger.record(charged("openai/paid-y", 0.5)))
     asyncio.run(ledger.record(charged("groq/fast-a", 0.0)))
@@ -280,17 +477,34 @@ def test_balances_endpoint_lists_every_provider_with_a_key(api, ledger, fake):
 
 
 def test_credits_held_by_uploads_count_against_audio_minutes(api, app):
+    """Reduce the reported transcription minutes by credits held for active uploads.
+
+    Args:
+        api: In-process client for the balance API.
+        app: FastAPI application under test.
+    """
     app.state.gateway.credits.held["elevenlabs"] = 600
     rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
     assert rows["elevenlabs"]["audio_minutes_left"] == 139
 
 
 def test_balances_page_needs_a_session(app):
+    """Require a dashboard session for the rendered balances page.
+
+    Args:
+        app: FastAPI application under test.
+    """
     r = TestClient(app, follow_redirects=False).get("/admin/balances")
     assert r.status_code == 303 and r.headers["location"] == "/admin/login"
 
 
 def test_balances_page_shows_readings(dash, fake):
+    """Render provider balance values and their availability states.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        fake: Stub provider with configurable responses and captured requests.
+    """
     fake.openrouter_status = 403
     r = dash.get("/admin/balances")
     assert r.status_code == 200
@@ -305,6 +519,12 @@ def test_balances_page_shows_readings(dash, fake):
 
 
 def test_check_again_forgets_cached_readings(dash, fake):
+    """Invalidate cached balances when an admin requests a refresh.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        fake: Stub provider with configurable responses and captured requests.
+    """
     dash.get("/admin/balances")
     before = len(fake.calls)
     dash.get("/admin/balances")
@@ -317,6 +537,13 @@ def test_check_again_forgets_cached_readings(dash, fake):
 
 
 def test_check_again_needs_the_csrf_token(dash, app, fake):
+    """Require CSRF validation before refreshing cached balances.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        app: FastAPI application under test.
+        fake: Stub provider with configurable responses and captured requests.
+    """
     dash.get("/admin/balances")
     r = dash.post("/admin/balances/refresh", content="csrf=wrong", headers=SAME)
     assert r.status_code == 403
@@ -324,10 +551,27 @@ def test_check_again_needs_the_csrf_token(dash, app, fake):
 
 
 def test_replacing_a_key_forgets_its_balance(dash, app, fake, monkeypatch):
+    """Drop the balance associated with a provider key after rotation.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        app: FastAPI application under test.
+        fake: Stub provider with configurable responses and captured requests.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
     dash.get("/admin/balances")
     assert "openrouter" in app.state.balances._cached
 
     async def accept(*args, **kwargs):
+        """Accept the test key so the credential rotation can reach persistence.
+
+        Args:
+            *args: Positional arguments forwarded by the test double.
+            **kwargs: Keyword arguments supplied by the operation under test.
+
+        Returns:
+            A successful synthetic credential check.
+        """
         from hailiq.keycheck import KeyCheck
 
         return KeyCheck(True, "accepted", "HTTP 200")
@@ -346,6 +590,7 @@ def test_replacing_a_key_forgets_its_balance(dash, app, fake, monkeypatch):
 
 
 def test_every_reader_is_for_a_known_provider():
+    """Check that every configured balance reader belongs to a supported provider."""
     from hailiq.config import PROVIDER_KEY_FIELDS
 
     assert set(balances.READERS) <= set(PROVIDER_KEY_FIELDS)
@@ -355,6 +600,11 @@ def test_every_reader_is_for_a_known_provider():
 
 
 def test_logs_from_before_attempt_costs_are_migrated(tmp_path):
+    """Read historical ledger data after adding per-attempt cost support.
+
+    Args:
+        tmp_path: Temporary test directory.
+    """
     import sqlite3
 
     from hailiq.db import Ledger
@@ -387,6 +637,13 @@ def test_logs_from_before_attempt_costs_are_migrated(tmp_path):
 
 
 def test_untraced_spend_is_reported_beside_the_providers(api, dash, ledger):
+    """Report historical charges that cannot be attributed to an individual provider.
+
+    Args:
+        api: In-process client for the balance API.
+        dash: Signed-in admin dashboard client.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     import sqlite3
 
     asyncio.run(ledger.record(rec(model="openai/paid-x", cost=0.25)))
@@ -396,3 +653,94 @@ def test_untraced_spend_is_reported_beside_the_providers(api, dash, ledger):
     assert by_provider(body)["openai"]["month_spend_usd"] == 0
     assert body["untraced_spend_usd"] == 0.25
     assert "Plus $0.2500 this month logged before" in dash.get("/admin/balances").text
+
+
+def test_queued_old_key_cannot_cache_a_balance_after_rotation(fake, clock, monkeypatch):
+    """A read queued with the previous key cannot satisfy later reads with the new key.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+    import asyncio
+
+    book = BalanceBook(clock)
+    original = balances.READERS["openrouter"]
+
+    async def go():
+        """Queue two reads before rotation and two afterwards."""
+        reading = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def reader(client, key, now):
+            """Hold the provider lock for the first key until rotation has happened.
+
+            Args:
+                client: HTTP client used for the operation.
+                key: Provider credential for the request.
+                now: Current Unix time in seconds.
+
+            Returns:
+                The mock provider balance read for the requested key.
+            """
+            if key == "old" and not reading.is_set():
+                reading.set()
+                await resume.wait()
+            return await original(client, key, now)
+
+        monkeypatch.setitem(balances.READERS, "openrouter", reader)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fake)) as client:
+            first = asyncio.create_task(book.read("openrouter", "old", client))
+            await reading.wait()
+            queued = asyncio.create_task(book.read("openrouter", "old", client))
+            await asyncio.sleep(0)
+            book.forget("openrouter")
+            resume.set()
+            await asyncio.gather(first, queued)
+            await book.read("openrouter", "new", client)
+            await book.read("openrouter", "new", client)
+
+    asyncio.run(go())
+    assert [c.headers["authorization"] for c in fake.calls] == [
+        "Bearer old",
+        "Bearer old",
+        "Bearer new",
+    ]
+
+
+def test_reload_clears_rotated_provider_balance_and_cooldowns(dash, app, fake, settings):
+    """A manual credential rotation invalidates only the affected provider's state.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        app: FastAPI application under test.
+        fake: Stub provider with configurable responses and captured requests.
+        settings: Isolated gateway settings and temporary data paths.
+    """
+    import json
+
+    from hailiq.cooldown import model_key, provider_key
+
+    assert dash.get("/admin/balances").status_code == 200
+    gw = app.state.gateway
+    keys = [provider_key("openrouter"), model_key("openrouter/test"), provider_key("groq")]
+    for key in keys:
+        gw.cooldowns.block(key, 60)
+    settings.models_file.write_text(
+        "aliases:\n  fast:\n    - {model: groq/test, tier: free, data: no-train}\n"
+    )
+    settings.apps_file.write_text("apps: {}\n")
+    store = json.loads(settings.keys_file.read_text())
+    store["keys"]["openrouter"]["key"] = "fixture-rotated-balance-key"
+    settings.keys_file.write_text(json.dumps(store))
+
+    assert app.state.reload()
+    assert "openrouter" not in app.state.balances._cached
+    assert "elevenlabs" in app.state.balances._cached
+    assert [gw.cooldowns.blocked(key) for key in keys] == [False, False, True]
+    assert dash.get("/admin/balances").status_code == 200
+    assert any(
+        call.headers.get("authorization") == "Bearer fixture-rotated-balance-key"
+        for call in fake.calls
+    )

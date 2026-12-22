@@ -27,16 +27,48 @@ ASK = [{"role": "user", "content": "Add a tile for pay by month."}]
 
 
 def body(**extra):
+    """Create a tool-enabled chat request for the shared fixture tool.
+
+    Args:
+        **extra: Additional values supplied to the fixture payload.
+
+    Returns:
+        The OpenAI chat request payload.
+    """
     return {"model": "tools", "privacy": "open", "messages": ASK, "tools": TOOLS} | extra
 
 
 @pytest.fixture
 def reply_with(monkeypatch):
-    """Make the provider return a given object; record what it was sent."""
+    """Install a provider factory that returns a chosen reply and records its input.
+
+    Args:
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+
+    Returns:
+        A function for configuring the response and accessing its recorded calls.
+    """
     sent: list[dict] = []
 
     def use(reply):
+        """Configure the stub to return the chosen chat or streaming reply.
+
+        Args:
+            reply: Provider object or stream to return.
+
+        Returns:
+            A list to which incoming provider arguments are appended.
+        """
+
         async def acompletion(**kwargs):
+            """Capture the provider options and return the configured reply.
+
+            Args:
+                **kwargs: Keyword arguments supplied by the operation under test.
+
+            Returns:
+                The scripted chat or SSE response.
+            """
             sent.append(kwargs)
             return reply
 
@@ -47,6 +79,11 @@ def reply_with(monkeypatch):
 
 
 def tool_reply():
+    """Create a synthetic assistant response with a function call.
+
+    Returns:
+        A LiteLLM chat response containing the fixture tool call.
+    """
     return litellm.ModelResponse(
         model=GEMINI_TOOLS.model,
         choices=[
@@ -61,9 +98,14 @@ def tool_reply():
 
 
 class Stream:
-    """An async iterator of real LiteLLM stream chunks."""
+    """Present scripted tool-call deltas through a LiteLLM-like async iterator."""
 
     def __init__(self, deltas):
+        """Initialize the list of scripted model deltas.
+
+        Args:
+            deltas: Tool-call fragments to send in order.
+        """
         self.chunks = [
             litellm.ModelResponseStream(
                 id="chunk", model=GEMINI_TOOLS.model, choices=[{"index": 0, **d}]
@@ -72,9 +114,22 @@ class Stream:
         ]
 
     def __aiter__(self):
+        """Expose the scripted provider object as an asynchronous iterator.
+
+        Returns:
+            The iterator itself.
+        """
         return self
 
     async def __anext__(self):
+        """Send the next scripted provider stream chunk.
+
+        Returns:
+            The next OpenAI-shaped chunk.
+
+        Raises:
+            StopAsyncIteration: The scripted chunks are exhausted.
+        """
         if not self.chunks:
             raise StopAsyncIteration
         return self.chunks.pop(0)
@@ -101,6 +156,12 @@ STREAM_DELTAS = [
 
 
 def test_reply_keeps_tool_calls_and_finish_reason(client, reply_with):
+    """Preserve normalized tool calls and the tool completion finish reason in the reply.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        reply_with: Fixture for setting a scripted completion or stream.
+    """
     reply_with(tool_reply())
     r = client.post("/v1/chat/completions", json=body(), headers=auth())
     assert r.status_code == 200
@@ -111,6 +172,12 @@ def test_reply_keeps_tool_calls_and_finish_reason(client, reply_with):
 
 
 def test_openai_sdk_reads_the_tool_call(client, reply_with):
+    """Read a gateway function-tool call with the official OpenAI SDK.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        reply_with: Fixture for setting a scripted completion or stream.
+    """
     from openai import OpenAI
 
     reply_with(tool_reply())
@@ -125,6 +192,12 @@ def test_openai_sdk_reads_the_tool_call(client, reply_with):
 
 
 def test_stream_passes_tool_call_deltas_chunk_by_chunk(client, reply_with):
+    """Preserve function-call deltas across individual stream chunks.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        reply_with: Fixture for setting a scripted completion or stream.
+    """
     reply_with(Stream(STREAM_DELTAS))
     r = client.post("/v1/chat/completions", json=body(stream=True), headers=auth())
     assert r.status_code == 200
@@ -143,6 +216,12 @@ def test_stream_passes_tool_call_deltas_chunk_by_chunk(client, reply_with):
 
 
 def test_openai_sdk_streaming_rebuilds_the_tool_call(client, reply_with):
+    """Reassemble a streamed function name and arguments using OpenAI SDK chunks.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        reply_with: Fixture for setting a scripted completion or stream.
+    """
     from openai import OpenAI
 
     reply_with(Stream(STREAM_DELTAS))
@@ -160,6 +239,12 @@ def test_openai_sdk_streaming_rebuilds_the_tool_call(client, reply_with):
 
 
 def test_tool_results_reach_the_provider_unchanged(client, reply_with):
+    """Forward the prior assistant tool call and tool result without rewriting them.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        reply_with: Fixture for setting a scripted completion or stream.
+    """
     conversation = [
         *ASK,
         {"role": "assistant", "content": None, "tool_calls": [CALL]},

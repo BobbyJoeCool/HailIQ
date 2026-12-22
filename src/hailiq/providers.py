@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +14,20 @@ from .catalog import ModelEntry
 log = logging.getLogger(__name__)
 litellm.telemetry = False
 litellm.suppress_debug_info = True
+
+# These failures indicate the provider refused the request up front. A timed-out or
+# interrupted request may already have incurred a charge.
+REFUSED_BEFORE_WORK = frozenset(
+    {
+        "rate_limited",
+        "auth_failed",
+        "not_permitted",
+        "not_found",
+        "bad_request",
+        "context_too_long",
+        "content_policy",
+    }
+)
 
 
 def quiet_libraries() -> None:
@@ -29,6 +44,19 @@ quiet_libraries()
 
 @dataclass(frozen=True)
 class Failure:
+    """Describe a provider failure's normalized status, fallback policy and safe diagnostics.
+
+    Attributes:
+        outcome: Internal attempt result used by routing and reporting.
+        retryable: Whether the router can try another provider model.
+        cooldown: Model or provider scope for cooldown, when applicable.
+        status: Client-facing HTTP status associated with the classification.
+        code: Machine-readable gateway error code.
+        message: Safe explanation returned to the calling app.
+        http_status: Original provider HTTP status, if known.
+        reason: Redacted and shortened provider diagnostic.
+    """
+
     outcome: str  # short label for logs and the attempts table
     retryable: bool  # try the next model?
     cooldown: str | None  # "model", "provider" or None
@@ -40,11 +68,14 @@ class Failure:
 
 
 def classify(exc: Exception, entry: ModelEntry) -> Failure:
-    """Decide what a provider error means: fall back (and cool down), or return it to the app.
+    """Classify an upstream exception into a gateway outcome and cooldown policy.
 
-    `reason` is the provider's own text, redacted and shortened. It goes back only to the app
-    that sent the request (for its 400s) and into hailiq-check-models output, which sends only
-    fixed probe prompts. Gateway logs use the outcome and HTTP status, never the reason.
+    Args:
+        exc: Exception raised during a provider call
+        entry: Catalog model involved in the failure.
+
+    Returns:
+        A safe provider failure description for routing and probe reporting.
     """
     who = entry.provider
     http = getattr(exc, "status_code", None)
@@ -52,9 +83,27 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
     reason = short(exc)
 
     def fail(outcome, retryable, cooldown, status, code, message):
+        """Build a normalized failure with the observed HTTP status and sanitized reason.
+
+        Args:
+            outcome: Internal attempt outcome
+            retryable: Whether routing may fall back
+            cooldown: Optional model or provider cooldown scope
+            status: HTTP status to use for this classification
+            code: Machine-readable client code
+            message: Safe gateway-authored explanation.
+
+        Returns:
+            The fully classified failure.
+        """
         return Failure(outcome, retryable, cooldown, status, code, message, http, reason)
 
     def bad_request():
+        """Classify a provider rejection that should end fallback.
+
+        Returns:
+            The normalized invalid-request failure.
+        """
         return fail(
             "bad_request",
             False,
@@ -160,6 +209,22 @@ async def complete(
     timeout_s: float,
     stream: bool = False,
 ) -> Any:
+    """Send one chat completion to LiteLLM with provider retries disabled.
+
+    Args:
+        entry: Model selected for the attempt
+        messages: OpenAI-compatible conversation
+        params: Validated completion options
+        api_key: Credential for this attempt
+        timeout_s: Provider timeout in seconds
+        stream: Whether to request an SSE-compatible provider stream.
+
+    Returns:
+        A completion object or an asynchronous provider stream.
+
+    Raises:
+        Exception: LiteLLM propagates a provider or transport failure.
+    """
     kwargs: dict[str, Any] = {
         "model": entry.model,
         "messages": messages,
@@ -175,15 +240,30 @@ async def complete(
 
 
 def reported_cost(usage: dict[str, Any] | None) -> float | None:
-    """The charge the provider itself reported (OpenRouter does), if any."""
+    """Read the provider's actual charge from the usage object.
+
+    Args:
+        usage: Normalized provider usage fields.
+
+    Returns:
+        A finite non-negative dollar amount, or None if unavailable.
+    """
     cost = (usage or {}).get("cost")
-    return float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) else None
+    if isinstance(cost, int | float) and not isinstance(cost, bool) and 0 <= cost < math.inf:
+        return float(cost)
+    return None
 
 
 def cost_usd(entry: ModelEntry, usage: dict[str, Any] | None) -> float | None:
-    """Cost of one call, or None if it can't be worked out (the caller then books its
-    reservation instead). A free model costs nothing unless the provider says it charged:
-    that means the key is on a billed account, so it is logged and counted against the cap."""
+    """Calculate the actual charge or infer it from complete token usage.
+
+    Args:
+        entry: Model and billing tier for the attempt
+        usage: Reported charge or token usage.
+
+    Returns:
+        Cost in dollars, or None when the router must book the reservation.
+    """
     reported = reported_cost(usage)
     if entry.tier == "free":
         if reported:
@@ -197,15 +277,17 @@ def cost_usd(entry: ModelEntry, usage: dict[str, Any] | None) -> float | None:
         return 0.0
     if reported is not None:
         return reported
-    if not usage:
+    counts = (usage or {}).get("prompt_tokens"), (usage or {}).get("completion_tokens")
+    if any(type(tokens) is not int or tokens < 0 for tokens in counts):
         return None
     try:
         prompt, completion = litellm.cost_per_token(
             model=entry.model,
-            prompt_tokens=int(usage.get("prompt_tokens") or 0),
-            completion_tokens=int(usage.get("completion_tokens") or 0),
+            prompt_tokens=counts[0],
+            completion_tokens=counts[1],
         )
-        return float(prompt + completion)
+        total = float(prompt + completion)
+        return total if 0 <= total < math.inf else None
     except Exception:  # noqa: BLE001 - unknown price must not break the reply
         log.error("No price known for paid model %s: booking its reservation", entry.model)
         return None
@@ -215,6 +297,14 @@ ESTIMATE_MARGIN = 1.1  # prices can round; reserve a little more
 
 
 def output_limit(params: dict[str, Any]) -> int | None:
+    """Find the requested completion token limit.
+
+    Args:
+        params: Validated completion options.
+
+    Returns:
+        The first positive supported output limit, or None.
+    """
     for key in ("max_completion_tokens", "max_tokens"):
         value = params.get(key)
         if isinstance(value, int) and value > 0:
@@ -223,8 +313,19 @@ def output_limit(params: dict[str, Any]) -> int | None:
 
 
 def estimate_max_cost(entry: ModelEntry, messages: list[dict[str, Any]], params: dict) -> float:
-    """The most a paid call can cost: input as counted (or over-counted), plus the output limit,
-    times n. Raises ValueError when the price or a bound is unknown: then the call is refused."""
+    """Bound a paid attempt's input and requested output cost with a pricing margin.
+
+    Args:
+        entry: Paid catalog model to price
+        messages: OpenAI conversation used to bound prompt size
+        params: Output limit, tool definitions and choice count.
+
+    Returns:
+        Estimated maximum charge in dollars.
+
+    Raises:
+        ValueError: Model pricing or a finite output bound is unavailable.
+    """
     # One token per UTF-8 byte: byte-level tokenizers never produce more tokens than bytes,
     # so this over-counts. No tokenizer download, no network.
     text = json.dumps([messages, params.get("tools")], default=str, ensure_ascii=False)
@@ -239,7 +340,10 @@ def estimate_max_cost(entry: ModelEntry, messages: list[dict[str, Any]], params:
         )
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"no price known for {entry.model}") from exc
-    return float(prompt + completion) * ESTIMATE_MARGIN
+    amount = float(prompt + completion) * ESTIMATE_MARGIN
+    if not math.isfinite(amount) or amount < 0:
+        raise ValueError("invalid paid price")
+    return amount
 
 
 _DROP_IF_NONE = (
@@ -254,7 +358,15 @@ _DROP_IF_NONE = (
 
 
 def clean(data: dict[str, Any], model: str) -> dict[str, Any]:
-    """Strip provider-specific extras so every reply has the same OpenAI shape."""
+    """Normalize the provider response in place and remove implementation-specific fields.
+
+    Args:
+        data: Provider response or SSE chunk to mutate
+        model: Actual gateway model ID used for the request.
+
+    Returns:
+        The cleaned OpenAI-shaped dictionary.
+    """
     data.pop("provider", None)
     data.pop("provider_specific_fields", None)
     data.pop("time_info", None)  # Cerebras timing data; reasoning_content is kept on purpose
@@ -280,10 +392,26 @@ _KEYLIKE = re.compile(
 
 
 def redact(text: str) -> str:
+    """Remove strings that look like provider keys from diagnostic text.
+
+    Args:
+        text: Untrusted diagnostic text to sanitize.
+
+    Returns:
+        A safe diagnostic string with matched credentials masked.
+    """
     return _KEYLIKE.sub("[redacted]", text)
 
 
 def short(exc: Exception, limit: int = 200) -> str:
-    """The provider's own message, one line, keys redacted, for logs and probe reports."""
+    """Make a short, single-line version of a provider error with secret-shaped text redacted.
+
+    Args:
+        exc: Exception to summarize
+        limit: Maximum permitted characters in the summary.
+
+    Returns:
+        A truncated diagnostic string.
+    """
     text = redact(" ".join(str(getattr(exc, "message", None) or exc).split()))
     return text if len(text) <= limit else text[:limit] + "…"

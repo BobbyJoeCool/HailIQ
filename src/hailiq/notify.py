@@ -22,7 +22,18 @@ def notify(
     urgent: bool = False,
     client: httpx.Client | None = None,
 ) -> bool:
-    """Post to ntfy. Returns True if it was delivered; never raises."""
+    """Print a status notice and optionally deliver it over HTTP to the configured ntfy topic.
+
+    Args:
+        settings: Notification URL and optional topic credential
+        title: Short notification title
+        message: Safe message body
+        urgent: Whether to send with high priority
+        client: Optional HTTP client to use and close for this notification.
+
+    Returns:
+        Whether ntfy accepted the notification.
+    """
     print(f"{title}\n{message}")
     url = (settings.hailiq_ntfy_url or "").strip()
     if not url:
