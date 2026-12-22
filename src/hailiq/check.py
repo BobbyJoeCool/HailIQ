@@ -10,14 +10,21 @@ import argparse
 import asyncio
 import io
 import json
+import sqlite3
 import sys
 import time
+import uuid
 import wave
+from dataclasses import dataclass
 from typing import Any
 
+import anyio
+
 from . import providers, transcribe
-from .catalog import ModelEntry, load_catalog
-from .config import get_settings
+from .billing import route_key
+from .catalog import Catalog, ModelEntry, load_catalog
+from .config import Settings, get_settings
+from .db import Attempt, Ledger, RequestRecord
 from .keystore import KeyStoreError
 
 PROBE = [{"role": "user", "content": "Reply with the single word OK."}]
@@ -39,7 +46,15 @@ TOOL_PARAMS = {"tools": [TOOL], "tool_choice": "required", "max_tokens": 1000}
 
 
 def silent_wav(seconds: float = 1.0, rate: int = 16000) -> bytes:
-    """A tiny mono 16-bit WAV of silence: a free probe that sends no real audio."""
+    """Build a mono 16-bit WAV containing silence for an audio probe.
+
+    Args:
+        seconds: Duration of silence in seconds
+        rate: Sample rate in hertz.
+
+    Returns:
+        WAV bytes produced in memory.
+    """
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
@@ -50,7 +65,14 @@ def silent_wav(seconds: float = 1.0, rate: int = 16000) -> bytes:
 
 
 def judge_tool_reply(reply: Any) -> str:
-    """'ok' if the reply calls get_weather with JSON arguments that name a city, else why not."""
+    """Check whether the response invokes the test weather tool with a city argument.
+
+    Args:
+        reply: Provider chat completion from the tool probe.
+
+    Returns:
+        The label ok or a message explaining the failed tool check.
+    """
     try:
         calls = reply.choices[0].message.tool_calls
     except (AttributeError, IndexError):
@@ -69,27 +91,154 @@ def judge_tool_reply(reply: Any) -> str:
     return "ok"
 
 
-async def _check(entry: ModelEntry, settings, timeout_s: float, tools: bool = False):
-    key = settings.key_for(entry.provider)
-    if not key:
-        return "no key set", 0
+@dataclass(frozen=True)
+class ProbeResult:
+    """A probe's display text, latency and typed outcome for report decisions.
+
+    Attributes:
+        text: Display text describing the result.
+        ms: Probe duration in milliseconds.
+        outcome: Typed outcome used by discovery and retirement reporting.
+    """
+
+    text: str
+    ms: int = 0
+    outcome: str = "ok"
+
+
+async def _check(
+    entry: ModelEntry,
+    settings: Settings,
+    timeout_s: float,
+    tools: bool = False,
+    *,
+    catalog: Catalog,
+    ledger: Ledger | None = None,
+) -> ProbeResult:
+    """Probe a configured model only after checking its credential's billing policy.
+
+    Args:
+        entry: Candidate model to test.
+        settings: Active provider key store.
+        timeout_s: Provider timeout in seconds.
+        tools: Require the chat reply to call the test tool.
+        catalog: Catalog containing the model's credential profile.
+        ledger: Budget ledger required for an explicitly enabled paid probe.
+
+    Returns:
+        The classification, display text and elapsed provider time.
+    """
+    key, refusal = route_key(entry, settings, catalog)
+    if key is None:
+        text = "no key set" if refusal == "no_key" else "free billing verification required"
+        return ProbeResult(text, outcome=refusal)
     messages, params = (TOOL_PROBE, TOOL_PARAMS) if tools else (PROBE, {"max_tokens": 200})
+    reservation = None
+    charge = 0.0
+    if entry.tier == "paid":
+        if ledger is None:
+            return ProbeResult("paid probe requires the spend ledger", outcome="cap_reached")
+        params = {**params, "max_tokens": min(params["max_tokens"], catalog.paid_max_output_tokens)}
+        try:
+            charge = providers.estimate_max_cost(entry, messages, params)
+        except ValueError:
+            return ProbeResult("paid probe price unavailable", outcome="no_price")
+        reservation = uuid.uuid4().hex
+        try:
+            admitted = await ledger.reserve_paid(reservation, charge, catalog.monthly_paid_cap_usd)
+        except sqlite3.Error:
+            admitted = False
+        if not admitted:
+            return ProbeResult("no paid budget available for this probe", outcome="cap_reached")
+
     t0 = time.monotonic()
+    outcome, status = "client_disconnected", None
     try:
         if entry.kind == "transcription":
             audio = transcribe.Audio("probe.wav", silent_wav(), "verbose_json")
             await transcribe.call(entry, audio, key, timeout_s)
-            return "ok", int((time.monotonic() - t0) * 1000)
-        reply = await providers.complete(entry, messages, params, key, timeout_s)
-    except Exception as exc:  # noqa: BLE001
+        else:
+            reply = await providers.complete(entry, messages, params, key, timeout_s)
+            if reservation:
+                actual = providers.cost_usd(entry, reply.model_dump().get("usage"))
+                if actual is not None:
+                    charge = actual
+        outcome, status = "ok", 200
+    except Exception as exc:  # noqa: BLE001 - report a typed, sanitized probe failure
         failure = providers.classify(exc, entry)
-        return f"FAIL {failure.outcome}: {failure.reason}", int((time.monotonic() - t0) * 1000)
+        outcome, status = failure.outcome, failure.http_status
+        if outcome in providers.REFUSED_BEFORE_WORK:
+            charge = 0.0
+        return ProbeResult(
+            f"FAIL {failure.outcome}: {failure.reason}",
+            int((time.monotonic() - t0) * 1000),
+            outcome,
+        )
+    finally:
+        if reservation:
+            probe_ms = int((time.monotonic() - t0) * 1000)
+            with anyio.CancelScope(shield=True):
+                await _settle_probe(ledger, entry, reservation, charge, outcome, status, probe_ms)
+
     ms = int((time.monotonic() - t0) * 1000)
-    return (judge_tool_reply(reply) if tools else "ok"), ms
+    result = judge_tool_reply(reply) if tools and entry.kind == "chat" else "ok"
+    return ProbeResult(result, ms, "ok" if result == "ok" else "tool_failed")
+
+
+async def _settle_probe(
+    ledger: Ledger,
+    entry: ModelEntry,
+    reservation: str,
+    charge: float,
+    outcome: str,
+    status: int | None,
+    ms: int,
+) -> None:
+    """Record one paid CLI probe and settle its durable reservation.
+
+    Args:
+        ledger: Active spend ledger.
+        entry: Probed model.
+        reservation: Durable dispatch identity.
+        charge: Actual or conservatively estimated cost.
+        outcome: Provider attempt outcome.
+        status: Provider HTTP status if known.
+        ms: Elapsed time in milliseconds.
+    """
+    try:
+        await ledger.record(
+            RequestRecord(
+                app="hailiq-check-models",
+                endpoint=entry.kind,
+                alias=None,
+                mode="paid",
+                privacy="open",
+                status="ok" if outcome == "ok" else "error",
+                model_used=entry.model if outcome == "ok" else None,
+                latency_ms=ms,
+                error=None if outcome == "ok" else outcome,
+                cost_usd=charge,
+                attempts=[Attempt(entry.model, outcome, status, ms, charge, reservation)],
+                billing_id=reservation,
+            )
+        )
+    except sqlite3.Error:
+        print("Could not settle the probe; its reservation remains in the ledger.", file=sys.stderr)
 
 
 def tag_advice(entries: list[ModelEntry], results: list[str]) -> list[str]:
-    """Lines saying which `tools: true` tags to add or remove in models.yaml."""
+    """Compare observed tool-call results with the catalog's tools tags.
+
+    Args:
+        entries: Catalog models that were checked
+        results: Probe result text in the same order as entries.
+
+    Returns:
+        Advice lines describing tags to add or remove.
+
+    Raises:
+        ValueError: The entry and result lists have different lengths.
+    """
     passed = [e.model for e, r in zip(entries, results, strict=True) if r == "ok"]
     add = [e.model for e, r in zip(entries, results, strict=True) if r == "ok" and not e.tools]
     remove = [e.model for e, r in zip(entries, results, strict=True) if r != "ok" and e.tools]
@@ -106,6 +255,21 @@ def tag_advice(entries: list[ModelEntry], results: list[str]) -> list[str]:
 
 
 async def _main(include_paid: bool, alias: str | None, tools: bool = False) -> int:
+    """Load the catalog, run eligible model probes over the provider network and print results.
+
+    Args:
+        include_paid: Whether to run paid probes within the ledger cap
+        alias: Optional alias restriction
+        tools: Whether to request a tool call instead of a plain reply.
+
+    Returns:
+        Exit status 0 when checks pass, 1 when a probe fails, or 2 for an invalid selection or key
+        store.
+
+    Raises:
+        CatalogError: The model catalog is invalid.
+        sqlite3.Error: The paid probe ledger cannot be opened.
+    """
     settings = get_settings()
     try:
         settings.attach_keystore()
@@ -125,15 +289,19 @@ async def _main(include_paid: bool, alias: str | None, tools: bool = False) -> i
         print("No models to check (paid models are skipped without --include-paid).")
         return 0
     timeout_s = min(catalog.request_timeout_seconds, 30)
-    timed = await asyncio.gather(*(_check(e, settings, timeout_s, tools) for e in entries))
-    results = [r for r, _ in timed]
+    ledger = Ledger(settings.hailiq_db_path) if any(e.tier == "paid" for e in entries) else None
+    timed = await asyncio.gather(
+        *(_check(e, settings, timeout_s, tools, catalog=catalog, ledger=ledger) for e in entries)
+    )
+    results = [probe.text for probe in timed]
     width = max(len(e.model) for e in entries)
     failures = 0
-    for entry, (result, ms) in zip(entries, timed, strict=True):
-        failures += not result.startswith("ok")
+    for entry, probe in zip(entries, timed, strict=True):
+        failures += probe.outcome != "ok"
         tag = (" tools" if entry.tools else "      ") if tools else ""
         print(
-            f"{entry.model:<{width}}  {entry.tier:<4}  {entry.data:<9}{tag}  {ms:>6} ms  {result}"
+            f"{entry.model:<{width}}  {entry.tier:<4}  {entry.data:<9}{tag}  "
+            f"{probe.ms:>6} ms  {probe.text}"
         )
     verb = "called the tool" if tools else "answered"
     print(f"\n{len(entries) - failures}/{len(entries)} models {verb}.")
@@ -142,14 +310,63 @@ async def _main(include_paid: bool, alias: str | None, tools: bool = False) -> i
     return 1 if failures else 0
 
 
+def _verify_free(name: str) -> int:
+    """Record an operator's confirmation of provider-enforced zero overage.
+
+    Args:
+        name: Catalog credential profile whose exact routes were checked.
+
+    Returns:
+        Command exit code. Updates the private key store on success.
+
+    Raises:
+        CatalogError: The model catalog cannot be validated.
+    """
+    settings = get_settings()
+    try:
+        catalog = load_catalog(settings.models_file)
+        profile = catalog.credentials.get(name)
+        if profile is None or not profile.require_hard_zero_overage:
+            raise KeyStoreError("Use a catalog profile that requires hard zero overage.")
+        store = settings.attach_keystore()
+        models = [e.model for e in catalog.models() if e.credential == name and e.tier == "free"]
+        store.verify_free(profile.secret_ref, name, models)
+    except (KeyStoreError, OSError) as exc:
+        print(f"Could not record billing verification ({type(exc).__name__}).", file=sys.stderr)
+        return 2
+    print(f"Recorded zero-overage verification for {len(models)} route(s). Reload HailIQ.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Parse command options and run model probes or save free billing verification.
+
+    Args:
+        argv: Command-line arguments, or None to use the current process arguments.
+
+    Returns:
+        The process exit status.
+
+    Raises:
+        SystemExit: The arguments are invalid or request CLI help.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--include-paid", action="store_true", help="also probe paid models")
     parser.add_argument("--alias", help="only check the models behind one alias")
     parser.add_argument(
         "--tools", action="store_true", help="check that each model can call a tool"
     )
+    parser.add_argument(
+        "--confirm-zero-overage",
+        metavar="PROFILE",
+        help="record your verification that this credential and every free route bound to it "
+        "are protected from overage by the provider",
+    )
     args = parser.parse_args(argv)
+    if args.confirm_zero_overage:
+        if args.include_paid or args.alias or args.tools:
+            parser.error("--confirm-zero-overage cannot be combined with probe options")
+        return _verify_free(args.confirm_zero_overage)
     return asyncio.run(_main(args.include_paid, args.alias, args.tools))
 
 

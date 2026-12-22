@@ -46,6 +46,15 @@ MAX_N = 4
 
 
 def _check_content(content: Any, where: str) -> None:
+    """Validate the message content types the gateway can safely pass through.
+
+    Args:
+        content: String, null, or sequence of message content parts
+        where: Path to the message content used in validation errors.
+
+    Raises:
+        ValueError: The content includes a missing or unsupported item.
+    """
     if content is None or isinstance(content, str):
         return
     if not isinstance(content, list):
@@ -65,6 +74,8 @@ def _check_content(content: Any, where: str) -> None:
 
 
 class ChatCompletionRequest(BaseModel):
+    """Model the OpenAI chat request fields and HailIQ-specific routing options."""
+
     model_config = ConfigDict(extra="allow")
 
     model: str = Field(min_length=1, max_length=100)
@@ -82,6 +93,17 @@ class ChatCompletionRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _no_unsupported(cls, data: Any) -> Any:
+        """Reject Chat API fields that the gateway does not forward.
+
+        Args:
+            data: Raw request payload before model validation.
+
+        Returns:
+            Request data accepted for subsequent field validation.
+
+        Raises:
+            ValueError: The payload includes unsupported keys.
+        """
         if isinstance(data, dict):
             for name in UNSUPPORTED_PARAMS:
                 if data.get(name) not in (None, False):
@@ -91,6 +113,17 @@ class ChatCompletionRequest(BaseModel):
     @field_validator("messages")
     @classmethod
     def _messages(cls, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Validate supported message roles and content.
+
+        Args:
+            messages: OpenAI conversation messages submitted by the caller.
+
+        Returns:
+            The validated message list.
+
+        Raises:
+            ValueError: A message violates the accepted chat schema.
+        """
         for i, msg in enumerate(messages):
             if msg.get("role") not in ROLES:
                 raise ValueError(f"messages[{i}].role must be one of {', '.join(ROLES)}")
@@ -100,6 +133,17 @@ class ChatCompletionRequest(BaseModel):
     @field_validator("tools")
     @classmethod
     def _tools(cls, tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+        """Validate function-tool declarations accepted by the gateway.
+
+        Args:
+            tools: Optional OpenAI tool definitions.
+
+        Returns:
+            The validated function tools, or None when absent.
+
+        Raises:
+            ValueError: Tool declarations are invalid or use unsupported kinds.
+        """
         # Only plain function tools. Provider-hosted tools (search grounding, code execution)
         # can be billed outside the cap, so they are refused.
         for i, tool in enumerate(tools or []):
@@ -118,9 +162,18 @@ class ChatCompletionRequest(BaseModel):
 
     @property
     def wants_usage(self) -> bool:
-        """OpenAI sends the usage-only final chunk of a stream only when asked."""
+        """Check the request's stream usage preference.
+
+        Returns:
+            Whether to include the final usage-only chunk.
+        """
         return bool((self.stream_options or {}).get("include_usage"))
 
     def provider_params(self) -> dict[str, Any]:
+        """Pick the supported completion options for the LiteLLM call.
+
+        Returns:
+            Provider options with gateway and request framing fields removed.
+        """
         data = self.model_dump(exclude_none=True)
         return {k: data[k] for k in PASSTHROUGH_PARAMS if k in data}

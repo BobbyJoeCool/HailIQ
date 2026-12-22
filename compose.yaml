@@ -1,9 +1,12 @@
+# Run the gateway on its private host binding with a read-only catalog and writable state.
 services:
   hailiq:
     build: .
     image: hailiq:local
     restart: unless-stopped
     env_file: .env
+    environment:
+      HAILIQ_APPS_PATH: /app/data/apps/apps.yaml
     # Docker's published ports bypass ufw. Bind to Voyager's Tailscale IP (HAILIQ_BIND in .env)
     # so HailIQ is reachable only over Tailscale. Default is localhost only.
     ports:
@@ -15,7 +18,7 @@ services:
       - default
       - apps
     volumes:
-      - ./config:/app/config
+      - ./config:/app/config:ro
       - ./data:/app/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]

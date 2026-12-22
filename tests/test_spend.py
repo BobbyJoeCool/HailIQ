@@ -8,7 +8,7 @@ import litellm
 import pytest
 
 from hailiq.catalog import ModelEntry
-from hailiq.db import RequestRecord
+from hailiq.db import RequestRecord, month_start_iso
 from hailiq.main import create_app
 from hailiq.providers import cost_usd, estimate_max_cost
 from tests.conftest import CATALOG, GEMINI, GROQ, OPENAI, OPENROUTER, SCRIBE_KEY, auth, err
@@ -22,6 +22,15 @@ PAID_BODY = {
 
 
 def fake_reply(model: str, usage: dict | None):
+    """Build a synthetic chat completion with optional provider usage fields.
+
+    Args:
+        model: Provider-qualified model ID
+        usage: Optional usage dictionary for billing tests.
+
+    Returns:
+        A response object that exposes the supplied payload through model_dump.
+    """
     data = {
         "id": "x",
         "object": "chat.completion",
@@ -35,7 +44,14 @@ def fake_reply(model: str, usage: dict | None):
         data["usage"] = usage
 
     class Reply:
+        """Expose a fixture completion payload via the LiteLLM dump interface."""
+
         def model_dump(self):
+            """Serialize the scripted SDK reply for the gateway.
+
+            Returns:
+                A dictionary containing the fixture response fields.
+            """
             return dict(data)
 
     return Reply()
@@ -47,6 +63,17 @@ BIG = dataclasses.replace(CATALOG, paid_max_output_tokens=200_000)
 
 @pytest.fixture
 def client(settings, registry, ledger, clock):
+    """Create a chat gateway client with a larger paid output limit.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+        clock: Controllable test clock.
+
+    Returns:
+        Client used by spend and reservation tests.
+    """
     from fastapi.testclient import TestClient
 
     from hailiq.cooldown import Cooldowns
@@ -56,9 +83,25 @@ def client(settings, registry, ledger, clock):
 
 @pytest.fixture
 def slow_paid(monkeypatch):
+    """Install a slow paid provider to keep concurrent reservations in flight.
+
+    Args:
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+
+    Returns:
+        A list containing the captured model calls.
+    """
     calls = []
 
     async def acompletion(**kw):
+        """Delay settlement long enough to exercise concurrent paid admission.
+
+        Args:
+            **kw: Paid provider completion parameters.
+
+        Returns:
+            A completion reporting a small actual charge.
+        """
         calls.append(kw)
         await asyncio.sleep(0.05)
         return fake_reply(kw["model"], {"prompt_tokens": 10, "completion_tokens": 10})
@@ -68,10 +111,23 @@ def slow_paid(monkeypatch):
 
 
 def test_concurrent_paid_requests_cannot_overshoot_the_cap(settings, registry, ledger, slow_paid):
+    """Admit only as many overlapping paid requests as the budget can reserve.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+        slow_paid: Stub that delays paid completions and records each call.
+    """
     settings.hailiq_max_inflight_per_app = 50
     app = create_app(settings, registry, BIG, ledger)
 
     async def go():
+        """Submit multiple paid requests at once against the same monthly ledger cap.
+
+        Returns:
+            Responses from all admitted and refused requests.
+        """
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             return await asyncio.gather(
@@ -86,11 +142,17 @@ def test_concurrent_paid_requests_cannot_overshoot_the_cap(settings, registry, l
     # Each reservation is ~$0.22: four fit under $1.00 at once, the rest are refused.
     assert codes.count(200) == 4 and codes.count(402) == 6
     assert len(slow_paid) == 4
-    assert app.state.gateway.spend.reserved == pytest.approx(0.0)  # all settled
+    assert pending_spend(ledger) == pytest.approx(0.0)  # all settled
     assert asyncio.run(ledger.month_spend()) < 0.001  # real cost was tiny
 
 
 def test_paid_calls_always_carry_an_output_limit(client, slow_paid):
+    """Bound paid calls even when the app does not specify a maximum output token count.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        slow_paid: Stub that delays paid completions and records each call.
+    """
     body = PAID_BODY | {"max_tokens": None}
     r = client.post("/v1/chat/completions", json=body, headers=auth(SCRIBE_KEY))
     assert r.status_code == 200
@@ -98,9 +160,25 @@ def test_paid_calls_always_carry_an_output_limit(client, slow_paid):
 
 
 def test_free_first_checks_the_cap_at_the_paid_attempt(client, provider, ledger):
+    """Check budget immediately before paid fallback after earlier free attempts.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        provider: Stub chat provider with a programmable response and call history.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
+
     # Free models fail; meanwhile another request spends the budget. The late paid
     # fallback must see that, not the state when the request arrived.
     async def spend_then_fail(**kw):
+        """Fill the paid budget as a free attempt fails, before the router can fall back.
+
+        Args:
+            **kw: Keyword arguments supplied by the operation under test.
+
+        Raises:
+            RateLimitError: Synthetic refusal on the first free model.
+        """
         await ledger.record(
             RequestRecord(
                 app="other",
@@ -119,6 +197,17 @@ def test_free_first_checks_the_cap_at_the_paid_attempt(client, provider, ledger)
         provider.fail(m.model, err(litellm.RateLimitError, m.model))
 
     async def call(**kw):
+        """Capture the free attempt and trigger the budget race at the first model.
+
+        Args:
+            **kw: Keyword arguments supplied by the operation under test.
+
+        Returns:
+            The mock provider response if an attempt isn't failed.
+
+        Raises:
+            Exception: The configured provider failure for the candidate.
+        """
         provider.calls.append(kw)
         if kw["model"] == GROQ.model:
             return await spend_then_fail(**kw)
@@ -141,20 +230,54 @@ def test_free_first_checks_the_cap_at_the_paid_attempt(client, provider, ledger)
     assert OPENAI.model not in [c["model"] for c in provider.calls]
 
 
-def test_missing_usage_books_the_reservation(client, ledger, monkeypatch):
+@pytest.mark.parametrize("usage", [None, {"total_tokens": 10}, {"prompt_tokens": 10}])
+def test_missing_usage_books_the_reservation(client, ledger, monkeypatch, usage):
+    """Book the full reservation if token usage cannot establish an actual charge.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        ledger: Isolated SQLite ledger used for the test records.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+        usage: Provider usage data supplied in this test.
+    """
+
     async def acompletion(**kw):
-        return fake_reply(kw["model"], None)
+        """Return a completion with the chosen partial usage fields.
+
+        Args:
+            **kw: Keyword arguments supplied by the operation under test.
+
+        Returns:
+            The fixture response with the selected missing usage fields.
+        """
+        return fake_reply(kw["model"], usage)
 
     monkeypatch.setattr(litellm, "acompletion", acompletion)
     r = client.post("/v1/chat/completions", json=PAID_BODY, headers=auth(SCRIBE_KEY))
     assert r.status_code == 200
     spent = asyncio.run(ledger.month_spend())
     assert spent == pytest.approx(0.22, rel=0.05)  # the worst case, not $0
-    assert client.app.state.gateway.spend.reserved == pytest.approx(0.0)
+    assert pending_spend(ledger) == pytest.approx(0.0)
 
 
 def test_paid_timeout_books_the_reservation(client, ledger, monkeypatch):
+    """Book a paid timeout at the reserved worst-case cost when usage is unknown.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        ledger: Isolated SQLite ledger used for the test records.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+
     async def acompletion(**kw):
+        """Simulate a paid provider timeout after the call was admitted.
+
+        Args:
+            **kw: Keyword arguments supplied by the operation under test.
+
+        Raises:
+            Timeout: Synthetic paid provider timeout.
+        """
         raise err(litellm.Timeout, kw["model"])
 
     monkeypatch.setattr(litellm, "acompletion", acompletion)
@@ -164,17 +287,41 @@ def test_paid_timeout_books_the_reservation(client, ledger, monkeypatch):
 
 
 def test_paid_bad_request_frees_the_reservation(client, ledger, monkeypatch):
+    """Release a paid reservation when the provider rejects the request before work.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        ledger: Isolated SQLite ledger used for the test records.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+
     async def acompletion(**kw):
+        """Simulate a paid provider refusing invalid input before work.
+
+        Args:
+            **kw: Keyword arguments supplied by the operation under test.
+
+        Raises:
+            BadRequestError: Synthetic provider input rejection.
+        """
         raise err(litellm.BadRequestError, kw["model"])
 
     monkeypatch.setattr(litellm, "acompletion", acompletion)
     r = client.post("/v1/chat/completions", json=PAID_BODY, headers=auth(SCRIBE_KEY))
     assert r.status_code == 400
     assert asyncio.run(ledger.month_spend()) == 0
-    assert client.app.state.gateway.spend.reserved == 0
+    assert pending_spend(ledger) == 0
 
 
 def test_paid_model_without_a_price_is_refused(settings, registry, ledger, provider):
+    """Skip paid models with unknown prices before calling the provider.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+        provider: Stub chat provider with a programmable response and call history.
+    """
     from fastapi.testclient import TestClient
 
     from hailiq.catalog import Catalog
@@ -193,18 +340,40 @@ def test_paid_model_without_a_price_is_refused(settings, registry, ledger, provi
 
 
 def test_unreadable_spend_log_refuses_paid(client, ledger, provider, monkeypatch):
+    """Refuse paid transport when the durable budget cannot be read.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        ledger: Isolated SQLite ledger used for the test records.
+        provider: Stub chat provider with a programmable response and call history.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
     import sqlite3
 
     async def broken(*a, **k):
+        """Fail paid admission's SQLite budget operation.
+
+        Args:
+            *a: Positional arguments received by the injected failure.
+            **k: Keyword arguments received by the injected failure.
+
+        Raises:
+            OperationalError: Synthetic ledger I/O failure.
+        """
         raise sqlite3.OperationalError("disk I/O error")
 
-    monkeypatch.setattr(ledger, "month_spend", broken)
+    monkeypatch.setattr(ledger, "reserve_paid", broken)
     r = client.post("/v1/chat/completions", json=PAID_BODY, headers=auth(SCRIBE_KEY))
     assert r.status_code == 402
     assert provider.calls == []
 
 
 def test_free_model_that_reports_a_charge_counts_against_the_cap(caplog):
+    """Include an unexpected charge on a free-tier response in budget reconciliation.
+
+    Args:
+        caplog: Pytest capture fixture for gateway and server log records.
+    """
     entry = ModelEntry("openrouter/x:free", "free", "may-train")
     assert cost_usd(entry, {"prompt_tokens": 1, "cost": 0.0}) == 0.0
     assert cost_usd(entry, {"prompt_tokens": 1, "cost": 0.03}) == 0.03
@@ -212,6 +381,7 @@ def test_free_model_that_reports_a_charge_counts_against_the_cap(caplog):
 
 
 def test_estimate_scales_with_input_output_and_n():
+    """Increase the estimate for input size, requested output and the number of choices."""
     small = estimate_max_cost(OPENAI, [{"role": "user", "content": "hi"}], {"max_tokens": 10})
     long = estimate_max_cost(
         OPENAI, [{"role": "user", "content": "x" * 10_000}], {"max_tokens": 10}
@@ -225,8 +395,14 @@ def test_estimate_scales_with_input_output_and_n():
 
 
 def test_failed_paid_attempt_is_booked_on_the_same_request(settings, registry, ledger, monkeypatch):
-    """A paid timeout may have been billed: its worst case goes on the request's own row,
-    not a separate one, and the next paid model still answers."""
+    """Record a paid timeout and a successful fallback on the same request row.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
     import sqlite3
 
     from fastapi.testclient import TestClient
@@ -249,6 +425,17 @@ def test_failed_paid_attempt_is_booked_on_the_same_request(settings, registry, l
     )
 
     async def acompletion(**kw):
+        """Time out the first paid attempt and answer from the fallback.
+
+        Args:
+            **kw: Keyword arguments supplied by the operation under test.
+
+        Returns:
+            A successful fixture response for the fallback.
+
+        Raises:
+            Timeout: The first paid attempt fails after dispatch.
+        """
         if kw["model"] == OPENAI.model:
             raise err(litellm.Timeout, kw["model"])
         return fake_reply(kw["model"], {"prompt_tokens": 10, "completion_tokens": 10})
@@ -263,10 +450,38 @@ def test_failed_paid_attempt_is_booked_on_the_same_request(settings, registry, l
         rows = conn.execute("SELECT status, cost_usd FROM requests").fetchall()
     assert len(rows) == 1 and rows[0][0] == "ok"
     assert rows[0][1] == pytest.approx(0.22, rel=0.05)  # the timed-out call's worst case
-    assert app.state.gateway.spend.reserved == pytest.approx(0.0)
+    assert pending_spend(ledger) == pytest.approx(0.0)
+
+
+def pending_spend(ledger) -> int:
+    """Read the value of unsettled current-period reservations.
+
+    Args:
+        ledger: Fixture database holding the reservations.
+
+    Returns:
+        The total held microdollars.
+    """
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(ledger.path)) as conn:
+        return conn.execute(
+            "SELECT COALESCE(SUM(amount_microusd), 0) FROM paid_reservations"
+            " WHERE period = ? AND settled = 0",
+            (month_start_iso(),),
+        ).fetchone()[0]
 
 
 def attempt_costs(ledger) -> list[tuple[str, str, float]]:
+    """Query the charges recorded for individual provider attempts.
+
+    Args:
+        ledger: Isolated SQLite ledger used for the test records.
+
+    Returns:
+        Model, outcome and dollar cost of each attempt in log order.
+    """
     import sqlite3
 
     with sqlite3.connect(ledger.path) as conn:
@@ -276,8 +491,14 @@ def attempt_costs(ledger) -> list[tuple[str, str, float]]:
 
 
 def test_each_charge_is_logged_on_the_attempt_that_made_it(settings, registry, ledger, monkeypatch):
-    """A timed-out paid attempt keeps its worst case; the model that answered gets only its own
-    cost, so spend per provider (balances page) is right after a fallback."""
+    """Attribute the timed-out attempt and successful fallback to their own models.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
     from fastapi.testclient import TestClient
 
     from hailiq.catalog import Catalog
@@ -298,6 +519,17 @@ def test_each_charge_is_logged_on_the_attempt_that_made_it(settings, registry, l
     )
 
     async def acompletion(**kw):
+        """Make one paid model time out and the next report token usage.
+
+        Args:
+            **kw: Keyword arguments supplied by the operation under test.
+
+        Returns:
+            The fallback provider's completion with usage.
+
+        Raises:
+            Timeout: The first model cannot finish.
+        """
         if kw["model"] == OPENAI.model:
             raise err(litellm.Timeout, kw["model"])
         return fake_reply(kw["model"], {"prompt_tokens": 10, "completion_tokens": 10})
@@ -318,7 +550,23 @@ def test_each_charge_is_logged_on_the_attempt_that_made_it(settings, registry, l
 
 
 def test_a_failed_request_keeps_its_charge_on_the_attempt(client, ledger, monkeypatch):
+    """Associate the conservative charge with the failed attempt in usage reporting.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        ledger: Isolated SQLite ledger used for the test records.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+
     async def acompletion(**kw):
+        """Time out the only paid model to exercise conservative charging.
+
+        Args:
+            **kw: Keyword arguments supplied by the operation under test.
+
+        Raises:
+            Timeout: Synthetic paid provider timeout.
+        """
         raise err(litellm.Timeout, kw["model"])
 
     monkeypatch.setattr(litellm, "acompletion", acompletion)
@@ -326,3 +574,56 @@ def test_a_failed_request_keeps_its_charge_on_the_attempt(client, ledger, monkey
     assert r.status_code == 503
     by_model, untraced = asyncio.run(ledger.month_spend_by_model())
     assert by_model == {OPENAI.model: pytest.approx(0.22, rel=0.05)} and untraced == 0
+
+
+def test_unsettled_reservation_survives_restart_and_settlement_is_idempotent(ledger):
+    """An interrupted paid attempt consumes room across a restart until settled.
+
+    Args:
+        ledger: Isolated SQLite ledger used for the test records.
+    """
+    from hailiq.db import Attempt, Ledger
+
+    async def go():
+        """Open an independent ledger and exercise both admission and repeat settlement."""
+        assert await ledger.reserve_paid("first", 0.60, 1)
+        reopened = Ledger(ledger.path)
+        assert not await reopened.reserve_paid("would_overspend", 0.41, 1)
+        assert not await reopened.reserve_paid("first", 0.10, 1)
+        rec = RequestRecord(
+            "app",
+            "chat",
+            "model",
+            "paid",
+            "open",
+            "ok",
+            cost_usd=0.10,
+            billing_id="request",
+            attempts=[Attempt(OPENAI.model, "ok", cost_usd=0.10, reservation_id="first")],
+        )
+        await reopened.record(rec)
+        await ledger.record(rec)
+        assert await reopened.month_spend() == pytest.approx(0.10)
+        assert pending_spend(reopened) == 0
+        assert await reopened.reserve_paid("fits_exactly", 0.90, 1)
+
+    asyncio.run(go())
+
+
+def test_restored_snapshot_blocks_paid_for_the_current_utc_month(settings, ledger, tmp_path):
+    """Restores cannot re-open paid capacity by omitting post-backup spend.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        ledger: Isolated SQLite ledger used for the test records.
+        tmp_path: Temporary test directory.
+    """
+    from hailiq.backup import backup, restore
+    from hailiq.db import Ledger
+
+    snapshot = backup(ledger.path, tmp_path / "backups")
+    assert asyncio.run(ledger.reserve_paid("after_backup", 0.60, 1))
+    restore(snapshot, settings.hailiq_db_path)
+    reopened = Ledger(settings.hailiq_db_path)
+    assert not asyncio.run(reopened.reserve_paid("after_restore", 0.10, 1))
+    assert not asyncio.run(reopened.paid_room(1))

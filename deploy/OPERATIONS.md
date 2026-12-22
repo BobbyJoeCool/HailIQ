@@ -51,25 +51,76 @@ Voyager. If the disk is lost, paste the keys again from each provider's console.
 anywhere lock everyone out). Wait, or `docker compose restart hailiq`, which also signs out
 every session. The audit log on the overview page shows each sign-in and change.
 
+## App registry
+
+Compose keeps the model catalog in the read-only `config/` mount and puts the app registry
+in the writable `data/apps/` directory. On the first start after this change, HailIQ copies an
+existing `config/apps.yaml` to `data/apps/apps.yaml` (mode 600) and logs that it did. The
+original stays in place; delete it once the dashboard shows the expected apps. If the copy
+fails (for example, `data/` isn't writable by uid 10001), the container exits with a message
+pointing here. Then copy it by hand:
+
+```bash
+docker compose stop hailiq
+sudo install -d -m 0700 -o 10001 data data/apps
+sudo install -m 0600 -o 10001 config/apps.yaml data/apps/apps.yaml
+docker compose up -d --build
+```
+
+For a new install, create the directories and start Compose. The dashboard or
+`docker compose exec hailiq hailiq-new-key <app>` creates the registry on the first write.
+An external deployment may set `HAILIQ_APPS_PATH` to its own path. The registry directory
+must allow creation of a lock and a same-directory temporary file so writes can replace
+the registry atomically.
+
+## Verifying free credentials
+
+Before enabling a free profile in `config/models.yaml`, verify in the provider's console
+and terms that the exact account or project, key and listed endpoints have a hard zero-overage
+limit. A free allowance, spend alert or credit display alone does not establish this.
+Use the paid tier for chat endpoints that can bill after credits run out. Paid transcription
+is currently unsupported.
+
+Record a verification for each eligible profile after saving its key. For example, after
+checking all the endpoints assigned to `groq_free`:
+
+```bash
+docker compose exec hailiq hailiq-check-models --confirm-zero-overage groq_free
+docker compose kill -s HUP hailiq
+docker compose exec hailiq hailiq-check-models --alias fast
+```
+
+Verification is stored with the private credential and expires after 30 days. A free
+profile with a key but no current verification is reported in the startup log, on the
+dashboard's keys page and by `hailiq-alert`, which also warns 7 days before expiry. Repeat it
+after rotation, adding endpoints, or a change to the provider's terms or billing settings.
+Remove the affected route or key before allowing a project to bill for overage. Profiles
+can use the dashboard-managed provider slot, or a separate slot such as `groq__free_project`
+in `data/provider-keys.json` for a different account. Set that profile's `secret_ref` to
+the named slot and manage its credential in the mode-600 file on Voyager. Keep provider-side
+hard spend limits on paid accounts where the provider supports them.
+
 ## The jobs
 
 | Command | Schedule | What it does |
 | --- | --- | --- |
 | `hailiq-backup` | nightly | Copies `data/hailiq.db` to `data/backups/hailiq-<date>.db` with SQLite's online backup, checks the copy, keeps the newest 14. Alerts if it fails. |
-| `hailiq-alert` | hourly | Calls `/health` and `/usage`. Alerts if HailIQ is down, the log can't be written, chat can't work (no enabled app, or no alias with a usable model), a reply is malformed, the admin key is missing (unless `--no-spend-check`), or paid spend is at 80% of the cap. `--always` also sends an all-good summary (Mondays). Exit 0 fine, 1 problem found, 2 the alert couldn't be delivered. |
-| `hailiq-watch-models` | Mondays | Probes every free model in `models.yaml`, compares each provider's model list with `models.yaml` and with last week's, and writes `data/reports/models-<date>.md`. New models are probed only when the provider's own list proves them free (OpenRouter `:free` with every price zero); the rest are leads to check by hand. A replacement is offered as YAML only if it passed what the old model needed (a tool call too, for `tools: true`). Never edits `models.yaml`. |
+| `hailiq-alert` | hourly | Calls `/health` and `/usage`. Alerts if HailIQ is down, the log can't be written, no enabled app has an eligible chat route under its defaults, a reply is malformed, the admin key is missing (unless `--no-spend-check`), or committed paid budget is at 80% of the cap. `--always` also sends an all-good summary (Mondays). Exit 0 fine, 1 problem found, 2 the alert couldn't be delivered. |
+| `hailiq-watch-models` | Mondays | Probes eligible configured free routes, compares provider listings with the catalog and last week's listings, and writes `data/reports/models-<date>.md`. A missing listing plus a model-not-found probe establishes retirement. Other probe failures leave the absence unconfirmed. Newly discovered routes are leads until a credential and exact endpoint are verified. |
 
 ## When an alert arrives
 
 - **HailIQ is not answering.** `docker compose ps` and `docker compose logs --tail 100 hailiq`.
   Restart with `docker compose restart hailiq` (`up -d` leaves a running but unhealthy
   container alone). Log lines carry `request=<id>`, matching the `X-HailIQ-Request-Id` header.
-- **Up but can't serve chat.** No enabled app, or every alias's models lack keys or are
-  cooling down. Check the dashboard's Provider keys and Apps pages, and `docker compose logs hailiq`.
+- **Up but can't serve chat.** Check enabled apps' defaults, provider keys and free billing
+  verification, cooldowns, and remaining paid budget. The Docker healthcheck uses database liveness.
 - **The log can't be written** (`db not_writable`). Check free disk space (`df -h`) and that
   `data/` is still owned by the container user (uid 10001).
 - **Spend at 80% of the cap.** `curl -H "Authorization: Bearer $HAILIQ_ADMIN_KEY" http://<voyager>:8080/usage`
-  shows which app and model spent it. At 100% HailIQ refuses paid calls (402) by itself.
+  shows recorded charges and unsettled reservations. At the cap, HailIQ refuses new paid
+  attempts with HTTP 402. Unsettled attempts from a crash or failed log write retain their
+  reservations for that UTC billing period.
 - **Models need attention.** Read the report in `data/reports/`. For a gone model, try the
   suggested replacement, run `hailiq-check-models --alias <alias>` (and `--tools`), check the
   provider's data terms, then edit `config/models.yaml` in git, pull on Voyager and
@@ -90,10 +141,10 @@ curl http://<voyager>:8080/health
 
 The restore checks the backup (integrity, and the tables and columns HailIQ needs), stages it
 next to the log and checks it again, and saves the current log as
-`data/backups/pre-restore-<time>.db` before replacing it. Spend recorded after the backup is
-then no longer counted against the cap: check the providers' billing pages for the month.
-To restore on a new machine, copy a file from `~/Backups/HailIQ/` on the Mac into that
-machine's `data/backups/` first.
+`data/backups/pre-restore-<time>.db` before replacing it. A restore blocks paid dispatch
+until the next UTC billing month, since the backup may omit charges and reservations.
+Free routes and historical usage remain available. To restore on a new machine, copy a file
+from `~/Backups/HailIQ/` on the Mac into that machine's `data/backups/` first.
 
 ## Trust boundaries
 

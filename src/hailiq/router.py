@@ -6,7 +6,6 @@ import logging
 import sqlite3
 import time
 import uuid
-import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,10 +14,12 @@ import anyio
 import httpx
 import litellm
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from . import credits as creditlib
 from . import providers, transcribe
 from .apps import App
+from .billing import route_key
 from .catalog import Catalog, ModelEntry
 from .config import Settings
 from .cooldown import Cooldowns, model_key, provider_key
@@ -27,58 +28,40 @@ from .errors import GatewayError, error_body
 
 log = logging.getLogger("hailiq.router")
 _background: set[asyncio.Task] = set()
-# Paid failures where the provider refused up front, so nothing was billed. Anything else
-# (timeout, 5xx, dropped connection) may have been, and books its reservation.
-_REFUSED_BEFORE_WORK = (
-    "rate_limited",
-    "auth_failed",
-    "not_permitted",
-    "not_found",
-    "bad_request",
-    "context_too_long",
-    "content_policy",
+_NOT_CALLED = (
+    "skipped_cooldown",
+    "no_key",
+    "billing_unverified",
+    "cap_reached",
+    "no_price",
+    "deadline",
 )
-_NOT_CALLED = ("skipped_cooldown", "no_key", "cap_reached", "no_price", "deadline")
-
-
-class SpendGuard:
-    """Paid calls reserve their worst-case cost before they are made, under one lock, so
-    concurrent requests and late fallbacks can't push the month past the cap. The real cost
-    replaces the reservation once it is written to the log; when the real cost can't be
-    known (no usage, no price, a broken stream) the reservation itself is booked.
-
-    Reservations live in this process (HailIQ runs one worker). A restart mid-call forgets
-    one in-flight reservation; the provider's own spending limit is the backstop."""
-
-    def __init__(self, ledger: Ledger):
-        self.ledger = ledger
-        self.reserved = 0.0
-        self._lock = asyncio.Lock()
-
-    async def reserve(self, amount: float, cap: float) -> bool:
-        async with self._lock:
-            try:
-                spent = await self.ledger.month_spend()
-            except sqlite3.Error:
-                log.error("Spend log unreadable: paid calls are refused until it works")
-                return False
-            if spent + self.reserved + amount > cap:
-                return False
-            self.reserved += amount
-            return True
-
-    def release(self, amount: float) -> None:
-        self.reserved = max(0.0, self.reserved - amount)
 
 
 class Slots:
     """Calls in flight per app. A buggy app can't hold every worker or burn every quota."""
 
     def __init__(self, limit: int):
+        """Set up per-app request admission with an empty in-flight count.
+
+        Args:
+            limit: Maximum concurrent requests per app.
+        """
         self.limit = limit
         self.busy: dict[str, int] = {}
 
     def take(self, app: str) -> Callable[[], None]:
+        """Acquire a per-app request slot and increment its in-flight count.
+
+        Args:
+            app: App identifier used for concurrency accounting.
+
+        Returns:
+            An idempotent callback that releases the slot.
+
+        Raises:
+            GatewayError: The app has reached its in-flight limit.
+        """
         if self.busy.get(app, 0) >= self.limit:
             raise GatewayError(
                 429,
@@ -91,6 +74,7 @@ class Slots:
         done = False
 
         def release() -> None:
+            """Release the acquired request slot at most once."""
             nonlocal done
             if not done:
                 done = True
@@ -101,6 +85,22 @@ class Slots:
 
 @dataclass
 class Job:
+    """Carry validated input, app policy and optional audio through routing.
+
+    Attributes:
+        app: Authenticated caller and its routing permissions.
+        alias: Alias provided by the caller.
+        mode: Applied billing mode.
+        privacy: Applied privacy policy.
+        messages: Validated OpenAI conversation for chat.
+        params: Completion options forwarded to a provider.
+        stream: Whether the caller requested incremental SSE output.
+        wants_usage: Whether to send the optional final usage-only chunk.
+        kind: Request endpoint kind.
+        audio: Optional transcription input kept only for the request.
+        request_id: Request correlation identifier returned to the caller.
+    """
+
     app: App
     alias: str
     mode: str
@@ -116,24 +116,51 @@ class Job:
 
 @dataclass
 class Gateway:
+    """Group the live catalog, credentials, ledger and concurrency controls used for dispatch.
+
+    Attributes:
+        settings: Process configuration and credentials.
+        catalog: Current alias and billing configuration.
+        ledger: SQLite request and admission ledger.
+        cooldowns: Temporary blocks for models and providers.
+        slots: Per-app in-flight admission slots.
+        credits: Provider transcription credit admission guard.
+        http: Client factory for HTTP provider metadata calls.
+        audio_intake: Semaphore limiting concurrent audio intake on the host.
+    """
+
     settings: Settings
     catalog: Catalog
     ledger: Ledger
     cooldowns: Cooldowns
-    spend: SpendGuard | None = None
     slots: Slots | None = None
     credits: creditlib.CreditGuard | None = None
     # Client for HailIQ's own calls to providers (credit checks); tests swap in a mock.
     http: Callable[[], httpx.AsyncClient] | None = None
 
+    audio_intake: anyio.Semaphore = field(init=False)
+
     def __post_init__(self):
-        self.spend = self.spend or SpendGuard(self.ledger)
+        """Create request slots, audio intake capacity and the provider credit client."""
+        self.audio_intake = anyio.Semaphore(self.settings.hailiq_max_audio_inflight)
         self.slots = self.slots or Slots(self.settings.hailiq_max_inflight_per_app)
         self.credits = self.credits or creditlib.CreditGuard()
         self.http = self.http or (lambda: httpx.AsyncClient(follow_redirects=False))
 
 
 async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
+    """Look up an alias in the requested section and filter it using app policy.
+
+    Args:
+        gw: Active gateway state.
+        job: Validated gateway request.
+
+    Returns:
+        The candidates in configured fallback order.
+
+    Raises:
+        GatewayError: The alias is unknown or has no eligible model.
+    """
     section = gw.catalog.section(job.kind)
     entries = section.get(job.alias)
     if entries is None:
@@ -145,54 +172,128 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
             message = f"Unknown model '{job.alias}'. Use one of: {names}."
         raise GatewayError(400, message, "invalid_request_error", "model_not_found")
 
-    allowed = [e for e in entries if job.privacy == "open" or e.data == "no-train"]
+    return policy_candidates(
+        job.app,
+        job.alias,
+        job.mode,
+        job.privacy,
+        entries,
+        tools=bool(job.params.get("tools")),
+        capabilities=job.audio.required_capabilities() if job.audio else frozenset(),
+    )
+
+
+def policy_candidates(
+    app: App,
+    alias: str,
+    mode: str,
+    privacy: str,
+    entries: tuple[ModelEntry, ...],
+    *,
+    tools: bool = False,
+    capabilities: frozenset[str] = frozenset(),
+) -> list[ModelEntry]:
+    """Apply app and request policy without making provider calls.
+
+    Args:
+        app: App whose paid permission is enforced.
+        alias: Model alias used in client errors.
+        mode: Requested cost mode.
+        privacy: Requested privacy level.
+        entries: Models configured for the alias.
+        tools: Whether the request needs tool calling.
+        capabilities: Explicitly requested transcription capabilities.
+
+    Returns:
+        Models in fallback order.
+
+    Raises:
+        GatewayError: App policy or route capabilities prevent dispatch.
+    """
+    allowed = [e for e in entries if privacy == "open" or e.data == "no-train"]
     if not allowed:
         raise GatewayError(
             503,
-            f"No model behind '{job.alias}' meets privacy '{job.privacy}'. "
+            f"No model behind '{alias}' meets privacy '{privacy}'. "
             "HailIQ will not send this request to a less private provider.",
             "api_error",
             "privacy_excluded_all",
         )
-    # A model that can't call tools rejects the request with a 400, which ends fallback.
-    # So a request with tools only goes to models tagged tools: true (after the privacy filter).
-    if job.params.get("tools"):
+    if tools:
         allowed = [e for e in allowed if e.tools]
         if not allowed:
             raise GatewayError(
                 503,
-                f"No model behind '{job.alias}' supports tool calling at privacy '{job.privacy}'.",
+                f"No model behind '{alias}' supports tool calling at privacy '{privacy}'.",
                 "api_error",
                 "no_tool_models_available",
             )
     free = [e for e in allowed if e.tier == "free"]
     paid = [e for e in allowed if e.tier == "paid"]
 
-    if job.mode == "free":
+    if mode == "free":
         chosen = free
-    elif job.mode == "paid":
-        if not job.app.paid_allowed:
+    elif mode == "paid":
+        if not app.paid_allowed:
             raise GatewayError(
                 403,
-                f"App '{job.app.name}' is not allowed to use paid models.",
+                f"App '{app.name}' is not allowed to use paid models.",
                 "permission_error",
                 "paid_not_allowed",
             )
         chosen = paid
-    else:  # free-first; the cap is checked again right before each paid attempt
-        chosen = free + (paid if job.app.paid_allowed else [])
+    else:
+        chosen = free + (paid if app.paid_allowed else [])
 
     if not chosen:
         raise GatewayError(
             503,
-            f"No {job.mode} model behind '{job.alias}' is available at privacy '{job.privacy}'.",
+            f"No {mode} model behind '{alias}' is available at privacy '{privacy}'.",
             "api_error",
             "no_models_available",
         )
+    if capabilities:
+        chosen = [e for e in chosen if capabilities <= e.transcription_capabilities]
+        if not chosen:
+            requested = ", ".join(sorted(capabilities))
+            raise GatewayError(
+                400,
+                f"No eligible model behind '{alias}' supports {requested}. "
+                "Choose a compatible transcription alias or omit the options.",
+                "invalid_request_error",
+                "audio_options_unavailable",
+            )
     return chosen
 
 
+def operational_key(gw: Gateway, entry: ModelEntry) -> tuple[str | None, str]:
+    """Check cooldowns and the billing status of a candidate credential.
+
+    Args:
+        gw: Active gateway configuration.
+        entry: Candidate model.
+
+    Returns:
+        The credential or an outcome explaining why it cannot be used.
+    """
+    if gw.cooldowns.blocked(model_key(entry.model)) or gw.cooldowns.blocked(
+        provider_key(entry.provider)
+    ):
+        return None, "skipped_cooldown"
+    return route_key(entry, gw.settings, gw.catalog)
+
+
 def _headers(job: Job, entry: ModelEntry | None, attempts: list[Attempt]) -> dict[str, str]:
+    """Build request and attempt metadata headers for the app response.
+
+    Args:
+        job: Validated gateway request.
+        entry: Model that handled the final attempt
+        attempts: Provider attempt outcomes for this request.
+
+    Returns:
+        The request ID and, when assigned, model, provider and attempt count.
+    """
     headers = {"X-HailIQ-Request-Id": job.request_id}
     if entry is not None:
         headers |= {
@@ -204,11 +305,27 @@ def _headers(job: Job, entry: ModelEntry | None, attempts: list[Attempt]) -> dic
 
 
 def _summary(attempts: list[Attempt]) -> list[dict[str, Any]]:
+    """Expose model IDs and safe attempt outcomes to the calling app.
+
+    Args:
+        attempts: Provider attempt history for the request.
+
+    Returns:
+        A list of model and outcome pairs.
+    """
     return [{"model": a.model, "outcome": a.outcome} for a in attempts]
 
 
 def _paid_params(gw: Gateway, params: dict[str, Any]) -> dict[str, Any]:
-    """A paid call always has an output limit, so its worst case (and reservation) is bounded."""
+    """Copy paid options with an output limit sufficient to bound the reservation.
+
+    Args:
+        gw: Active gateway state.
+        params: Validated request options to copy and cap.
+
+    Returns:
+        Provider options with the effective completion token limit.
+    """
     cap = gw.catalog.paid_max_output_tokens
     out = dict(params)
     limit = providers.output_limit(out)
@@ -219,8 +336,14 @@ def _paid_params(gw: Gateway, params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _meaningful(data: dict[str, Any]) -> bool:
-    """True once a stream chunk carries something worth committing to this provider for:
-    text, a tool call, a finish, or usage. A role-only opening chunk is not enough."""
+    """Decide whether a stream chunk commits the response to this provider.
+
+    Args:
+        data: Normalized OpenAI stream chunk.
+
+    Returns:
+        Whether it carries output, finish information or usage.
+    """
     if data.get("usage"):
         return True
     for choice in data.get("choices") or []:
@@ -236,6 +359,11 @@ def _meaningful(data: dict[str, Any]) -> bool:
 
 
 async def _close(upstream: Any) -> None:
+    """Close an upstream stream within a bounded, shielded cancellation scope.
+
+    Args:
+        upstream: Provider stream whose optional aclose method is invoked.
+    """
     aclose = getattr(upstream, "aclose", None)
     if aclose is None:
         return
@@ -246,29 +374,37 @@ async def _close(upstream: Any) -> None:
             log.debug("Closing an upstream stream failed")
 
 
-async def _save(gw: Gateway, rec: RequestRecord, reserved: float = 0.0) -> None:
-    """Write the log row, then free the reservation it replaces. If the write fails the
-    reservation stays held (paid room shrinks until restart) rather than spend going unseen."""
+async def _save(gw: Gateway, rec: RequestRecord) -> None:
+    """Write request metadata and settle all attached reservations in one transaction.
+
+    Args:
+        gw: Gateway providing the ledger.
+        rec: Completed request and attempts.
+    """
     try:
         await gw.ledger.record(rec)
-    except Exception:  # noqa: BLE001
-        log.error(
-            "Could not write the request log for app=%s; keeping $%.4f reserved", rec.app, reserved
-        )
-        return
-    if reserved:
-        gw.spend.release(reserved)
+    except Exception:  # noqa: BLE001 - pending reservations survive failures and restarts
+        log.error("Could not write the request log for app=%s", rec.app)
 
 
-def _save_later(gw: Gateway, rec: RequestRecord, reserved: float = 0.0) -> None:
-    # The client may have hung up (task cancelled), so log in a separate task.
-    task = asyncio.get_running_loop().create_task(_save(gw, rec, reserved))
+def _save_later(gw: Gateway, rec: RequestRecord) -> None:
+    """Schedule a ledger write independent of the HTTP request's cancellation.
+
+    Args:
+        gw: Gateway providing the ledger.
+        rec: Completed request and attempts.
+    """
+    task = asyncio.get_running_loop().create_task(_save(gw, rec))
     _background.add(task)
     task.add_done_callback(_background.discard)
 
 
 async def drain(wait_s: float = 5.0) -> None:
-    """At shutdown: let pending log writes finish."""
+    """Wait briefly for background ledger writes during shutdown.
+
+    Args:
+        wait_s: Maximum wait in seconds.
+    """
     if _background:
         await asyncio.wait(set(_background), timeout=wait_s)
 
@@ -276,14 +412,31 @@ async def drain(wait_s: float = 5.0) -> None:
 @dataclass
 class Carry:
     """Charges from paid attempts that failed but may have been billed (timeout, 5xx). They
-    are added to the request's own log row, and their reservations held until it is saved."""
+    are added to the request's own log row, and their reservations held until it is saved.
+
+    Attributes:
+        cost: Known or conservatively booked charges from previous attempts.
+        credit_refusal: Last provider credit refusal when admission skips an upload.
+    """
 
     cost: float = 0.0
-    reserved: float = 0.0
     credit_refusal: str | None = None  # why a credit-checked model was skipped, for the 402
 
 
-async def run(gw: Gateway, job: Job):
+async def run(gw: Gateway, job: Job, *, release_slot: Callable[[], None] | None = None):
+    """Run a validated request, taking a slot unless upload intake already took it.
+
+    Args:
+        gw: Active gateway.
+        job: Validated request and app policy.
+        release_slot: Optional idempotent release for a pre-admitted request.
+
+    Returns:
+        The JSON, audio or streaming response.
+
+    Raises:
+        GatewayError: No eligible provider could serve the request.
+    """
     started = time.monotonic()
     total = (
         gw.catalog.transcription_timeout_seconds
@@ -293,8 +446,19 @@ async def run(gw: Gateway, job: Job):
     deadline = started + total
     attempts: list[Attempt] = []
     carry = Carry()
+    billing_id = uuid.uuid4().hex
 
     def record(status: str, cost_usd: float = 0.0, **kw) -> RequestRecord:
+        """Build the final metadata and assign the last attempt's cost.
+
+        Args:
+            status: Overall request outcome.
+            cost_usd: Cost of the last attempt.
+            **kw: Additional request metadata.
+
+        Returns:
+            The sanitized record to write.
+        """
         # cost_usd is the last attempt's charge (the one that answered, streamed or was left
         # when the client went away); earlier attempts' charges are already on their own.
         if cost_usd and attempts:
@@ -309,11 +473,12 @@ async def run(gw: Gateway, job: Job):
             attempts=list(attempts),
             latency_ms=int((time.monotonic() - started) * 1000),
             cost_usd=cost_usd + carry.cost,
+            billing_id=billing_id,
             **kw,
         )
 
     try:
-        release_slot = gw.slots.take(job.app.name)
+        release_slot = release_slot or gw.slots.take(job.app.name)
     except GatewayError as exc:
         exc.headers |= _headers(job, None, attempts)
         await _save(gw, record("error", error=exc.code))
@@ -335,14 +500,30 @@ async def run(gw: Gateway, job: Job):
 
 
 async def _hold_credits(gw, job, entry, api_key, attempts, record, carry, deadline):
-    """For a provider with a credit plan: measure the file and hold its credits. Returns the
-    Hold, or None if this model is skipped (credits short, or they couldn't be read). Raises
-    TimeoutError, with nothing held, if the check runs past the request's deadline."""
+    """Measure the audio file and check and reserve its provider credits before upload.
+
+    Args:
+        gw: Active gateway state.
+        job: Validated gateway request.
+        entry: Candidate with a configured provider credit plan
+        api_key: Credential for the usage check
+        attempts: Mutable list where credit refusals are recorded
+        record: Callback for building request metadata
+        carry: Cross-attempt cost and credit refusal information
+        deadline: Absolute monotonic request deadline.
+
+    Returns:
+        A credit hold or None when this provider must be skipped.
+
+    Raises:
+        TimeoutError: Credit admission ran out of time.
+        GatewayError: The upload's duration could not be read.
+    """
     try:
         seconds = job.audio.seconds()
     except transcribe.UnreadableAudio:
         attempts.append(Attempt(entry.model, "audio_unreadable"))
-        await _save(gw, record("error", error="audio_unreadable"), carry.reserved)
+        await _save(gw, record("error", error="audio_unreadable"))
         raise GatewayError(
             400,
             f"HailIQ couldn't read this file's length, so it can't check the {entry.provider} "
@@ -387,22 +568,35 @@ async def _hold_credits(gw, job, entry, api_key, attempts, record, carry, deadli
 
 
 async def _try_models(gw, job, chosen, attempts, record, carry, deadline, release_slot):
+    """Dispatch eligible fallback attempts and return or commit their final response.
+
+    Args:
+        gw: Active gateway.
+        job: Validated request.
+        chosen: Policy-eligible candidates in priority order.
+        attempts: Mutable request attempt log.
+        record: Callback that builds the final request record.
+        carry: Charges carried across fallbacks.
+        deadline: Absolute monotonic gateway deadline.
+        release_slot: Idempotent release for the admitted request.
+
+    Returns:
+        The winning provider response.
+
+    Raises:
+        GatewayError: The request could not be completed.
+    """
     for entry in chosen:
-        if gw.cooldowns.blocked(model_key(entry.model)) or gw.cooldowns.blocked(
-            provider_key(entry.provider)
-        ):
-            attempts.append(Attempt(entry.model, "skipped_cooldown"))
-            continue
-        api_key = gw.settings.key_for(entry.provider)
+        api_key, refusal = operational_key(gw, entry)
         if not api_key:
-            attempts.append(Attempt(entry.model, "no_key"))
+            attempts.append(Attempt(entry.model, refusal))
             continue
         remaining = deadline - time.monotonic()
         if remaining < 1:
             attempts.append(Attempt(entry.model, "deadline"))
             break
 
-        params, reserved = job.params, 0.0
+        params, reserved, reservation_id = job.params, 0.0, None
         if entry.tier == "paid":
             params = _paid_params(gw, job.params)
             try:
@@ -415,10 +609,22 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 )
                 attempts.append(Attempt(entry.model, "no_price"))
                 continue
-            if not await gw.spend.reserve(estimate, gw.catalog.monthly_paid_cap_usd):
+            reservation_id = uuid.uuid4().hex
+            try:
+                admitted = await gw.ledger.reserve_paid(
+                    reservation_id, estimate, gw.catalog.monthly_paid_cap_usd
+                )
+            except sqlite3.Error:
+                log.error("Spend log unreadable: paid calls are refused until it works")
+                admitted = False
+            if not admitted:
                 attempts.append(Attempt(entry.model, "cap_reached"))
                 continue
             reserved = estimate
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                attempts.append(Attempt(entry.model, "deadline", reservation_id=reservation_id))
+                break
 
         hold = None
         if job.kind == "transcription" and entry.provider in gw.catalog.credit_plans:
@@ -442,41 +648,45 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
         upstream = None
         buffered: list[dict[str, Any]] = []
         try:
-            if job.kind == "transcription":
-                # One attempt may use what's left of the deadline: audio takes a while.
-                response = await transcribe.call(entry, job.audio, api_key, remaining)
-            else:
-                response = await providers.complete(
-                    entry,
-                    job.messages,
-                    params,
-                    api_key,
-                    min(gw.catalog.request_timeout_seconds, remaining),
-                    stream=job.stream,
-                )
+            with anyio.fail_after(max(0, deadline - time.monotonic())):
+                if job.kind == "transcription":
+                    response = await transcribe.call(entry, job.audio, api_key, remaining)
+                else:
+                    response = await providers.complete(
+                        entry,
+                        job.messages,
+                        params,
+                        api_key,
+                        min(gw.catalog.request_timeout_seconds, remaining),
+                        stream=job.stream,
+                    )
             if job.stream:
                 upstream = response
                 iterator = response.__aiter__()
-                with anyio.fail_after(max(0.1, deadline - time.monotonic())):
-                    while True:
-                        chunk = providers.clean(
-                            (await iterator.__anext__()).model_dump(), entry.model
-                        )
-                        buffered.append(chunk)
-                        if _meaningful(chunk):
-                            break
+                while True:
+                    chunk = await _next_chunk(iterator, entry, deadline)
+                    buffered.append(chunk)
+                    if _meaningful(chunk):
+                        break
         except BaseException as exc:
             if not isinstance(exc, Exception):  # cancelled: the client went away
                 if hold is not None:
                     hold.done()  # the provider may still finish and charge the credits
                 if upstream is not None:
                     await _close(upstream)
-                attempts.append(Attempt(entry.model, "client_disconnected", None, _ms(t0)))
+                attempts.append(
+                    Attempt(
+                        entry.model,
+                        "client_disconnected",
+                        None,
+                        _ms(t0),
+                        reservation_id=reservation_id,
+                    )
+                )
                 # The provider may still bill the call it was working on: book the worst case.
                 _save_later(
                     gw,
                     record("error", error="client_disconnected", cost_usd=reserved),
-                    reserved + carry.reserved,
                 )
                 raise
             if upstream is not None:
@@ -489,8 +699,16 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 exc = litellm.Timeout("no output before the deadline", entry.model, entry.provider)
             failure = providers.classify(exc, entry)
             if hold is not None:  # refused up front: nothing was used; otherwise it may have been
-                hold.cancel() if failure.outcome in _REFUSED_BEFORE_WORK else hold.done()
-            attempts.append(Attempt(entry.model, failure.outcome, failure.http_status, _ms(t0)))
+                hold.cancel() if failure.outcome in providers.REFUSED_BEFORE_WORK else hold.done()
+            attempts.append(
+                Attempt(
+                    entry.model,
+                    failure.outcome,
+                    failure.http_status,
+                    _ms(t0),
+                    reservation_id=reservation_id,
+                )
+            )
             log.warning(
                 "request=%s app=%s alias=%s model=%s outcome=%s http=%s",
                 job.request_id,
@@ -500,15 +718,17 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 failure.outcome,
                 failure.http_status,
             )
-            if reserved:
-                if failure.outcome in _REFUSED_BEFORE_WORK:
-                    gw.spend.release(reserved)  # refused up front: nothing was billed
-                else:  # it may have been billed: book the worst case with this request
+            if reservation_id:
+                if failure.outcome in providers.REFUSED_BEFORE_WORK:
+                    try:
+                        await gw.ledger.refuse_paid(reservation_id)
+                    except sqlite3.Error:
+                        log.error("Could not release refused paid reservation")
+                else:
                     carry.cost += reserved
-                    carry.reserved += reserved
                     attempts[-1].cost_usd = reserved
             if not failure.retryable:
-                await _save(gw, record("error", error=failure.code), carry.reserved)
+                await _save(gw, record("error", error=failure.code))
                 raise GatewayError(
                     failure.status,
                     failure.message,
@@ -520,11 +740,11 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
             _cool_down(gw, entry, failure)
             continue
 
-        attempts.append(Attempt(entry.model, "ok", 200, _ms(t0)))
+        attempts.append(Attempt(entry.model, "ok", 200, _ms(t0), reservation_id=reservation_id))
         if hold is not None:
             hold.done()
         if job.stream:
-            gen = _stream(
+            return _stream_response(
                 gw,
                 job,
                 entry,
@@ -534,16 +754,8 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 record,
                 attempts,
                 reserved,
-                reserved + carry.reserved,
+                deadline,
                 release_slot,
-            )
-            # If the client leaves before the body starts, the generator never runs its
-            # finally: free the app's slot when it is garbage-collected.
-            weakref.finalize(gen, release_slot)
-            return StreamingResponse(
-                gen,
-                media_type="text/event-stream",
-                headers=_headers(job, entry, attempts) | {"Cache-Control": "no-cache"},
             )
 
         if job.kind == "transcription":
@@ -551,7 +763,6 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
             await _save(
                 gw,
                 record("ok", model_used=entry.model, audio_seconds=data["duration"]),
-                carry.reserved,
             )
             log.info(
                 "request=%s app=%s alias=%s model=%s ok attempts=%d",
@@ -575,7 +786,6 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 completion_tokens=usage.get("completion_tokens"),
                 cost_usd=reserved if cost is None else cost,
             ),
-            reserved + carry.reserved,
         )
         log.info(
             "request=%s app=%s alias=%s model=%s ok attempts=%d",
@@ -601,7 +811,7 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
         tried = ", ".join(f"{a.model} ({a.outcome})" for a in attempts)
         status, code = 503, "all_models_failed"
         message = f"Every model behind '{job.alias}' failed: {tried}."
-    await _save(gw, record("error", error=code), carry.reserved)
+    await _save(gw, record("error", error=code))
     raise GatewayError(
         status,
         message,
@@ -613,76 +823,201 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
 
 
 def _cool_down(gw: Gateway, entry: ModelEntry, failure: providers.Failure) -> None:
+    """Apply the model or provider cooldown requested by the failure classification.
+
+    Args:
+        gw: Active gateway state.
+        entry: Attempted model
+        failure: Classified error indicating the scope to block.
+    """
     if failure.cooldown == "model":
         gw.cooldowns.block(model_key(entry.model), gw.catalog.cooldown_seconds)
     elif failure.cooldown == "provider":
         gw.cooldowns.block(provider_key(entry.provider), gw.catalog.cooldown_seconds)
 
 
-async def _stream(
-    gw, job, entry, upstream, iterator, buffered, record, attempts, reserved, held, release_slot
-) -> AsyncIterator[str]:
-    """`reserved` is this call's worst case (booked if no usage arrives); `held` is every
-    reservation the request still holds, freed once its log row is written."""
+async def _next_chunk(iterator, entry: ModelEntry, deadline: float) -> dict[str, Any]:
+    """Read and clean one chunk within the request's absolute deadline.
+
+    Args:
+        iterator: Upstream async iterator.
+        entry: Model producing the stream.
+        deadline: Absolute monotonic expiry.
+
+    Returns:
+        The normalized chunk.
+
+    Raises:
+        TimeoutError: The gateway deadline passed.
+        StopAsyncIteration: The provider finished the stream.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    with anyio.fail_after(remaining):
+        chunk = await anext(iterator)
+    return providers.clean(chunk.model_dump(), entry.model)
+
+
+class GatewayStream(StreamingResponse):
+    """A streaming response that owns upstream and billing cleanup from construction."""
+
+    def __init__(self, body, finalize, deadline: float, headers: dict[str, str]):
+        """Attach the stream and its response-lifetime finalizer.
+
+        Args:
+            body: Async SSE iterator.
+            finalize: Idempotent async cleanup callback.
+            deadline: Monotonic limit for delivering normal SSE data.
+            headers: Gateway response headers.
+        """
+        super().__init__(body, media_type="text/event-stream", headers=headers)
+        self.finalize = finalize
+        self.deadline = deadline
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Serve SSE and finalize even when the first send fails.
+
+        Args:
+            scope: ASGI connection scope.
+            receive: ASGI request receiver.
+            send: ASGI response sender.
+
+        Raises:
+            ClientDisconnect: The downstream transport closes while sending.
+            TimeoutError: Sending response data exceeds the transport deadline.
+        """
+
+        async def bounded_send(message) -> None:
+            """Bound transport writes, allowing a short window for terminal frames.
+
+            Args:
+                message: ASGI headers or SSE body to send.
+
+            Raises:
+                TimeoutError: The ASGI transport does not send the message by its deadline.
+            """
+            body = message.get("body", b"")
+            terminal = not message.get("more_body") or body.startswith(b'data: {"error":')
+            remaining = self.deadline - time.monotonic()
+            with anyio.fail_after(max(1.0, remaining) if terminal else max(0, remaining)):
+                await send(message)
+
+        try:
+            await super().__call__(scope, receive, bounded_send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.finalize()
+
+
+def _stream_response(
+    gw, job, entry, upstream, iterator, buffered, record, attempts, reserved, deadline, release_slot
+) -> GatewayStream:
+    """Build the SSE iterator and attach its lifetime to the HTTP response.
+
+    Args:
+        gw: Active gateway.
+        job: Validated request.
+        entry: Model committed to the stream.
+        upstream: Provider stream to close.
+        iterator: Provider iterator, after the first meaningful output.
+        buffered: Chunks read before committing to this provider.
+        record: Callback building the sanitized request record.
+        attempts: Mutable provider attempt log.
+        reserved: Worst-case dollars for this attempt.
+        deadline: Absolute monotonic request deadline.
+        release_slot: Idempotent release for the app's slot.
+
+    Returns:
+        Streaming response owning upstream, slot and reservation cleanup.
+    """
     usage: dict[str, Any] = {}
-    status, error = "ok", None
-    try:
-        pending = list(buffered)
-        while True:
-            if pending:
-                data = pending.pop(0)
-            else:
-                try:
-                    data = providers.clean((await iterator.__anext__()).model_dump(), entry.model)
-                except StopAsyncIteration:
-                    break
-            if data.get("usage"):
-                usage = data["usage"]
-            if not data.get("choices") and not job.wants_usage:
-                continue  # the usage-only final chunk: OpenAI sends it only when asked
-            yield f"data: {json.dumps(data)}\n\n"
-        yield "data: [DONE]\n\n"
-    except Exception as exc:  # noqa: BLE001 - too late to fall back once tokens are out
-        failure = providers.classify(exc, entry)
-        status, error = "error", f"stream_{failure.outcome}"
-        attempts[-1].outcome = f"stream_{failure.outcome}"  # it was logged ok at first output
-        _cool_down(gw, entry, failure)
-        log.warning(
-            "request=%s app=%s model=%s stream broke: outcome=%s",
-            job.request_id,
-            job.app.name,
-            entry.model,
-            failure.outcome,
-        )
-        body = error_body(
-            f"The stream from {entry.provider} broke off: {failure.message}",
-            "api_error",
-            "stream_interrupted",
-        )
-        yield f"data: {json.dumps(body)}\n\n"
-    except BaseException:
-        status, error = "error", "client_disconnected"
-        attempts[-1].outcome = "client_disconnected"
-        raise
-    finally:
-        await _close(upstream)
-        release_slot()
-        cost = providers.cost_usd(entry, usage) if usage else None
-        if cost is None:
-            cost = reserved  # paid and no usage seen: book the worst case
-        _save_later(
-            gw,
-            record(
-                status,
-                model_used=entry.model,
-                error=error,
-                prompt_tokens=usage.get("prompt_tokens"),
-                completion_tokens=usage.get("completion_tokens"),
-                cost_usd=cost,
-            ),
-            held,
-        )
+    status, error = "error", "client_disconnected"
+    finalized = False
+
+    async def finalize() -> None:
+        """Close the provider, release the slot and schedule settlement once."""
+        nonlocal finalized
+        if finalized:
+            return
+        finalized = True
+        try:
+            await _close(upstream)
+        finally:
+            release_slot()
+            if error:
+                attempts[-1].outcome = error
+            cost = providers.cost_usd(entry, usage) if usage else None
+            _save_later(
+                gw,
+                record(
+                    status,
+                    model_used=entry.model,
+                    error=error,
+                    prompt_tokens=usage.get("prompt_tokens"),
+                    completion_tokens=usage.get("completion_tokens"),
+                    cost_usd=reserved if cost is None else cost,
+                ),
+            )
+
+    async def body() -> AsyncIterator[str]:
+        """Yield normalized SSE data and set the final outcome for response cleanup.
+
+        Yields:
+            Provider chunks, the completion marker or a terminal SSE error.
+        """
+        nonlocal usage, status, error
+        pending = iter(buffered)
+        try:
+            while True:
+                data = next(pending, None)
+                if data is None:
+                    try:
+                        data = await _next_chunk(iterator, entry, deadline)
+                    except StopAsyncIteration:
+                        break
+                if data.get("usage"):
+                    usage = data["usage"]
+                if not data.get("choices") and not job.wants_usage:
+                    continue
+                yield f"data: {json.dumps(data)}\n\n"
+            yield "data: [DONE]\n\n"
+            status, error = "ok", None
+        except Exception as exc:  # noqa: BLE001 - headers are committed; use an SSE error
+            if isinstance(exc, TimeoutError):
+                exc = litellm.Timeout("gateway stream deadline", entry.model, entry.provider)
+            failure = providers.classify(exc, entry)
+            status, error = "error", f"stream_{failure.outcome}"
+            _cool_down(gw, entry, failure)
+            log.warning(
+                "request=%s app=%s model=%s stream broke: outcome=%s",
+                job.request_id,
+                job.app.name,
+                entry.model,
+                failure.outcome,
+            )
+            payload = error_body(
+                f"The stream from {entry.provider} broke off: {failure.message}",
+                "api_error",
+                "stream_interrupted",
+            )
+            yield f"data: {json.dumps(payload)}\n\n"
+
+    return GatewayStream(
+        body(),
+        finalize,
+        deadline,
+        _headers(job, entry, attempts) | {"Cache-Control": "no-cache"},
+    )
 
 
 def _ms(t0: float) -> int:
+    """Measure elapsed time from the monotonic clock.
+
+    Args:
+        t0: Start time from the monotonic clock.
+
+    Returns:
+        Elapsed milliseconds, with a minimum of one.
+    """
     return max(1, int((time.monotonic() - t0) * 1000))

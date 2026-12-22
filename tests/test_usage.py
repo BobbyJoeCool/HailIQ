@@ -1,3 +1,5 @@
+"""Admin-only usage reporting, totals and date filtering tests."""
+
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
@@ -14,16 +16,47 @@ MONTH = month_start_iso()
 
 
 def admin(key: str = ADMIN_KEY) -> dict[str, str]:
+    """Build the Authorization header for a usage request.
+
+    Args:
+        key: Admin credential for the test request.
+
+    Returns:
+        A bearer header for the supplied admin key.
+    """
     return {"Authorization": f"Bearer {key}"}
 
 
 @pytest.fixture
 def usage_client(settings, registry, ledger):
+    """Attach the admin key and create an HTTP client for usage routes.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+
+    Returns:
+        The configured gateway client.
+    """
     settings.hailiq_admin_key = SecretStr(ADMIN_KEY)
     return TestClient(create_app(settings, registry, CATALOG, ledger))
 
 
 def rec(app="localdeviq", status="ok", model="groq/fast-a", cost=0.0, ts=None, **kw):
+    """Create a request record for usage aggregation fixtures.
+
+    Args:
+        app: App associated with the request
+        status: Final request outcome
+        model: Provider model that served it
+        cost: Dollar charge to record
+        ts: UTC timestamp for the request.
+        **kw: Keyword arguments supplied by the operation under test.
+
+    Returns:
+        A metadata-only request record.
+    """
     fields = dict(
         app=app,
         endpoint="chat",
@@ -44,6 +77,12 @@ def rec(app="localdeviq", status="ok", model="groq/fast-a", cost=0.0, ts=None, *
 
 
 def test_admin_key_reads_usage(usage_client, ledger):
+    """Allow the configured administrator key to read aggregated usage.
+
+    Args:
+        usage_client: Client with the admin key configured for the usage API.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     ledger._record(rec(attempts=[Attempt("groq/fast-a", "ok", 200)]))
     ledger._record(
         rec(
@@ -107,6 +146,12 @@ def test_admin_key_reads_usage(usage_client, ledger):
 
 
 def test_usage_counts_real_requests_and_never_content(usage_client, provider):
+    """Aggregate recorded requests and ensure prompt and reply data are absent.
+
+    Args:
+        usage_client: Client with the admin key configured for the usage API.
+        provider: Stub chat provider with a programmable response and call history.
+    """
     private = "my private transcript about the merger"
     r = usage_client.post(
         "/v1/chat/completions",
@@ -121,6 +166,12 @@ def test_usage_counts_real_requests_and_never_content(usage_client, provider):
 
 
 def test_since_filters_and_month_stays_the_calendar_month(usage_client, ledger):
+    """Filter request totals by since while keeping the budget scoped to the UTC month.
+
+    Args:
+        usage_client: Client with the admin key configured for the usage API.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     ledger._record(rec(ts="2020-01-05T00:00:00Z", cost=9.0))
     ledger._record(rec(cost=0.5))
     all_time = usage_client.get("/usage?since=2020-01-01", headers=admin()).json()
@@ -132,6 +183,11 @@ def test_since_filters_and_month_stays_the_calendar_month(usage_client, ledger):
 
 
 def test_empty_log_reads_as_zeroes(usage_client):
+    """Return zero values throughout an empty usage report.
+
+    Args:
+        usage_client: Client with the admin key configured for the usage API.
+    """
     body = usage_client.get("/usage", headers=admin()).json()
     assert body["totals"]["requests"] == 0
     assert body["by_app"] == body["by_model"] == body["errors"] == body["exhausted"] == []
@@ -147,10 +203,21 @@ def test_empty_log_reads_as_zeroes(usage_client):
     ],
 )
 def test_parse_since(value, expected):
+    """Normalize usage query dates and timezone offsets to UTC.
+
+    Args:
+        value: Input value selected for this case.
+        expected: Expected value for the parameterized case.
+    """
     assert parse_since(value) == expected
 
 
 def test_bad_since_is_400(usage_client):
+    """Return HTTP 400 for a usage query with an invalid start date.
+
+    Args:
+        usage_client: Client with the admin key configured for the usage API.
+    """
     r = usage_client.get("/usage?since=last-tuesday", headers=admin())
     assert r.status_code == 400
     assert r.json()["error"]["code"] == "invalid_since"
@@ -159,12 +226,22 @@ def test_bad_since_is_400(usage_client):
 
 
 def test_no_key_is_401(usage_client):
+    """Reject a usage request without a bearer credential with HTTP 401.
+
+    Args:
+        usage_client: Client with the admin key configured for the usage API.
+    """
     r = usage_client.get("/usage")
     assert r.status_code == 401
     assert r.json()["error"]["code"] == "missing_api_key"
 
 
 def test_wrong_key_is_401(usage_client):
+    """Reject an invalid admin credential with HTTP 401.
+
+    Args:
+        usage_client: Client with the admin key configured for the usage API.
+    """
     r = usage_client.get("/usage", headers=admin("hqa_not-the-admin-key-000000000000"))
     assert r.status_code == 401
     assert r.json()["error"]["code"] == "invalid_api_key"
@@ -172,12 +249,23 @@ def test_wrong_key_is_401(usage_client):
 
 @pytest.mark.parametrize("key", ["hq_test-good-key", SCRIBE_KEY, DISABLED_KEY])
 def test_app_keys_are_403(usage_client, key):
+    """Refuse usage access to authenticated app keys with HTTP 403.
+
+    Args:
+        usage_client: Client with the admin key configured for the usage API.
+        key: Provider credential for the request.
+    """
     r = usage_client.get("/usage", headers=auth(key))
     assert r.status_code == 403
     assert r.json()["error"]["code"] == "admin_key_required"
 
 
 def test_admin_key_is_not_an_app_key(usage_client):
+    """Reject the administrator credential on the app-only chat endpoint.
+
+    Args:
+        usage_client: Client with the admin key configured for the usage API.
+    """
     r = usage_client.post(
         "/v1/chat/completions",
         json={"model": "fast", "messages": [{"role": "user", "content": "hi"}]},
@@ -187,6 +275,11 @@ def test_admin_key_is_not_an_app_key(usage_client):
 
 
 def test_usage_is_off_without_an_admin_key(client):
+    """Return the disabled usage state when no admin credential is configured.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+    """
     r = client.get("/usage", headers=admin())
     assert r.status_code == 503
     assert r.json()["error"]["code"] == "admin_key_not_configured"
@@ -194,12 +287,20 @@ def test_usage_is_off_without_an_admin_key(client):
 
 
 def test_short_admin_key_is_refused_at_startup():
+    """Reject admin credentials shorter than the configured minimum during settings validation."""
     with pytest.raises(ValidationError, match="at least 24"):
         Settings(_env_file=None, hailiq_admin_key="hunter2")
     assert Settings(_env_file=None, hailiq_admin_key="  ").hailiq_admin_key is None
 
 
 def test_new_admin_key_is_printed_not_stored(tmp_path, capsys, monkeypatch):
+    """Generate and print a new admin key without writing it into the app registry.
+
+    Args:
+        tmp_path: Temporary test directory.
+        capsys: Pytest capture fixture for command output.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
     monkeypatch.chdir(tmp_path)
     assert new_key_main(["--admin"]) == 0
     out = capsys.readouterr().out
@@ -210,5 +311,6 @@ def test_new_admin_key_is_printed_not_stored(tmp_path, capsys, monkeypatch):
 
 
 def test_admin_flag_rejects_an_app_name():
+    """Reject CLI arguments that combine admin key generation with an application name."""
     with pytest.raises(SystemExit):
         new_key_main(["--admin", "lensiq"])

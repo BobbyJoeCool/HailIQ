@@ -1,3 +1,5 @@
+"""SQLite snapshot creation, retention, validation and recovery tests."""
+
 import sqlite3
 
 import pytest
@@ -10,6 +12,12 @@ from tests.conftest import CATALOG, auth
 
 
 def record(ledger, app="localdeviq"):
+    """Write a synthetic request to the live test ledger.
+
+    Args:
+        ledger: Isolated SQLite ledger used for the test records.
+        app: App name assigned to the request.
+    """
     ledger._record(
         RequestRecord(
             app=app,
@@ -24,11 +32,26 @@ def record(ledger, app="localdeviq"):
 
 
 def count(path) -> int:
+    """Count stored requests in a fixture snapshot.
+
+    Args:
+        path: Path to the backup database.
+
+    Returns:
+        The number of request rows in the SQLite file.
+    """
     with sqlite3.connect(path) as conn:
         return conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
 
 
 def test_backup_copies_the_log(tmp_path, ledger, settings):
+    """Create a consistent snapshot of the request ledger.
+
+    Args:
+        tmp_path: Temporary test directory.
+        ledger: Isolated SQLite ledger used for the test records.
+        settings: Isolated gateway settings and temporary data paths.
+    """
     record(ledger)
     record(ledger)
     path = backup(settings.hailiq_db_path, tmp_path / "backups", today="2026-12-13")
@@ -38,6 +61,13 @@ def test_backup_copies_the_log(tmp_path, ledger, settings):
 
 
 def test_backup_keeps_the_newest_14(tmp_path, ledger, settings):
+    """Prune older dated backups while preserving the latest fourteen.
+
+    Args:
+        tmp_path: Temporary test directory.
+        ledger: Isolated SQLite ledger used for the test records.
+        settings: Isolated gateway settings and temporary data paths.
+    """
     record(ledger)
     folder = tmp_path / "backups"
     for day in range(1, 21):
@@ -51,12 +81,24 @@ def test_backup_keeps_the_newest_14(tmp_path, ledger, settings):
 
 
 def test_backup_without_a_log_fails(tmp_path):
+    """Reject backup when the live SQLite file does not exist.
+
+    Args:
+        tmp_path: Temporary test directory.
+    """
     with pytest.raises(BackupError, match="No request log"):
         backup(tmp_path / "missing.db", tmp_path / "backups")
 
 
 def test_restore_brings_back_a_working_gateway(tmp_path, settings, registry, provider):
-    """Done when: a backup restores into a working HailIQ."""
+    """Done when: a backup restores into a working HailIQ.
+
+    Args:
+        tmp_path: Temporary test directory.
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        provider: Stub chat provider with a programmable response and call history.
+    """
     db = settings.hailiq_db_path
     ledger = Ledger(db)
     record(ledger, app="from-last-night")
@@ -83,6 +125,13 @@ def test_restore_brings_back_a_working_gateway(tmp_path, settings, registry, pro
 
 
 def test_restore_refuses_a_damaged_backup(tmp_path, settings, ledger):
+    """Protect the active ledger from replacement with a damaged snapshot.
+
+    Args:
+        tmp_path: Temporary test directory.
+        settings: Isolated gateway settings and temporary data paths.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     record(ledger)
     bad = tmp_path / "hailiq-2026-12-12.db"
     bad.write_bytes(b"this is not sqlite" * 100)
@@ -92,11 +141,24 @@ def test_restore_refuses_a_damaged_backup(tmp_path, settings, ledger):
 
 
 def test_restore_refuses_a_missing_backup(tmp_path, settings):
+    """Return a restore error when the requested snapshot is absent.
+
+    Args:
+        tmp_path: Temporary test directory.
+        settings: Isolated gateway settings and temporary data paths.
+    """
     with pytest.raises(BackupError, match="No backup"):
         restore(tmp_path / "nope.db", settings.hailiq_db_path)
 
 
 def test_restore_over_a_live_log_keeps_the_old_one(tmp_path, settings, ledger):
+    """Archive the previous database before replacing it with the restored snapshot.
+
+    Args:
+        tmp_path: Temporary test directory.
+        settings: Isolated gateway settings and temporary data paths.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     db = settings.hailiq_db_path
     record(ledger, app="old")
     saved = backup(db, tmp_path / "backups", today="2026-12-12")
@@ -108,6 +170,13 @@ def test_restore_over_a_live_log_keeps_the_old_one(tmp_path, settings, ledger):
 
 
 def test_restore_refuses_a_database_that_is_not_a_hailiq_log(tmp_path, settings, ledger):
+    """Reject a SQLite file that lacks the expected HailIQ schema.
+
+    Args:
+        tmp_path: Temporary test directory.
+        settings: Isolated gateway settings and temporary data paths.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     record(ledger)
     other = tmp_path / "other.db"
     with sqlite3.connect(other) as conn:
@@ -118,6 +187,13 @@ def test_restore_refuses_a_database_that_is_not_a_hailiq_log(tmp_path, settings,
 
 
 def test_backups_use_their_own_staging_file(tmp_path, settings, ledger):
+    """Keep a backup's temporary file distinct from another operation's staging file.
+
+    Args:
+        tmp_path: Temporary test directory.
+        settings: Isolated gateway settings and temporary data paths.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     record(ledger)
     folder = tmp_path / "backups"
     folder.mkdir()

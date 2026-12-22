@@ -1,3 +1,4 @@
+# Run Python lint, formatting, tests and dependency auditing for repository changes.
 name: CI
 
 on:

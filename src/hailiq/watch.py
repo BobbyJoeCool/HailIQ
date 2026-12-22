@@ -1,22 +1,14 @@
-"""`hailiq-watch-models`: the weekly model report. It finds problems and suggests changes;
-a person makes them. Nothing here edits models.yaml.
+"""Discover model changes and report the weekly health of configured routes.
 
-Weekly on Voyager:
-    docker compose exec -T hailiq hailiq-watch-models
+Verified free routes are probed for an answer and for tool calls where tagged. Provider
+listings are compared with the catalog and last week's snapshot. A missing listing confirms
+retirement only when the probe reports model-not-found. Other absences remain unconfirmed,
+paid and unchecked, or known to answer.
 
-1. Probes every free model in models.yaml (a plain reply, and a tool call for `tools: true`).
-2. Asks each provider for the models its key can use, and compares:
-   - gone: in models.yaml, not listed by the provider, and not answering
-   - unlisted: not in the provider's list but answering (an alias like `*-latest` that the
-     list leaves out), or paid and so not probed: worth a manual check, not an alert
-   - new:  listed now but not last week (first run only saves the list)
-3. Suggests replacements for gone models (same provider, closest name) and probes the
-   suggestions and new models that look free. Paid models are never probed.
-4. Writes data/reports/models-<date>.md and sends a short summary to ntfy.
-
-Suggested entries always say `data: may-train`: check the provider's terms before changing it.
-Only models the provider's list proves free (OpenRouter :free, all prices zero) are probed;
-others are listed as leads to check by hand.
+The report offers catalog-ready replacements from passing, verified routes with the required
+capabilities. Newly listed routes remain discovery leads until their credential and endpoint
+are verified. The command writes a dated Markdown report and listing snapshot and sends a
+short status summary to the configured ntfy topic.
 """
 
 import argparse
@@ -38,13 +30,18 @@ from .config import PROVIDER_MODEL_LISTS, Settings, get_settings
 from .keystore import KeyStoreError
 from .notify import notify
 
-MAX_PROBES = 12  # new or suggested models probed per run, to stay inside free limits
 SUGGESTIONS = 3
 
 
 @dataclass(frozen=True)
 class Listed:
-    """One model a provider lists. free/tools are known only where the provider says."""
+    """One model a provider lists. free/tools are known only where the provider says.
+
+    Attributes:
+        id: Provider-native model identifier.
+        free: Whether public listing metadata established zero pricing.
+        tools: Whether the listing reports tool support.
+    """
 
     id: str
     free: bool | None = None
@@ -53,6 +50,14 @@ class Listed:
 
 @dataclass
 class Listing:
+    """Record a provider's model enumeration or the safe reason it could not be read.
+
+    Attributes:
+        provider: Provider whose model list was checked.
+        models: Normalized entries indexed by provider-native ID.
+        error: Safe explanation when discovery did not produce a usable listing.
+    """
+
     provider: str
     models: dict[str, Listed] = field(default_factory=dict)
     error: str | None = None  # why the list could not be read
@@ -60,23 +65,58 @@ class Listing:
 
 @dataclass(frozen=True)
 class Probe:
+    """Record a model's answers, tool-call results and typed health outcome.
+
+    Attributes:
+        answers: Outcome text for a basic health probe.
+        tools: Outcome text for a tool call when requested.
+        outcome: Typed basic probe result used for retirement classification.
+        entry: Catalog entry used for the probe, when available.
+    """
+
     answers: str  # "ok" or why not
     tools: str  # "ok", why not, or "" if not probed
+    outcome: str = "ok"
+    entry: ModelEntry | None = None
 
 
 @dataclass
 class Gone:
+    """Track an unlisted model, its aliases and replacement leads pending probe classification.
+
+    Attributes:
+        model: Configured model missing from the provider's discovery response.
+        aliases: Aliases that use the unlisted model.
+        suggestions: Ranked alternatives listed by the provider.
+        needs_tools: Whether a replacement must support tool calls.
+        status: Retirement, answering, unchecked paid or unconfirmed status.
+    """
+
     model: str
     aliases: list[str]
     suggestions: list[str]  # full LiteLLM model names, best first
     needs_tools: bool = False  # the gone model was tools: true, so a replacement must be too
-    # gone: unlisted and failing its probe | answers: unlisted but its probe passed (an alias
-    # the list leaves out) | not_probed: unlisted and paid, so it can't be probed for free
-    status: str = "gone"
+    # gone: model-not-found | answers: probe passed | not_probed: paid | unconfirmed: other
+    status: str = "unconfirmed"
 
 
 @dataclass
 class Report:
+    """Collect model probe outcomes, discovered and unlisted models, and checked provider lists.
+
+    Attributes:
+        date: Date label used in the report filename and heading.
+        failing: Configured models with safe probe failure descriptions.
+        checked: Number of configured free models assessed.
+        gone: Configured entries missing from a successful provider listing.
+        new: Newly discovered model IDs grouped by provider.
+        baseline: Saved entry counts for providers observed for the first time.
+        unchecked: Providers whose model lists were unavailable.
+        probes: Available health and tool results for model IDs.
+        tiers: Billing classifications suggested for discovery leads.
+        notes: Operational notes, such as a recovered listing snapshot error.
+    """
+
     date: str
     failing: list[tuple[str, str]]  # (model, reason) for models.yaml entries
     checked: int
@@ -90,14 +130,29 @@ class Report:
 
     @property
     def really_gone(self) -> list[Gone]:
+        """Select unlisted models whose probes confirmed model-not-found.
+
+        Returns:
+            Confirmed retirement entries.
+        """
         return [g for g in self.gone if g.status == "gone"]
 
     @property
     def unlisted(self) -> list[Gone]:
+        """Select missing entries without confirmed retirement.
+
+        Returns:
+            Unlisted models that answer, were skipped or failed inconclusively.
+        """
         return [g for g in self.gone if g.status != "gone"]
 
     @property
     def problems(self) -> bool:
+        """Check whether the report contains findings that warrant notice.
+
+        Returns:
+            Whether a configured probe failed or a retirement was confirmed.
+        """
         return bool(self.failing or self.really_gone)
 
 
@@ -105,7 +160,14 @@ class Report:
 
 
 def provider_id(model: str) -> tuple[str, str]:
-    """'groq/openai/gpt-oss-120b' -> ('groq', 'openai/gpt-oss-120b')."""
+    """Separate a LiteLLM model ID into provider and native model names.
+
+    Args:
+        model: Provider-qualified model ID.
+
+    Returns:
+        The provider prefix and provider-native model identifier.
+    """
     provider, _, rest = model.partition("/")
     return provider, rest
 
@@ -118,7 +180,14 @@ MAX_PAGES = 20
 
 
 def _openrouter_free(model: dict) -> bool | None:
-    """Free only if it is a :free model and every listed price is zero. None if unclear."""
+    """Check a listed OpenRouter model for zero pricing and the free variant suffix.
+
+    Args:
+        model: Raw entry from the OpenRouter model catalog.
+
+    Returns:
+        True for a proven free listing, False for a priced variant, or None when pricing is unclear.
+    """
     pricing = model.get("pricing")
     if not isinstance(pricing, dict) or not pricing:
         return None
@@ -130,6 +199,15 @@ def _openrouter_free(model: dict) -> bool | None:
 
 
 def parse_listing(provider: str, payload) -> dict[str, Listed]:
+    """Normalize an OpenAI-style or Gemini model list and filter malformed entries.
+
+    Args:
+        provider: Provider whose listing format is being decoded
+        payload: Decoded model listing from the provider.
+
+    Returns:
+        Provider-native model IDs paired with their listing metadata.
+    """
     if not isinstance(payload, dict):
         return {}
     items = payload.get("models" if provider == "gemini" else "data")
@@ -156,6 +234,16 @@ def parse_listing(provider: str, payload) -> dict[str, Listed]:
 
 
 async def fetch_listing(provider: str, key: str, client: httpx.AsyncClient) -> Listing:
+    """Fetch a provider's model list over HTTP, following Gemini pagination.
+
+    Args:
+        provider: Provider identifier.
+        key: Provider credential for the listing request
+        client: HTTP client for provider discovery.
+
+    Returns:
+        Normalized models or a safe failure in the listing result.
+    """
     url = PROVIDER_MODEL_LISTS[provider]
     listing = Listing(provider)
     try:
@@ -188,15 +276,31 @@ async def fetch_listing(provider: str, key: str, client: httpx.AsyncClient) -> L
 
 
 def guess_tier(catalog: Catalog, provider: str, listed: Listed) -> str:
-    """'free' only where the provider's own list proves it (an OpenRouter :free model with
-    every price zero). Elsewhere a key's billing can't be seen from here, so 'unknown':
-    those models are never probed automatically. Probe them by hand once added."""
+    """Infer a candidate's tier only from the supported listing metadata.
+
+    Args:
+        catalog: Catalog passed by the report builder
+        provider: Provider whose billing metadata is available
+        listed: Discovered model with optional free pricing information.
+
+    Returns:
+        The proposed tier, or unknown when account billing cannot be inferred.
+    """
     if provider == "openrouter":
         return "free" if listed.free else "paid"
     return "unknown"
 
 
 def _interesting(provider: str, listed: Listed) -> bool:
+    """Decide whether a discovery entry is relevant to the weekly report.
+
+    Args:
+        provider: Provider whose discovery list is being filtered
+        listed: Discovered model and known pricing metadata.
+
+    Returns:
+        Whether the entry should appear among discovery and replacement leads.
+    """
     # HailIQ uses only OpenRouter's free models; its paid list is long and churns daily.
     return provider != "openrouter" or bool(listed.free)
 
@@ -204,6 +308,16 @@ def _interesting(provider: str, listed: Listed) -> bool:
 def compare(
     catalog: Catalog, listings: dict[str, Listing], previous: dict[str, list[str]]
 ) -> tuple[list[Gone], dict[str, list[str]], dict[str, int]]:
+    """Compare the catalog and current provider listings with the previous snapshot.
+
+    Args:
+        catalog: Configured aliases and model entries
+        listings: Current results by provider
+        previous: Prior snapshot of provider-native model IDs.
+
+    Returns:
+        Unlisted configured models, newly seen models and model counts for first-time listings.
+    """
     in_yaml = {e.model for e in catalog.models()}
     gone: list[Gone] = []
     new: dict[str, list[str]] = {}
@@ -244,7 +358,15 @@ def compare(
 
 
 def snapshot(listings: dict[str, Listing], previous: dict[str, list[str]]) -> dict:
-    """Next week's 'previous': fresh lists, and last week's for providers that failed."""
+    """Build the next snapshot using the latest successful listing per provider.
+
+    Args:
+        listings: Current provider discovery results
+        previous: Last successfully saved IDs by provider.
+
+    Returns:
+        Model IDs keyed by provider.
+    """
     out = dict(previous)
     for provider, listing in listings.items():
         if not listing.error:
@@ -255,51 +377,126 @@ def snapshot(listings: dict[str, Listing], previous: dict[str, list[str]]) -> di
 # --- Probing ------------------------------------------------------------------------------
 
 
-async def probe(entry: ModelEntry, settings: Settings, timeout_s: float, tools: bool) -> Probe:
-    answers, _ = await check._check(entry, settings, timeout_s)
+async def probe(
+    entry: ModelEntry, settings: Settings, timeout_s: float, tools: bool, catalog: Catalog
+) -> Probe:
+    """Combine the health probe and, for responsive models, the optional tool probe.
+
+    Args:
+        entry: Model to probe.
+        settings: Active credentials.
+        timeout_s: Timeout per probe.
+        tools: Whether to exercise tool calling.
+        catalog: Catalog containing the model's credential binding.
+
+    Returns:
+        Display results and the typed outcome of the health probe.
+    """
+    answers = await check._check(entry, settings, timeout_s, catalog=catalog)
     tool_result = ""
-    if tools:
-        tool_result, _ = await check._check(entry, settings, timeout_s, tools=True)
-    return Probe(answers, tool_result)
+    if tools and answers.outcome == "ok":
+        tool_result = (
+            await check._check(entry, settings, timeout_s, tools=True, catalog=catalog)
+        ).text
+    return Probe(answers.text, tool_result, answers.outcome, entry)
 
 
 async def _gather_probes(
-    entries: list[tuple[ModelEntry, bool]], settings: Settings, timeout_s: float
+    entries: list[tuple[ModelEntry, bool]], settings: Settings, timeout_s: float, catalog: Catalog
 ) -> list[Probe]:
-    return list(await asyncio.gather(*(probe(e, settings, timeout_s, t) for e, t in entries)))
+    """Run model probes concurrently and return results in input order.
+
+    Args:
+        entries: Models paired with their tool-test flag.
+        settings: Active credentials.
+        timeout_s: Timeout per probe.
+        catalog: Catalog used to check billing eligibility.
+
+    Returns:
+        The completed probes in the same order as entries.
+    """
+    return list(
+        await asyncio.gather(*(probe(e, settings, timeout_s, t, catalog) for e, t in entries))
+    )
 
 
 # --- The report ---------------------------------------------------------------------------
 
 
 def yaml_entry(model: str, tier: str, probe_result: Probe) -> str:
-    """One models.yaml line. Only models that passed their probes get here."""
-    entry = {"model": model, "tier": tier, "data": "may-train"}
-    if probe_result.tools == "ok":
+    """Render one verified replacement using the model's known routing settings.
+
+    Args:
+        model: Provider-qualified model ID
+        tier: Documented billing tier
+        probe_result: Passing provider probe and any existing catalog metadata.
+
+    Returns:
+        A YAML list item for models.yaml.
+    """
+    configured = probe_result.entry
+    entry = {"model": model, "tier": tier, "data": configured.data if configured else "may-train"}
+    if configured and configured.credential:
+        entry["credential"] = configured.credential
+    if (configured and configured.tools) or (not configured and probe_result.tools == "ok"):
         entry["tools"] = True
+    if configured and configured.transcription_capabilities:
+        entry["capabilities"] = sorted(configured.transcription_capabilities)
     return "- " + yaml.safe_dump(entry, default_flow_style=True, sort_keys=False).strip()
 
 
 def _text(value: str) -> str:
-    """Provider text for Markdown: one line, no backticks, shown as code."""
+    """Format provider diagnostics safely for a Markdown code span.
+
+    Args:
+        value: Text or other display value to normalize.
+
+    Returns:
+        A bounded single-line diagnostic.
+    """
     return "`" + " ".join(str(value).replace("`", "'").split())[:200] + "`"
 
 
 def _passes(p: Probe | None, needs_tools: bool) -> bool:
+    """Check that a replacement answered and, if required, completed a tool call.
+
+    Args:
+        p: Probe result, or None when unchecked
+        needs_tools: Whether tool-call support is required.
+
+    Returns:
+        Whether the result satisfies the replacement's probe requirements.
+    """
     return p is not None and p.answers == "ok" and (not needs_tools or p.tools == "ok")
 
 
 def _state(p: Probe | None) -> str:
+    """Describe how a listed or configured model was checked.
+
+    Args:
+        p: Probe result or None when the model was not probed.
+
+    Returns:
+        Short status displayed next to a model.
+    """
     if p is None:
         return "not probed"
     return f"answers {_text(p.answers)}, tools {_text(p.tools or '-')}"
 
 
 def render(report: Report) -> str:
+    """Format the weekly model report and any verified replacement candidates as Markdown.
+
+    Args:
+        report: Collected discovery and probe results.
+
+    Returns:
+        The complete report text.
+    """
     out = [f"# HailIQ model report, {report.date}", ""]
     out.append("Nothing changes until a person edits `config/models.yaml` and reloads.")
     out.append("")
-    out.append(f"## Models in models.yaml ({report.checked} free models probed)")
+    out.append(f"## Models in models.yaml ({report.checked} free models checked)")
     if report.failing:
         out += [f"- **{m}**: {_text(why)}" for m, why in report.failing]
     else:
@@ -320,13 +517,16 @@ def render(report: Report) -> str:
             where = f"in {', '.join(g.aliases)}"
             if g.status == "answers":
                 out.append(f"- {g.model} ({where}): still answers. Nothing to do.")
-            else:
+            elif g.status == "not_probed":
                 alias = g.aliases[0] if g.aliases else "<alias>"
                 out.append(
                     f"- **{g.model}** ({where}): paid, so not probed. Check it with "
                     f"`hailiq-check-models --include-paid --alias {alias}`."
                 )
-                _leads(out, report, g)
+            else:
+                out.append(
+                    f"- **{g.model}** ({where}): unconfirmed. Recheck provider availability."
+                )
     out.append("")
     out.append("## New at providers")
     if not report.new:
@@ -353,7 +553,14 @@ def render(report: Report) -> str:
     suggestion_lines = []
     for g in report.really_gone:
         pick = next(
-            (s for s in g.suggestions if _passes(report.probes.get(s), g.needs_tools)), None
+            (
+                s
+                for s in g.suggestions
+                if _replacement_passes(
+                    report.probes.get(g.model), report.probes.get(s), g.needs_tools
+                )
+            ),
+            None,
         )
         if pick is None:
             continue
@@ -372,7 +579,36 @@ def render(report: Report) -> str:
     return "\n".join(out) + "\n"
 
 
+def _replacement_passes(old: Probe | None, candidate: Probe | None, needs_tools: bool) -> bool:
+    """Check that a proven replacement preserves the old endpoint's routing requirements.
+
+    Args:
+        old: Probe and metadata for the retired model.
+        candidate: Probe and metadata for its proposed replacement.
+        needs_tools: Whether the retired model was tagged for tool requests.
+
+    Returns:
+        Whether the candidate can be suggested for the affected aliases.
+    """
+    if not _passes(candidate, needs_tools):
+        return False
+    if old is None or old.entry is None or candidate.entry is None:
+        return True
+    return (
+        candidate.entry.kind == old.entry.kind
+        and (old.entry.data != "no-train" or candidate.entry.data == "no-train")
+        and old.entry.transcription_capabilities <= candidate.entry.transcription_capabilities
+    )
+
+
 def _leads(out: list[str], report: Report, g: Gone) -> None:
+    """Append the candidate names and probe states for a retired model to the report.
+
+    Args:
+        out: Markdown lines to update
+        report: Report containing candidate probe results and tiers
+        g: Retired model and its ranked candidates.
+    """
     for s in g.suggestions:
         out.append(f"  - lead: {s} ({report.tiers.get(s, '?')}; {_state(report.probes.get(s))})")
     if not g.suggestions:
@@ -380,6 +616,14 @@ def _leads(out: list[str], report: Report, g: Gone) -> None:
 
 
 def summary(report: Report) -> str:
+    """Summarize failures, confirmed retirements and discoveries for alerts.
+
+    Args:
+        report: Collected discovery and probe results.
+
+    Returns:
+        A multi-line plain text summary.
+    """
     parts = [
         f"{len(report.failing)} of {report.checked} models failing",
         f"{len(report.really_gone)} gone",
@@ -403,10 +647,24 @@ async def build_report(
     client: httpx.AsyncClient,
     date: str,
 ) -> tuple[Report, dict[str, Listing]]:
+    """Probe eligible configured models, read provider lists and classify missing models.
+
+    Args:
+        catalog: Configured models and verified credential bindings
+        settings: Active credentials and gateway settings
+        previous: Last saved discovery snapshot
+        client: HTTP client for discovery
+        date: Date label used in the report.
+
+    Returns:
+        The report and fresh provider listings for the next persistence step.
+    """
     timeout_s = min(catalog.request_timeout_seconds, 30)
     # 1. The models already in use (free only: probes must not cost money).
     current = [e for e in catalog.models() if e.tier == "free"]
-    current_probes = await _gather_probes([(e, e.tools) for e in current], settings, timeout_s)
+    current_probes = await _gather_probes(
+        [(e, e.tools) for e in current], settings, timeout_s, catalog
+    )
     failing = []
     for entry, p in zip(current, current_probes, strict=True):
         if p.answers != "ok":
@@ -418,7 +676,12 @@ async def build_report(
     providers = sorted({e.provider for e in catalog.models()} & PROVIDER_MODEL_LISTS.keys())
     listings: dict[str, Listing] = {}
     for provider in providers:
-        key = settings.key_for(provider)
+        refs = [
+            settings.key_for(p.secret_ref)
+            for p in catalog.credentials.values()
+            if p.provider == provider
+        ]
+        key = settings.key_for(provider) or next((value for value in refs if value), None)
         listings[provider] = (
             await fetch_listing(provider, key, client)
             if key
@@ -426,26 +689,24 @@ async def build_report(
         )
     gone, new, baseline = compare(catalog, listings, previous)
     # A model missing from the list may still answer: providers leave aliases out.
-    answered = {e.model for e, p in zip(current, current_probes, strict=True) if p.answers == "ok"}
-    tier_of = {e.model: e.tier for e in catalog.models()}
+    outcomes = {e.model: p.outcome for e, p in zip(current, current_probes, strict=True)}
     for g in gone:
-        if g.model in answered:
-            g.status = "answers"
-        elif tier_of.get(g.model) != "free":
-            g.status = "not_probed"
+        g.status = {
+            "ok": "answers",
+            "not_found": "gone",
+            None: "not_probed",
+        }.get(outcomes.get(g.model), "unconfirmed")
 
-    # 3. Probe suggestions and new models the provider's own list shows as free.
+    # Discovery can report a price but cannot verify a private credential for a new endpoint.
+    probes = {e.model: result for e, result in zip(current, current_probes, strict=True)}
     tiers: dict[str, str] = {}
-    wanted: list[str] = []
     for model in [s for g in gone for s in g.suggestions] + [m for ms in new.values() for m in ms]:
         provider, mid = provider_id(model)
-        tiers[model] = guess_tier(catalog, provider, listings[provider].models[mid])
-        if tiers[model] == "free" and model not in wanted:
-            wanted.append(model)
-    wanted = wanted[:MAX_PROBES]
-    fresh = [ModelEntry(m, "free", "may-train") for m in wanted]
-    results = await _gather_probes([(e, True) for e in fresh], settings, timeout_s)
-    probes = dict(zip(wanted, results, strict=True))
+        tiers[model] = (
+            "free"
+            if model in probes
+            else guess_tier(catalog, provider, listings[provider].models[mid])
+        )
     report = Report(
         date=date,
         failing=failing,
@@ -461,7 +722,14 @@ async def build_report(
 
 
 def load_previous(state_file: Path) -> tuple[dict[str, list[str]], str | None]:
-    """Last week's lists. A damaged file starts over (and says so) instead of ending the run."""
+    """Read and validate the previous provider listing from disk.
+
+    Args:
+        state_file: Path to the saved JSON discovery data.
+
+    Returns:
+        The last snapshot and an optional note if it could not be recovered.
+    """
     if not state_file.exists():
         return {}, None
     try:
@@ -477,12 +745,33 @@ def load_previous(state_file: Path) -> tuple[dict[str, list[str]], str | None]:
 
 
 def _write_atomic(path: Path, text: str) -> None:
+    """Stage text beside the destination file and replace it atomically.
+
+    Args:
+        path: Destination report or snapshot path
+        text: Complete text to publish.
+
+    Raises:
+        OSError: The report directory is unwritable or replacement fails.
+    """
     tmp = path.with_name(f".{path.name}.tmp")
     tmp.write_text(text)
     tmp.replace(path)
 
 
 async def _main(settings: Settings) -> int:
+    """Run provider discovery and write the dated report and updated listing snapshot.
+
+    Args:
+        settings: Gateway settings with credentials and report directory.
+
+    Returns:
+        The command exit code based on findings and notification delivery.
+
+    Raises:
+        CatalogError: The model catalog is invalid.
+        OSError: Reports or the listing snapshot cannot be written.
+    """
     catalog = load_catalog(settings.models_file)
     state_file = settings.data_dir / "model-lists.json"
     previous, note = load_previous(state_file)
@@ -502,6 +791,17 @@ async def _main(settings: Settings) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Load CLI settings and run the weekly discovery and notification job.
+
+    Args:
+        argv: Command-line arguments, or None to use the current process arguments.
+
+    Returns:
+        The command exit code.
+
+    Raises:
+        SystemExit: CLI arguments are invalid or request help.
+    """
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )

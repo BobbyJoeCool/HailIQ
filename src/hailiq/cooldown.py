@@ -8,15 +8,36 @@ from collections.abc import Callable
 
 
 class Cooldowns:
+    """Track temporary provider and per-model blocks against a monotonic clock."""
+
     def __init__(self, clock: Callable[[], float] = time.monotonic):
+        """Start with no active cooldowns.
+
+        Args:
+            clock: Monotonic clock returning seconds.
+        """
         self._clock = clock
         self._until: dict[str, float] = {}
 
     def block(self, key: str, seconds: float) -> None:
+        """Set an expiry for a positive cooldown duration.
+
+        Args:
+            key: Namespaced model or provider identifier
+            seconds: Duration of the temporary block.
+        """
         if seconds > 0:
             self._until[key] = self._clock() + seconds
 
     def blocked(self, key: str) -> bool:
+        """Check for a current cooldown and remove expired entries.
+
+        Args:
+            key: Namespaced model or provider identifier.
+
+        Returns:
+            Whether the key is still cooling down.
+        """
         until = self._until.get(key)
         if until is None:
             return False
@@ -26,17 +47,54 @@ class Cooldowns:
         return True
 
     def clear(self, key: str) -> None:
+        """Remove a cooldown immediately.
+
+        Args:
+            key: Namespaced model or provider identifier.
+        """
         self._until.pop(key, None)
 
+    def clear_provider(self, provider: str) -> None:
+        """Clear model and provider cooldowns after a credential change.
+
+        Args:
+            provider: Provider whose credential changed.
+        """
+        self.clear(provider_key(provider))
+        prefix = model_key(f"{provider}/")
+        for key in tuple(self._until):
+            if key.startswith(prefix):
+                self.clear(key)
+
     def active(self) -> dict[str, float]:
-        """Keys still cooling down, with seconds remaining."""
+        """List active cooldowns without including expired blocks.
+
+        Returns:
+            Remaining seconds by namespaced key.
+        """
         now = self._clock()
         return {k: round(u - now) for k, u in self._until.items() if u > now}
 
 
 def model_key(model: str) -> str:
+    """Build the cooldown key for one model.
+
+    Args:
+        model: Provider-qualified model ID.
+
+    Returns:
+        A string in the model cooldown namespace.
+    """
     return f"model:{model}"
 
 
 def provider_key(provider: str) -> str:
+    """Build the cooldown key for all models at a provider.
+
+    Args:
+        provider: Provider identifier.
+
+    Returns:
+        A string in the provider cooldown namespace.
+    """
     return f"provider:{provider}"

@@ -1,12 +1,20 @@
+{# Provider credential status and authenticated set, rotate and remove forms. -#}
 {% extends "admin/base.html" %}
 {% block title %}Provider keys{% endblock %}
 {% block main %}
 <h1>Provider keys</h1>
 <p class="muted">Stored on Voyager in <code>data/provider-keys.json</code>. A key is never shown
-again after it's saved: only its last 4 characters. A new key is test-called with the provider
-before it's saved. Adding a provider HailIQ doesn't know is a code change.</p>
+again after it's saved, apart from its last 4 characters. Free routes need a current billing
+verification after a key is replaced.</p>
 {% if notice %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
 {% if error %}<p class="error" role="alert">{{ error_provider }}: {{ error }}</p>{% endif %}
+{# Free profiles whose zero-overage approval is missing, incomplete or about to expire. #}
+{% if approvals %}
+<section class="card" id="approvals">
+  <h2>Free-route approvals</h2>
+  <ul>{% for line in approvals %}<li class="error">{{ line }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
 
 <div class="cards">
 {% for row in rows %}
@@ -30,7 +38,7 @@ before it's saved. Adding a provider HailIQ doesn't know is a code change.</p>
       <div class="row">
         <input id="key-{{ row.provider }}" name="key" type="password" autocomplete="off"
                spellcheck="false" required maxlength="512">
-        <button type="submit">Test and save</button>
+        <button type="submit">{{ "Save" if row.provider == "nvidia_nim" else "Test and save" }}</button>
       </div>
     </form>
     {% if row.is_set %}

@@ -1,3 +1,4 @@
+# Omit local credentials, runtime data and development files from the image build context.
 .git
 .venv
 .env

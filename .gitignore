@@ -42,3 +42,7 @@ CLAUDE.md
 
 # Server state: app key hashes live on Voyager only
 config/apps.yaml
+config/apps.yaml.lock
+
+# Local Codex review instructions (not committed)
+/AGENTS.md

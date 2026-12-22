@@ -16,6 +16,13 @@ from tests.test_admin import ADMIN_KEY, SAME
 
 
 def record(ledger, ts, **kw):
+    """Insert a synthetic request directly into the usage ledger.
+
+    Args:
+        ledger: Isolated SQLite ledger used for the test records.
+        ts: UTC timestamp to assign to the request
+        **kw: Keyword arguments supplied by the operation under test.
+    """
     rec = RequestRecord(
         app=kw.pop("app", "localdeviq"),
         endpoint="chat",
@@ -31,6 +38,17 @@ def record(ledger, ts, **kw):
 
 @pytest.fixture
 def dash(settings, registry, ledger, clock):
+    """Create an authenticated dashboard client for usage report assertions.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+        clock: Controllable test clock.
+
+    Returns:
+        The signed-in client with an isolated ledger.
+    """
     settings.hailiq_admin_key = SecretStr(ADMIN_KEY)
     app = create_app(settings, registry, CATALOG, ledger)
     app.state.admin_sessions = admin.Sessions(clock=clock)
@@ -41,18 +59,36 @@ def dash(settings, registry, ledger, clock):
 
 
 def test_usage_needs_a_session(settings, registry, ledger):
+    """Protect usage dashboard pages with an authenticated admin session.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        registry: App registry with fixture credentials and policies.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     settings.hailiq_admin_key = SecretStr(ADMIN_KEY)
     client = TestClient(create_app(settings, registry, CATALOG, ledger), follow_redirects=False)
     assert client.get("/admin/usage").status_code == 303
 
 
 def test_empty_log(dash):
+    """Render a usable dashboard when the request ledger is empty.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+    """
     page = dash.get("/admin/usage")
     assert page.status_code == 200
     assert "No requests in this period" in page.text
 
 
 def test_usage_shows_apps_models_free_share_and_exhaustion(dash, ledger):
+    """Render usage by app and model, free routing share and exhausted attempts.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     now = datetime.now(UTC)
     ts = now_iso(now - timedelta(minutes=5))
     record(
@@ -81,6 +117,12 @@ def test_usage_shows_apps_models_free_share_and_exhaustion(dash, ledger):
 
 
 def test_range_limits_the_window(dash, ledger):
+    """Restrict dashboard aggregates to the selected reporting window.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
     now = datetime.now(UTC)
     record(ledger, now_iso(now - timedelta(days=3)), app="oldone", model_used=GROQ.model)
     record(ledger, now_iso(now - timedelta(minutes=1)), app="newone", model_used=GROQ.model)
@@ -91,6 +133,11 @@ def test_range_limits_the_window(dash, ledger):
 
 
 def test_unknown_range_falls_back_to_the_month(dash):
+    """Use the current month for an unknown dashboard usage range.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+    """
     page = dash.get("/admin/usage?range=<script>").text
     assert "<script>" not in page
     assert re.search(r'<option value="month" selected>', page)
@@ -101,6 +148,14 @@ def test_unknown_range_falls_back_to_the_month(dash):
     [(0.10, "Under the cap"), (0.85, "Over 80% of the cap"), (1.0, "Cap reached")],
 )
 def test_spend_meter_states(dash, ledger, spend, state):
+    """Display the correct budget meter status below, near and at the spending cap.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        ledger: Isolated SQLite ledger used for the test records.
+        spend: Fixture spend in dollars.
+        state: Expected budget or storage status label.
+    """
     record(ledger, now_iso(), app="scribeiq", model_used=OPENAI.model, cost_usd=spend)
     page = dash.get("/admin/usage").text
     assert state in page
@@ -109,6 +164,13 @@ def test_spend_meter_states(dash, ledger, spend, state):
 
 
 def test_page_matches_the_usage_api(dash, ledger, settings):
+    """Compare dashboard spending and request totals against the usage endpoint.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        ledger: Isolated SQLite ledger used for the test records.
+        settings: Isolated gateway settings and temporary data paths.
+    """
     record(ledger, now_iso(), model_used=GROQ.model, prompt_tokens=77, completion_tokens=7)
     api = dash.get("/usage", headers={"Authorization": f"Bearer {ADMIN_KEY}"}).json()
     assert api["totals"]["requests"] == 1 and api["totals"]["prompt_tokens"] == 77

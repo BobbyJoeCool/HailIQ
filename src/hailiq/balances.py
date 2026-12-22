@@ -16,6 +16,7 @@ outcomes and HTTP statuses are kept or logged: never a key or a provider's error
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
 import time
@@ -39,6 +40,17 @@ READ_TIMEOUT_SECONDS = 20  # one provider's whole check (ElevenLabs makes two ca
 
 @dataclass(frozen=True)
 class Reading:
+    """Represent the numeric balance, units and optional reset time reported by a provider.
+
+    Attributes:
+        unit: Measurement unit, such as USD or credits.
+        remaining: Balance the provider reports as available.
+        total: Credits purchased or monthly plan limit, as applicable.
+        used: Consumption measured by the provider.
+        resets: Next credit reset date when available.
+        note: Optional supplemental detail about the balance.
+    """
+
     unit: str  # USD | credits
     remaining: float
     total: float
@@ -49,6 +61,21 @@ class Reading:
 
 @dataclass(frozen=True)
 class Balance:
+    """Represent a provider's latest balance or the reason it could not be retrieved.
+
+    Attributes:
+        provider: Provider associated with the result.
+        status: Whether a balance was available, unsupported or could not be read.
+        unit: Measurement unit for a successful reading.
+        remaining: Remaining balance when known.
+        total: Total purchased or allocated balance when known.
+        used: Provider-reported consumption when known.
+        resets: Next credit reset date when reported.
+        note: Optional supplemental detail about the reading.
+        checked_at: UTC timestamp when the provider was queried, if applicable.
+        http_status: Provider HTTP status when the balance check failed.
+    """
+
     provider: str
     status: str  # ok | not_reported | check_failed | auth_failed
     unit: str | None = None
@@ -61,16 +88,45 @@ class Balance:
     http_status: int | None = None  # of a failed check
 
     def as_dict(self) -> dict:
+        """Convert a balance to the dashboard and API representation.
+
+        Returns:
+            The status and safe balance metadata.
+        """
         return asdict(self)
 
 
 def _number(value) -> float:
+    """Validate a numeric field from a provider balance response.
+
+    Args:
+        value: Provider-supplied balance field.
+
+    Returns:
+        The finite number as a float.
+
+    Raises:
+        TypeError: The field is not a finite numeric value.
+    """
     if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
         raise TypeError("not a number")
     return float(value)
 
 
 async def read_openrouter(client: httpx.AsyncClient, key: str, now: float) -> Reading:
+    """Read the account's available credit from OpenRouter's balance endpoint.
+
+    Args:
+        client: HTTP client used for the operation.
+        key: Provider credential for the request.
+        now: Current Unix time supplied by the balance reader.
+
+    Returns:
+        Prepaid credits minus used credits, in dollars.
+
+    Raises:
+        CheckFailed: OpenRouter fails authentication, transport or response validation.
+    """
     try:
         r = await client.get(
             OPENROUTER_CREDITS,
@@ -98,6 +154,19 @@ async def read_openrouter(client: httpx.AsyncClient, key: str, now: float) -> Re
 
 
 async def read_elevenlabs(client: httpx.AsyncClient, key: str, now: float) -> Reading:
+    """Read remaining ElevenLabs credits and their reset time.
+
+    Args:
+        client: HTTP client used for the operation.
+        key: Provider credential for the request.
+        now: Current Unix time used for the usage window.
+
+    Returns:
+        The remaining monthly credits and reset timestamp.
+
+    Raises:
+        CheckFailed: The ElevenLabs usage check fails.
+    """
     usage = await creditlib.elevenlabs_usage(client, key, now)
     return Reading("credits", usage.remaining, usage.limit, usage.used, usage.resets)
 
@@ -107,6 +176,14 @@ READERS: dict[str, Reader] = {"elevenlabs": read_elevenlabs, "openrouter": read_
 
 
 def _iso(unix: float) -> str:
+    """Format a Unix timestamp as an ISO UTC timestamp.
+
+    Args:
+        unix: Timestamp in seconds.
+
+    Returns:
+        UTC date and time text.
+    """
     return datetime.fromtimestamp(unix, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -123,18 +200,38 @@ class BalanceBook:
         cache_seconds: float = CACHE_SECONDS,
         retry_seconds: float = RETRY_SECONDS,
     ):
+        """Create a balance cache with separate success and failure lifetimes.
+
+        Args:
+            clock: Function returning the current Unix time
+            cache_seconds: Freshness of a successful reading
+            retry_seconds: Freshness of a failed reading before retry.
+        """
         self.clock = clock
         self.cache_seconds = cache_seconds
         self.retry_seconds = retry_seconds
-        self._cached: dict[str, tuple[float, Balance]] = {}
+        self._cached: dict[str, tuple[bytes, float, Balance]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._generation: dict[str, int] = {}
         self._all_generation = 0  # bumped by forget() with no provider
 
     def _gen(self, provider: str) -> tuple[int, int]:
+        """Identify the current cache generation for a provider.
+
+        Args:
+            provider: Provider identifier.
+
+        Returns:
+            The global and provider-specific invalidation counters.
+        """
         return (self._all_generation, self._generation.get(provider, 0))
 
     def forget(self, provider: str | None = None) -> None:
+        """Invalidate one provider or every provider without cancelling active reads.
+
+        Args:
+            provider: Provider to invalidate, or None for the entire cache.
+        """
         if provider is None:
             self._cached.clear()
             self._all_generation += 1
@@ -142,24 +239,45 @@ class BalanceBook:
             self._cached.pop(provider, None)
             self._generation[provider] = self._generation.get(provider, 0) + 1
 
-    def _fresh(self, provider: str) -> Balance | None:
+    def _fresh(self, provider: str, identity: bytes) -> Balance | None:
+        """Return a fresh result for this credential, using its outcome-specific TTL.
+
+        Args:
+            provider: Provider whose balance was requested.
+            identity: In-memory digest of the requested credential.
+
+        Returns:
+            The cached reading if it belongs to this key and remains fresh.
+        """
         entry = self._cached.get(provider)
-        if entry is None:
+        if entry is None or entry[0] != identity:
             return None
-        at, balance = entry
+        _, at, balance = entry
         ttl = self.cache_seconds if balance.status == "ok" else self.retry_seconds
         return balance if self.clock() - at < ttl else None
 
     async def read(self, provider: str, key: str, client: httpx.AsyncClient) -> Balance:
+        """Read a provider balance, caching only results from the current generation.
+
+        Args:
+            provider: Provider to query.
+            key: Credential for the request.
+            client: HTTP client for the bounded read.
+
+        Returns:
+            The balance or a safe status describing why it is unavailable.
+        """
         reader = READERS.get(provider)
         if reader is None:
             return Balance(provider, "not_reported")
+        started = self._gen(provider)
+        identity = hashlib.sha256(key.encode()).digest()
         lock = self._locks.setdefault(provider, asyncio.Lock())
-        async with lock:  # two page loads at once make one call
-            if (cached := self._fresh(provider)) is not None:
-                return cached
+        async with lock:
+            if started == self._gen(provider):
+                if (cached := self._fresh(provider, identity)) is not None:
+                    return cached
             now = self.clock()
-            started = self._gen(provider)
             try:
                 with anyio.fail_after(READ_TIMEOUT_SECONDS):
                     got = await reader(client, key, now)
@@ -179,19 +297,41 @@ class BalanceBook:
                     balance.http_status or "none",
                 )
             if self._gen(provider) == started:  # not forgotten while it ran
-                self._cached[provider] = (now, balance)
+                self._cached[provider] = (identity, self.clock(), balance)
             return balance
 
 
 def _provider_of(model: str) -> str:
+    """Extract a provider prefix from a logged model name.
+
+    Args:
+        model: Provider-qualified model name.
+
+    Returns:
+        The provider identifier.
+    """
     return model.split("/", 1)[0]
 
 
 async def balances_report(gw, settings, book: BalanceBook, client: httpx.AsyncClient) -> dict:
-    """Every provider with a key: its balance if it reports one, and HailIQ's logged spend
-    this month either way. Providers are asked at the same time."""
-    providers = [p for p in PROVIDER_KEY_FIELDS if settings.key_for(p)]
-    readings = await asyncio.gather(*(book.read(p, settings.key_for(p), client) for p in providers))
+    """Read provider balances concurrently and combine them with recorded model spend.
+
+    Args:
+        gw: Gateway with the catalog, credit holds and usage ledger
+        settings: Gateway settings and credential access.
+        book: Credential-aware cache for provider balance checks.
+        client: HTTP client used for the operation.
+
+    Returns:
+        Balance rows for configured providers and the amount of older unattributed spend.
+
+    Raises:
+        sqlite3.Error: The spend snapshot cannot be read.
+    """
+    credentials = {p: settings.key_for(p) for p in PROVIDER_KEY_FIELDS}
+    readings = await asyncio.gather(
+        *(book.read(provider, key, client) for provider, key in credentials.items() if key)
+    )
     by_model, untraced = await gw.ledger.month_spend_by_model()
     spend: dict[str, float] = {}
     for model, cost in by_model.items():

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -10,6 +13,44 @@ from pydantic import PrivateAttr, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # LiteLLM provider prefix -> Settings field holding that provider's key
+log = logging.getLogger("hailiq")
+
+
+def _copy_registry(source: Path, dest: Path) -> None:
+    """Copy the app registry to its new location atomically, readable only by its owner.
+
+    Args:
+        source: Existing registry file (may sit on a read-only mount).
+        dest: New registry path; its directory is created (mode 700) if missing.
+
+    Raises:
+        OSError: The directory, temp file or rename failed. A partial temp file is removed.
+
+    Side effects:
+        Creates `dest`'s directory and writes `dest`.
+    """
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    data = source.read_bytes()
+    # Write beside the target, then rename: the rename is atomic on one filesystem, so a
+    # reader sees either no file or the whole file.
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".apps-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        # Another process may have finished the copy first; keep theirs.
+        if dest.exists():
+            os.unlink(tmp)
+            return
+        os.replace(tmp, dest)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
 PROVIDER_KEY_FIELDS = {
     "openrouter": "openrouter_api_key",
     "groq": "groq_api_key",
@@ -42,12 +83,6 @@ PROVIDER_KEY_CHECKS = {
     "openai": PROVIDER_MODEL_LISTS["openai"],
     "elevenlabs": "https://api.elevenlabs.io/v1/models",
 }
-# NVIDIA checks the request body before the key, so its key is tested with a one-token chat
-# call to a model from models.yaml (one free request).
-PROVIDER_KEY_CHECK_CHAT = {
-    "nvidia_nim": "https://integrate.api.nvidia.com/v1/chat/completions",
-}
-
 ADMIN_KEY_MIN_LENGTH = 24
 
 if TYPE_CHECKING:
@@ -55,6 +90,8 @@ if TYPE_CHECKING:
 
 
 class Settings(BaseSettings):
+    """Read provider credentials, paths, and gateway limits from the environment and dotenv file."""
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     openrouter_api_key: SecretStr | None = None
@@ -66,6 +103,7 @@ class Settings(BaseSettings):
     elevenlabs_api_key: SecretStr | None = None
 
     hailiq_config_dir: Path = Path("config")
+    hailiq_apps_path: Path | None = None
     hailiq_db_path: Path = Path("data/hailiq.db")
     # Host address HailIQ is published on (compose.yaml); hailiq-alert calls it there.
     hailiq_bind: str = "127.0.0.1"
@@ -76,6 +114,7 @@ class Settings(BaseSettings):
     hailiq_max_audio_bytes: int = 25 * 1000 * 1000
     # Requests one app may have in flight at once; more get 429.
     hailiq_max_inflight_per_app: int = 8
+    hailiq_max_audio_inflight: int = 4
 
     # Admin key for /usage (not an app key). Unset means /usage is turned off.
     hailiq_admin_key: SecretStr | None = None
@@ -89,6 +128,17 @@ class Settings(BaseSettings):
     @field_validator("hailiq_admin_key")
     @classmethod
     def _admin_key_long_enough(cls, value: SecretStr | None) -> SecretStr | None:
+        """Normalize an unset admin password and enforce its minimum length.
+
+        Args:
+            value: Optional admin secret read from application settings.
+
+        Returns:
+            The original secret when valid, or None when it is blank.
+
+        Raises:
+            ValueError: The configured key is too short.
+        """
         if value is None or not value.get_secret_value().strip():
             return None
         if len(value.get_secret_value().strip()) < ADMIN_KEY_MIN_LENGTH:
@@ -100,27 +150,82 @@ class Settings(BaseSettings):
 
     @property
     def data_dir(self) -> Path:
+        """Resolve the directory used for gateway state.
+
+        Returns:
+            The parent directory of the SQLite ledger.
+        """
         return self.hailiq_db_path.parent
 
     @property
     def apps_file(self) -> Path:
-        return self.hailiq_config_dir / "apps.yaml"
+        """Resolve the app registry path, moving an existing registry there on first use.
+
+        Compose now points `HAILIQ_APPS_PATH` at `data/apps/apps.yaml` and mounts `config/`
+        read-only. An install that still has only `config/apps.yaml` gets a copy at the new
+        path (mode 600, written to a temp file then renamed so a concurrent reader never sees
+        half a file). The original is left in place as a fallback.
+
+        Returns:
+            The local registry path or an explicitly configured writable path.
+
+        Side effects:
+            On first use after the move, creates the registry directory and writes the copy.
+
+        Raises:
+            ValueError: The existing registry couldn't be copied to the new path.
+        """
+        legacy = self.hailiq_config_dir / "apps.yaml"
+        path = self.hailiq_apps_path or legacy
+        if path != legacy and legacy.exists() and not path.exists():
+            try:
+                _copy_registry(legacy, path)
+            except OSError as exc:
+                raise ValueError(
+                    f"Could not copy the app registry from {legacy} to {path} "
+                    f"({type(exc).__name__}); copy it by hand (see deploy/OPERATIONS.md)."
+                ) from exc
+            log.warning("Copied the app registry from %s to %s", legacy, path)
+        return path
 
     @property
     def models_file(self) -> Path:
+        """Resolve the configured catalog file.
+
+        Returns:
+            The models.yaml path inside the config directory.
+        """
         return self.hailiq_config_dir / "models.yaml"
 
     @property
     def keys_file(self) -> Path:
+        """Resolve the private provider key store file.
+
+        Returns:
+            The provider-keys.json path in the data directory.
+        """
         return self.data_dir / "provider-keys.json"
 
     @property
     def keystore(self) -> KeyStore | None:
+        """Expose the currently attached provider key store.
+
+        Returns:
+            The loaded key store or None before attachment.
+        """
         return self._keystore
 
     def attach_keystore(self) -> KeyStore:
-        """Read provider keys from data/provider-keys.json from now on (created from .env
-        the first time). The server and the CLIs that call providers do this at start."""
+        """Attach the provider key store, creating it from existing environment keys during first
+        initialization.
+
+        Returns:
+            The active private key store.
+
+        Raises:
+            KeyStoreError: The existing file contains invalid entries.
+            OSError: The file cannot be created.
+        """
         from .keystore import KeyStore
 
         if self._keystore is None:
@@ -128,11 +233,27 @@ class Settings(BaseSettings):
         return self._keystore
 
     def key_for(self, provider: str) -> str | None:
+        """Resolve the active credential for a provider or secret slot.
+
+        Args:
+            provider: Provider identifier or named secret slot.
+
+        Returns:
+            The raw key from the store, or from the environment before a store is attached.
+        """
         if self._keystore is not None:
             return self._keystore.get(provider)
         return self.env_key_for(provider)
 
     def env_key_for(self, provider: str) -> str | None:
+        """Read and normalize a provider credential from its settings field.
+
+        Args:
+            provider: Provider identifier associated with a settings field.
+
+        Returns:
+            The trimmed key or None if there is no configured value.
+        """
         field = PROVIDER_KEY_FIELDS.get(provider)
         secret = getattr(self, field, None) if field else None
         value = secret.get_secret_value().strip() if secret else ""
@@ -141,4 +262,12 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
+    """Load settings once per process on first access.
+
+    Returns:
+        The cached settings instance.
+
+    Raises:
+        ValidationError: Environment or dotenv settings are invalid.
+    """
     return Settings()

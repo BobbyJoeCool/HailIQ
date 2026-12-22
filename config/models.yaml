@@ -10,10 +10,8 @@
 #   may-train = it might (free tiers often do). When unsure, use may-train.
 # Requests with privacy: no-train never reach a may-train model, even during fallback.
 #
-# tier: free is a label HailIQ trusts. It is only true if that provider's key is on an
-# account with no billing attached (for Gemini: an AI Studio key from a project without
-# billing). On a billed account "free" models can cost money outside the cap; if a provider
-# reports a charge for a free model, HailIQ logs it and counts it against the cap.
+# Free routes require a current verification of provider-enforced zero overage for the exact
+# endpoints and key. See deploy/OPERATIONS.md for verification after installation or rotation.
 # tools: true            (optional) the model returns valid tool calls. Only these models get
 #                        requests that send tools. Set it from hailiq-check-models --tools.
 
@@ -61,51 +59,60 @@ providers:
   # About 4,000 credits an hour of speech-to-text (ScribeIQ, Dec 3, 2026).
   elevenlabs: { data: may-train, credits_per_minute: 66.7, reserve_minutes: 5 }
 
+credentials:
+  groq_free: { provider: groq, secret_ref: groq, require_hard_zero_overage: true }
+  gemini_free: { provider: gemini, secret_ref: gemini, require_hard_zero_overage: true }
+  cerebras_free: { provider: cerebras, secret_ref: cerebras, require_hard_zero_overage: true }
+  openrouter_free: { provider: openrouter, secret_ref: openrouter, require_hard_zero_overage: true }
+  nvidia_nim_free: { provider: nvidia_nim, secret_ref: nvidia_nim, require_hard_zero_overage: true }
+  elevenlabs_free: { provider: elevenlabs, secret_ref: elevenlabs, require_hard_zero_overage: true }
+  openai_paid: { provider: openai, secret_ref: openai }
+
 # Order matters: HailIQ tries each model in turn. Model IDs change often:
 # run hailiq-check-models after editing.
 aliases:
   fast:
-    - { model: cerebras/qwen-3.8-27b,                    tier: free, tools: true }
-    - { model: groq/qwen/qwen3.8-27b,                    tier: free, tools: true }
-    - { model: gemini/gemini-3.5-flash-lite,             tier: free, tools: true }
-    - { model: openrouter/meta/muse-ember-1.1:free,      tier: free, tools: true }  # probed Dec 14, 2026
-    - { model: openai/gpt-mini-latest,                   tier: paid, tools: true }
+    - { model: cerebras/qwen-3.8-27b, tier: free, credential: cerebras_free, tools: true }
+    - { model: groq/qwen/qwen3.8-27b, tier: free, credential: groq_free, tools: true }
+    - { model: gemini/gemini-3.5-flash-lite, tier: free, credential: gemini_free, tools: true }
+    - { model: openrouter/meta/muse-ember-1.1:free, tier: free, credential: openrouter_free, tools: true }  # probed Dec 14, 2026
+    - { model: openai/gpt-mini-latest, tier: paid, credential: openai_paid, tools: true }
 
   smart:
-    - { model: groq/openai/gpt-oss-120b,                 tier: free, tools: true }
-    - { model: cerebras/gpt-oss-120b,                    tier: free, tools: true }
-    - { model: gemini/gemini-3.5-flash,                  tier: free, tools: true }
-    - { model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, tier: free, tools: true }
-    - { model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b,      tier: free, tools: true }
-    - { model: openai/gpt-sol-latest,                    tier: paid, tools: true }
+    - { model: groq/openai/gpt-oss-120b, tier: free, credential: groq_free, tools: true }
+    - { model: cerebras/gpt-oss-120b, tier: free, credential: cerebras_free, tools: true }
+    - { model: gemini/gemini-3.5-flash, tier: free, credential: gemini_free, tools: true }
+    - { model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, tier: free, credential: openrouter_free, tools: true }
+    - { model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b, tier: free, credential: nvidia_nim_free, tools: true }
+    - { model: openai/gpt-sol-latest, tier: paid, credential: openai_paid, tools: true }
 
   cheap:
-    - { model: cerebras/inkling-2-small,                 tier: free, tools: true }
-    - { model: groq/openai/gpt-oss-20b,                  tier: free, tools: true }
-    - { model: openrouter/liquid/lfm-3-1.7b:free,        tier: free, tools: true }
+    - { model: cerebras/inkling-2-small, tier: free, credential: cerebras_free, tools: true }
+    - { model: groq/openai/gpt-oss-20b, tier: free, credential: groq_free, tools: true }
+    - { model: openrouter/liquid/lfm-3-1.7b:free, tier: free, credential: openrouter_free, tools: true }
 
   # For agent apps that send tools (LensIQ). Models good at multi-step tool use, all tools: true.
   # A no-train app (lensiq) only reaches the Groq and OpenAI entries; the rest serve open apps.
   agent:
-    - { model: groq/openai/gpt-oss-120b,                 tier: free, tools: true }
-    - { model: groq/qwen/qwen3.8-27b,                    tier: free, tools: true }
-    - { model: cerebras/gpt-oss-120b,                    tier: free, tools: true }
-    - { model: gemini/gemini-3.5-flash,                  tier: free, tools: true }
-    - { model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, tier: free, tools: true }
-    - { model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b,      tier: free, tools: true }
-    - { model: cerebras/qwen-3.8-27b,                    tier: free, tools: true }
-    - { model: openai/gpt-mini-latest,                   tier: paid, tools: true }
+    - { model: groq/openai/gpt-oss-120b, tier: free, credential: groq_free, tools: true }
+    - { model: groq/qwen/qwen3.8-27b, tier: free, credential: groq_free, tools: true }
+    - { model: cerebras/gpt-oss-120b, tier: free, credential: cerebras_free, tools: true }
+    - { model: gemini/gemini-3.5-flash, tier: free, credential: gemini_free, tools: true }
+    - { model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, tier: free, credential: openrouter_free, tools: true }
+    - { model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b, tier: free, credential: nvidia_nim_free, tools: true }
+    - { model: cerebras/qwen-3.8-27b, tier: free, credential: cerebras_free, tools: true }
+    - { model: openai/gpt-mini-latest, tier: paid, credential: openai_paid, tools: true }
 
 # Audio to text: POST /v1/audio/transcriptions. These aliases take audio only; chat aliases
 # above take messages only. Paid transcription models aren't supported yet (no cap reservation).
 transcription:
   # Groq's hosted Whisper, free tier (25 MB per file). Word and segment timestamps.
   whisper:
-    - { model: groq/whisper-large-v3-turbo,              tier: free }
-    - { model: groq/whisper-large-v3,                    tier: free }
+    - { model: groq/whisper-large-v3-turbo, tier: free, credential: groq_free, capabilities: [prompt] }
+    - { model: groq/whisper-large-v3, tier: free, credential: groq_free, capabilities: [prompt] }
 
   # ElevenLabs Scribe on the free plan: speaker labels (diarize=true), and each upload is
   # checked against the month's credits first. Only ElevenLabs here, so an app that asks for
   # `scribe` knows exactly where its audio goes.
   scribe:
-    - { model: elevenlabs/scribe_v3,                     tier: free }
+    - { model: elevenlabs/scribe_v3, tier: free, credential: elevenlabs_free, capabilities: [diarization, num_speakers] }

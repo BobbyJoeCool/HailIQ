@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .config import get_settings
+from .db import Ledger
 from .notify import notify
 
 KEEP = 14
@@ -49,11 +50,20 @@ REQUIRED = {
 
 
 class BackupError(Exception):
+    """Report an invalid snapshot or a backup operation that cannot proceed."""
+
     pass
 
 
 def _check(path: Path) -> None:
-    """Integrity check, plus the tables and columns HailIQ needs."""
+    """Check SQLite integrity and required request ledger columns.
+
+    Args:
+        path: SQLite database or snapshot to validate.
+
+    Raises:
+        BackupError: The snapshot is corrupt or does not contain the expected schema.
+    """
     conn = sqlite3.connect(path)
     try:
         result = conn.execute("PRAGMA integrity_check").fetchone()[0]
@@ -73,6 +83,15 @@ def _check(path: Path) -> None:
 
 
 def _copy(src: Path, dst: Path) -> None:
+    """Copy a consistent SQLite snapshot with the online backup API.
+
+    Args:
+        src: Source SQLite database
+        dst: Destination snapshot or live database.
+
+    Raises:
+        sqlite3.Error: The read or write fails.
+    """
     source = sqlite3.connect(src)
     target = sqlite3.connect(dst)
     try:
@@ -84,7 +103,17 @@ def _copy(src: Path, dst: Path) -> None:
 
 @contextlib.contextmanager
 def _lock(folder: Path):
-    """One backup or restore at a time (cron and a manual run can overlap)."""
+    """Serialize backup and restore operations with a file lock.
+
+    Args:
+        folder: Directory where the backup lock is stored.
+
+    Yields:
+        The held lock for the duration of the operation.
+
+    Raises:
+        OSError: The backup directory or lock file cannot be opened.
+    """
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / ".lock").open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
@@ -92,13 +121,39 @@ def _lock(folder: Path):
 
 
 def _staging(folder: Path) -> Path:
+    """Create a distinct temporary path in the destination directory.
+
+    Args:
+        folder: Directory that will contain the published file.
+
+    Returns:
+        The staging file path.
+
+    Raises:
+        OSError: The temporary file cannot be created.
+    """
     fd, name = tempfile.mkstemp(prefix=".hailiq-", suffix=".partial", dir=folder)
     os.close(fd)
     return Path(name)
 
 
 def backup(db_path: Path, backup_dir: Path, keep: int = KEEP, today: str | None = None) -> Path:
-    """Write backup_dir/hailiq-<today>.db, check it, and delete all but the newest `keep`."""
+    """Snapshot the live SQLite ledger, validate it and prune older backups.
+
+    Args:
+        db_path: Live request ledger
+        backup_dir: Directory for published snapshots
+        keep: Maximum dated backup files to keep
+        today: Optional UTC date stamp for the filename.
+
+    Returns:
+        The published backup path.
+
+    Raises:
+        BackupError: The source is missing or the snapshot is invalid.
+        OSError: The destination cannot be accessed.
+        sqlite3.Error: SQLite cannot copy the ledger.
+    """
     if not db_path.exists():
         raise BackupError(f"No request log at {db_path}")
     today = today or datetime.now(UTC).strftime("%Y-%m-%d")
@@ -117,10 +172,20 @@ def backup(db_path: Path, backup_dir: Path, keep: int = KEEP, today: str | None 
 
 
 def restore(backup_path: Path, db_path: Path, backup_dir: Path | None = None) -> Path | None:
-    """Replace the request log with a checked backup. HailIQ must be stopped.
+    """Restore a checked backup and pause paid work for the current UTC month.
 
-    The backup is checked, then staged next to the log and checked again, before the live
-    log is touched. The current log is saved first as pre-restore-<time>.db; returns its path.
+    Args:
+        backup_path: Snapshot to restore
+        db_path: Inactive live database to replace
+        backup_dir: Directory for the optional pre-restore copy.
+
+    Returns:
+        The pre-restore snapshot path, or None if there was no existing ledger.
+
+    Raises:
+        BackupError: The source is missing or fails validation.
+        OSError: The files or directories cannot be accessed.
+        sqlite3.Error: SQLite cannot restore or migrate the snapshot.
     """
     if not backup_path.exists():
         raise BackupError(f"No backup at {backup_path}")
@@ -132,6 +197,7 @@ def restore(backup_path: Path, db_path: Path, backup_dir: Path | None = None) ->
         try:
             _copy(backup_path, staged)
             _check(staged)
+            Ledger(staged).block_paid_after_restore()
             saved = None
             if db_path.exists():
                 stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H%M%SZ")
@@ -145,6 +211,14 @@ def restore(backup_path: Path, db_path: Path, backup_dir: Path | None = None) ->
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the backup or restore command and report failures.
+
+    Args:
+        argv: Command-line arguments, or None to use the current process arguments.
+
+    Returns:
+        The process exit status.
+    """
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
