@@ -101,6 +101,37 @@ def test_request_errors_return_at_once(client, provider, exc, code):
     assert provider.models == [GROQ.model]
 
 
+DEGRADED = "Function id '948fe171': DEGRADED function cannot be invoked"
+
+
+@pytest.mark.parametrize(
+    ("message", "body"),
+    [
+        # Through OpenRouter: the detail is in the message.
+        (f'Provider returned error - {{"status":400,"detail":"{DEGRADED}"}}', None),
+        # Direct from NVIDIA: LiteLLM's message has only the status, the body has the detail.
+        ("Error code: 400", {"status": 400, "title": "Bad Request", "detail": DEGRADED}),
+    ],
+)
+def test_degraded_host_400_falls_back(client, provider, message, body):
+    """Treat NVIDIA's degraded-model 400 as an outage, not as the app's bad request.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        provider: Stub chat provider with a programmable response and call history.
+        message: Error text as LiteLLM reports it.
+        body: Decoded provider body attached to the exception.
+    """
+    from hailiq.cooldown import model_key
+
+    exc = litellm.BadRequestError(message=message, llm_provider="groq", model=GROQ.model, body=body)
+    provider.fail(GROQ.model, exc)
+    r = post(client)
+    assert r.status_code == 200
+    assert r.headers["x-hailiq-model"] == OPENROUTER.model
+    assert client.app.state.gateway.cooldowns.blocked(model_key(GROQ.model))
+
+
 def test_all_failing_is_503_listing_attempts(client, provider):
     """Return HTTP 503 with safe attempt outcomes when all eligible models fail.
 
