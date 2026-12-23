@@ -30,6 +30,10 @@ REFUSED_BEFORE_WORK = frozenset(
 )
 
 
+# NVIDIA answers 400, not 5xx, when one of its hosted models is down.
+_DEGRADED = re.compile(r"Function id '[^']*': DEGRADED function")
+
+
 def quiet_libraries() -> None:
     """LiteLLM's own log lines can quote request content or provider error text, and httpx
     logs every URL at INFO. HailIQ logs what it needs itself, without content."""
@@ -65,6 +69,23 @@ class Failure:
     message: str
     http_status: int | None  # what the provider returned, if anything
     reason: str  # provider's own message, shortened, for the log
+
+
+def _host_degraded(exc: Exception) -> bool:
+    """Recognize NVIDIA's outage reply, which arrives as a 400.
+
+    Called directly, LiteLLM's message is only "Error code: 400" and the detail is in the
+    body. Through OpenRouter the detail is in the message.
+
+    Args:
+        exc: Exception raised during a provider call.
+
+    Returns:
+        Whether the provider said its hosted model is degraded.
+    """
+    body = getattr(exc, "body", None)
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return any(_DEGRADED.search(str(text)) for text in (getattr(exc, "message", ""), detail))
 
 
 def classify(exc: Exception, entry: ModelEntry) -> Failure:
@@ -131,6 +152,11 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
             400,
             "content_policy_violation",
             "The provider refused the content.",
+        )
+    if _host_degraded(exc):
+        reason = f"{who} says its hosted model is degraded"
+        return fail(
+            "provider_error", True, "model", 502, "provider_error", f"{who} returned an error."
         )
     if isinstance(exc, litellm.BadRequestError | litellm.UnprocessableEntityError):
         return bad_request()

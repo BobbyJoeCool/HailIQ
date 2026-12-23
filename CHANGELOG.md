@@ -44,6 +44,15 @@
   `models.yaml`. A file whose length can't be read gets a 400 `audio_unreadable`.
 - New dependencies: `python-multipart`, for the upload, and `tinytag` (MIT), for audio length.
 
+### Changed
+- `fast`: `meta/muse-ember-1.1:free`, no longer offered free on OpenRouter, replaced by
+  `recursive/flint-v1.1:free` (answered and called the tool in the Dec 21, 2026 model report).
+
+### Fixed
+- NVIDIA reports a hosted model that is down as a 400 ("DEGRADED function"), directly or through
+  OpenRouter. HailIQ took that for a bad request and stopped; it now cools the model down and
+  tries the next one.
+
 ## 1.1.0 (Dec 14, 2026)
 
 ### Added
