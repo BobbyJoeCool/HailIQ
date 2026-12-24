@@ -95,6 +95,23 @@ def test_new_report_shows_without_a_restart(dash, write):  # noqa: F811
     assert "# Full text &lt;script&gt;" in dash.get("/admin/models").text
 
 
+def test_temporary_failures_do_not_need_attention(dash, write):  # noqa: F811
+    """Show busy models and why without flagging the run.
+
+    Args:
+        dash: Dashboard client.
+        write: Report writer.
+    """
+    sign_in(dash)
+    busy = [{"model": "gemini/flash", "reason": "FAIL provider_error: 503 high demand"}]
+    write(TODAY, {**RESULTS, "failing": [], "gone": [], "temporary": busy})
+    for path in ("/admin", "/admin/models"):
+        page = dash.get(path).text
+        assert "None down" in page and "Needs attention" not in page
+        assert "14 of 15 free models passed, 1 temporarily unavailable, 0 gone" in page
+        assert "gemini/flash" in page and "503 high demand" in page
+
+
 @pytest.mark.parametrize("results", [None, "{broken", "[]", '{"checked": 1}'])
 def test_report_without_readable_results_still_shows_its_text(dash, write, results):  # noqa: F811
     """Fall back to the Markdown for reports from before the JSON file, or a damaged one.
