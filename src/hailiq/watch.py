@@ -7,7 +7,8 @@ paid and unchecked, or known to answer.
 
 The report offers catalog-ready replacements from passing, verified routes with the required
 capabilities. Newly listed routes remain discovery leads until their credential and endpoint
-are verified. The command writes a dated Markdown report, the same results as JSON for the
+are verified. A rate limit, a provider-side error or a timeout is temporary: it is reported
+but needs no attention. The command writes a dated Markdown report, the same results as JSON for the
 admin dashboard, and a listing snapshot, and sends a short status summary to the configured
 ntfy topic.
 """
@@ -32,6 +33,8 @@ from .keystore import KeyStoreError
 from .notify import notify
 
 SUGGESTIONS = 3
+# Probe outcomes that say the provider is busy or unwell, not that the model is down.
+TEMPORARY = frozenset({"rate_limited", "timeout", "provider_error"})
 
 
 @dataclass(frozen=True)
@@ -73,12 +76,14 @@ class Probe:
         tools: Outcome text for a tool call when requested.
         outcome: Typed basic probe result used for retirement classification.
         entry: Catalog entry used for the probe, when available.
+        tool_outcome: Typed tool probe result, "ok" when the tool was not probed.
     """
 
     answers: str  # "ok" or why not
     tools: str  # "ok", why not, or "" if not probed
     outcome: str = "ok"
     entry: ModelEntry | None = None
+    tool_outcome: str = "ok"
 
 
 @dataclass
@@ -107,7 +112,7 @@ class Report:
 
     Attributes:
         date: Date label used in the report filename and heading.
-        failing: Configured models with safe probe failure descriptions.
+        failing: Configured models that need attention, with safe probe failure descriptions.
         checked: Number of configured free models assessed.
         gone: Configured entries missing from a successful provider listing.
         new: Newly discovered model IDs grouped by provider.
@@ -116,6 +121,7 @@ class Report:
         probes: Available health and tool results for model IDs.
         tiers: Billing classifications suggested for discovery leads.
         notes: Operational notes, such as a recovered listing snapshot error.
+        temporary: Configured models that failed for a reason that should pass by itself.
     """
 
     date: str
@@ -128,6 +134,7 @@ class Report:
     probes: dict[str, Probe]
     tiers: dict[str, str]  # full model name -> suggested tier
     notes: list[str] = field(default_factory=list)
+    temporary: list[tuple[str, str]] = field(default_factory=list)  # not in failing
 
     @property
     def really_gone(self) -> list[Gone]:
@@ -152,7 +159,7 @@ class Report:
         """Check whether the report contains findings that warrant notice.
 
         Returns:
-            Whether a configured probe failed or a retirement was confirmed.
+            Whether a configured model is down or a retirement was confirmed.
         """
         return bool(self.failing or self.really_gone)
 
@@ -394,12 +401,11 @@ async def probe(
         Display results and the typed outcome of the health probe.
     """
     answers = await check._check(entry, settings, timeout_s, catalog=catalog)
-    tool_result = ""
+    tool_result, tool_outcome = "", "ok"
     if tools and answers.outcome == "ok":
-        tool_result = (
-            await check._check(entry, settings, timeout_s, tools=True, catalog=catalog)
-        ).text
-    return Probe(answers.text, tool_result, answers.outcome, entry)
+        called = await check._check(entry, settings, timeout_s, tools=True, catalog=catalog)
+        tool_result, tool_outcome = called.text, called.outcome
+    return Probe(answers.text, tool_result, answers.outcome, entry, tool_outcome)
 
 
 async def _gather_probes(
@@ -500,8 +506,14 @@ def render(report: Report) -> str:
     out.append(f"## Models in models.yaml ({report.checked} free models checked)")
     if report.failing:
         out += [f"- **{m}**: {_text(why)}" for m, why in report.failing]
+    elif report.temporary:
+        out.append("None down.")
     else:
         out.append("All answered (and tool-tagged ones called the tool).")
+    if report.temporary:
+        out += ["", "## Temporarily unavailable"]
+        out.append("Busy, erroring or slow at the provider when checked. Nothing to do.")
+        out += [f"- {m}: {_text(why)}" for m, why in report.temporary]
     out.append("")
     out.append("## Gone at the provider")
     if not report.really_gone:
@@ -630,6 +642,7 @@ def results(report: Report, finished: datetime) -> dict:
         "finished": finished.strftime("%Y-%m-%d %H:%M"),
         "checked": report.checked,
         "failing": [{"model": m, "reason": _text(why).strip("`")} for m, why in report.failing],
+        "temporary": [{"model": m, "reason": _text(why).strip("`")} for m, why in report.temporary],
         "gone": [{"model": g.model, "aliases": g.aliases} for g in report.really_gone],
         "new": [m for models in report.new.values() for m in models],
         "by_hand": [g.model for g in report.unlisted if g.status == "not_probed"],
@@ -651,6 +664,8 @@ def summary(report: Report) -> str:
         f"{len(report.really_gone)} gone",
         f"{sum(len(v) for v in report.new.values())} new",
     ]
+    if report.temporary:
+        parts.append(f"{len(report.temporary)} temporarily unavailable")
     paid_unlisted = [g for g in report.unlisted if g.status == "not_probed"]
     if paid_unlisted:
         parts.append(f"{len(paid_unlisted)} paid not listed (check by hand)")
@@ -687,12 +702,15 @@ async def build_report(
     current_probes = await _gather_probes(
         [(e, e.tools) for e in current], settings, timeout_s, catalog
     )
-    failing = []
+    failing, temporary = [], []
     for entry, p in zip(current, current_probes, strict=True):
         if p.answers != "ok":
-            failing.append((entry.model, p.answers))
+            outcome, why = p.outcome, p.answers
         elif entry.tools and p.tools != "ok":
-            failing.append((entry.model, f"tool call: {p.tools}"))
+            outcome, why = p.tool_outcome, f"tool call: {p.tools}"
+        else:
+            continue
+        (temporary if outcome in TEMPORARY else failing).append((entry.model, why))
 
     # 2. Provider lists.
     providers = sorted({e.provider for e in catalog.models()} & PROVIDER_MODEL_LISTS.keys())
@@ -739,6 +757,7 @@ async def build_report(
         unchecked={p: lst.error for p, lst in listings.items() if lst.error},
         probes=probes,
         tiers=tiers,
+        temporary=temporary,
     )
     return report, listings
 

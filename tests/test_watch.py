@@ -606,3 +606,67 @@ def test_only_unlisted_answers_and_paid_mean_no_alert():
         tiers={},
     )
     assert report.problems is False
+
+
+@pytest.mark.parametrize(
+    "outcome, tools_only, needs_attention",
+    [
+        ("rate_limited", False, False),
+        ("rate_limited", True, False),
+        ("provider_error", False, False),
+        ("timeout", False, False),
+        ("not_found", False, True),
+        ("auth_failed", False, True),
+        ("bad_request", False, True),
+        ("tool_failed", True, True),
+    ],
+)
+def test_only_a_model_that_is_down_needs_attention(
+    settings, monkeypatch, outcome, tools_only, needs_attention
+):
+    """List busy, erroring and slow models without raising the alert.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+        outcome: Typed failure returned by the probe.
+        tools_only: Whether the model answers and only its tool probe fails.
+        needs_attention: Whether the failure should raise the alert.
+    """
+
+    async def fake_check(entry, settings, timeout_s, tools=False, *, catalog):
+        """Fail the selected probe with the parameterized outcome.
+
+        Args:
+            entry: Catalog entry for the selected model.
+            settings: Isolated gateway settings and temporary data paths.
+            timeout_s: Timeout in seconds.
+            tools: Whether to request a tool call.
+            catalog: Model catalog used for routing.
+
+        Returns:
+            A typed fixture probe result.
+        """
+        if tools_only and not tools:
+            return watch.check.ProbeResult("ok", 5)
+        return watch.check.ProbeResult(f"FAIL {outcome}: fixture", 5, outcome)
+
+    async def go():
+        """Build a report for one tool-tagged model.
+
+        Returns:
+            The report and provider listings.
+        """
+        transport = httpx.MockTransport(lambda r: httpx.Response(500))
+        async with httpx.AsyncClient(transport=transport) as c:
+            catalog = Catalog(aliases={"fast": (GROQ,)})
+            return await watch.build_report(catalog, settings, {}, c, "d")
+
+    monkeypatch.setattr(watch.check, "_check", fake_check)
+    report, _ = asyncio.run(go())
+    data = watch.results(report, watch.datetime.now(watch.UTC))
+    assert report.problems is needs_attention
+    assert [f["model"] for f in data["failing"]] == ([GROQ.model] if needs_attention else [])
+    assert [f["model"] for f in data["temporary"]] == ([] if needs_attention else [GROQ.model])
+    assert ("1 temporarily unavailable" in watch.summary(report)) is not needs_attention
+    assert ("## Temporarily unavailable" in render(report)) is not needs_attention

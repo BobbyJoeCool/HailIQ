@@ -26,11 +26,12 @@ class Results:
     Attributes:
         finished: When the run ended, in UTC.
         checked: Number of configured free models probed.
-        failing: Failed models paired with the safe failure reason.
+        failing: Models that need attention, paired with the safe failure reason.
         gone: Models confirmed retired at their provider, paired with their aliases.
         new: Number of newly listed models.
         by_hand: Paid models missing from their provider's list, which are never probed.
         unchecked: Providers whose model list could not be read, paired with the reason.
+        temporary: Models that were only busy, erroring or slow, paired with the reason.
     """
 
     finished: str
@@ -40,13 +41,14 @@ class Results:
     new: int
     by_hand: list[str]
     unchecked: list[tuple[str, str]]
+    temporary: list[tuple[str, str]]
 
     @property
     def problems(self) -> bool:
         """Check whether the run found something to act on, as the ntfy alert does.
 
         Returns:
-            Whether a model failed or was confirmed gone.
+            Whether a model is down or was confirmed gone.
         """
         return bool(self.failing or self.gone)
 
@@ -87,6 +89,8 @@ def _results(path: Path) -> Results | None:
             new=len(data["new"]),
             by_hand=[str(m) for m in data["by_hand"]],
             unchecked=[(str(p), str(why)) for p, why in data["unchecked"].items()],
+            # Reports from before this key counted every failure as failing.
+            temporary=[(str(f["model"]), str(f["reason"])) for f in data.get("temporary", [])],
         )
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
