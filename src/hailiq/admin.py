@@ -39,6 +39,7 @@ from .cooldown import provider_key
 from .db import now_iso
 from .keycheck import check_key
 from .keystore import KeyStoreError, clean_key
+from .modelcheck import ModelCheck
 from .reports import latest
 from .usage import usage_report
 
@@ -574,12 +575,45 @@ async def models(request: Request, session: Annotated[Session, Depends(current_s
     Returns:
         The model report page, or its empty state before the first run.
     """
-    report = await asyncio.to_thread(latest, request.app.state.settings.data_dir)
+    state = request.app.state
+    # Read the run's state before the report, so a page that says "done" has the new report.
+    running, error = state.model_check.running, state.model_check.error
+    report = await asyncio.to_thread(latest, state.settings.data_dir)
     return render(
         request,
         "admin/models.html",
-        {"csrf": session.csrf, "page": "models", "report": report},
+        {
+            "csrf": session.csrf,
+            "page": "models",
+            "report": report,
+            "running": running,
+            "error": error,
+        },
     )
+
+
+@router.post("/models/check")
+async def run_model_check(
+    request: Request,
+    session: Annotated[Session, Depends(current_session)],
+    _: Annotated[dict, Depends(checked_form)],
+):
+    """Start the model check in the background and return to the report page.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+        _: Validated same-origin form authorizing the check.
+
+    Returns:
+        A redirect to the report page, which refreshes itself until the check ends.
+
+    Raises:
+        sqlite3.Error: The audit row cannot be written.
+    """
+    started = request.app.state.model_check.start()
+    await audit(request, "model_check", "ok" if started else "already_running")
+    return RedirectResponse("/admin/models", status_code=303)
 
 
 # --- provider keys -------------------------------------------------------------
@@ -1222,6 +1256,7 @@ def install(app: FastAPI) -> None:
     # The HTTP client for key test calls and balance checks; tests swap in a mock transport.
     app.state.admin_http = lambda: httpx.AsyncClient(follow_redirects=False)
     app.state.balances = BalanceBook()
+    app.state.model_check = ModelCheck(app.state.settings.data_dir)
     app.include_router(router)
     app.mount("/admin/static", StaticFiles(directory=HERE / "static"), name="admin-static")
 

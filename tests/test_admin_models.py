@@ -1,11 +1,15 @@
 """Weekly model report on the dashboard: overview, full page, older and damaged reports."""
 
 import json
+import subprocess
+import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from tests.test_admin import dash, sign_in  # noqa: F401 - dash is a fixture
+from hailiq import modelcheck
+from hailiq.modelcheck import ModelCheck
+from tests.test_admin import SAME, csrf_of, dash, sign_in  # noqa: F401 - dash is a fixture
 
 TODAY = datetime.now(UTC).date()
 RESULTS = {
@@ -116,3 +120,124 @@ def test_missed_weekly_run_is_pointed_out(dash, write):  # noqa: F811
     sign_in(dash)
     write(TODAY - timedelta(days=9), RESULTS)
     assert f"No new report since {TODAY - timedelta(days=9)}" in dash.get("/admin").text
+
+
+def press(dash):  # noqa: F811
+    """Press "Run model check now" on the Models page.
+
+    Args:
+        dash: Signed-in dashboard client.
+
+    Returns:
+        The form response.
+    """
+    token = csrf_of(dash.get("/admin/models").text)
+    return dash.post("/admin/models/check", content=f"csrf={token}", headers=SAME)
+
+
+def finish(check):
+    """Wait for the background check to end.
+
+    Args:
+        check: Runner whose thread was started.
+    """
+    for thread in threading.enumerate():
+        if thread.name == "model-check":
+            thread.join(5)
+    assert not check.running
+
+
+def test_button_runs_one_check_and_shows_its_report(dash, settings, write):  # noqa: F811
+    """Start one check, refresh while it runs, then show the new report.
+
+    Args:
+        dash: Dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        write: Report writer.
+    """
+    release, runs = threading.Event(), []
+
+    def run():
+        """Write a report once the test releases the check.
+
+        Returns:
+            The exit code for a run that found problems.
+        """
+        runs.append(1)
+        release.wait(5)
+        write(TODAY, RESULTS)
+        return 1
+
+    check = dash.app.state.model_check = ModelCheck(settings.data_dir, run)
+    sign_in(dash)
+    token = csrf_of(dash.get("/admin/models").text)
+    r = press(dash)
+    assert r.status_code == 303 and r.headers["location"] == "/admin/models"
+    page = dash.get("/admin/models").text
+    assert "Checking the models now" in page and 'http-equiv="refresh"' in page
+    assert "Run model check now" not in page
+    # A second press from a stale page doesn't start another.
+    dash.post("/admin/models/check", content=f"csrf={token}", headers=SAME)
+    release.set()
+    finish(check)
+    page = dash.get("/admin/models").text
+    assert "14 of 15 free models passed" in page and "Run model check now" in page
+    assert 'http-equiv="refresh"' not in page and "didn't finish" not in page
+    assert len(runs) == 1
+    overview = dash.get("/admin").text
+    assert "model_check" in overview and "already_running" in overview
+
+
+@pytest.mark.parametrize("failure", [None, OSError, subprocess.TimeoutExpired("x", 1)])
+def test_check_without_a_new_report_is_a_failure(dash, settings, write, failure):  # noqa: F811
+    """Report a crash or timeout, keep the old report and allow another try.
+
+    Args:
+        dash: Dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        write: Report writer.
+        failure: Exception raised by the run, or None for a crash that exits 1.
+    """
+
+    def run():
+        """Fail without writing a report.
+
+        Returns:
+            The exit code of a crashed process.
+        """
+        if failure:
+            raise failure
+        return 1
+
+    write(TODAY, RESULTS)
+    check = dash.app.state.model_check = ModelCheck(settings.data_dir, run)
+    sign_in(dash)
+    press(dash)
+    finish(check)
+    page = dash.get("/admin/models").text
+    assert "check didn&#39;t finish" in page and "14 of 15" in page
+    assert "Run model check now" in page
+
+
+def test_button_needs_a_session_and_the_csrf_token(dash, settings):  # noqa: F811
+    """Refuse to start a check without a signed-in dashboard form.
+
+    Args:
+        dash: Dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+    """
+    runs = []
+    dash.app.state.model_check = ModelCheck(settings.data_dir, lambda: runs.append(1) or 0)
+    r = dash.post("/admin/models/check", content="csrf=x", headers=SAME)
+    assert r.status_code == 303 and r.headers["location"] == "/admin/login"
+    sign_in(dash)
+    r = dash.post("/admin/models/check", content="csrf=wrong", headers=SAME)
+    assert r.status_code == 403 and runs == []
+
+
+def test_command_is_the_scheduled_job():
+    """Check that the child process starts the weekly job's module."""
+    done = subprocess.run(  # noqa: S603
+        [*modelcheck.COMMAND, "--help"], capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0 and "weekly health of configured routes" in done.stdout

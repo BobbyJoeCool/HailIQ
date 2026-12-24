@@ -6,6 +6,7 @@
 - The weekly model report on the dashboard: Overview shows the newest run's outcome with each
   failing model and why, and a Models page has the full report. It updates each time
   `hailiq-watch-models` runs, and says so when a weekly run was missed.
+- "Run model check now" on the Models page: runs that same check on the spot, one at a time.
 - Provider balances (#38): a Balances page on the dashboard and `GET /balances` (admin key)
   show, for each provider with a key, what's left where the provider reports it: ElevenLabs'
   monthly plan credits and reset date (plus about how many minutes of transcription that
