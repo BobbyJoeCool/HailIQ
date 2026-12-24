@@ -50,6 +50,9 @@
 ### Changed
 - `fast`: `meta/muse-ember-1.1:free`, no longer offered free on OpenRouter, replaced by
   `recursive/flint-v1.1:free` (answered and called the tool in the Dec 21, 2026 model report).
+- `smart` and `agent`: both `nemotron-3-ultra-550b-a55b` routes (OpenRouter's free one and
+  NVIDIA's own) replaced by `recursive/flint-v1.1:free`. NVIDIA hosts the model for both, and it
+  answered 400 on Dec 21 and 404 on Dec 24, 2026. The NVIDIA provider and its key stay set up.
 
 ### Fixed
 - NVIDIA reports a hosted model that is down as a 400 ("DEGRADED function"), directly or through
