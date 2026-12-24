@@ -81,7 +81,7 @@ aliases:
   smart:
     - { model: groq/openai/gpt-oss-120b, tier: free, credential: groq_free, tools: true }
     - { model: cerebras/gpt-oss-120b, tier: free, credential: cerebras_free, tools: true }
-    - { model: gemini/gemini-3.5-flash, tier: free, credential: gemini_free, tools: true }
+    - { model: gemini/gemini-3.5-flash-lite, tier: free, credential: gemini_free, tools: true }
     - { model: openrouter/recursive/flint-v1.1:free, tier: free, credential: openrouter_free, tools: true }
     - { model: openai/gpt-sol-latest, tier: paid, credential: openai_paid, tools: true }
 
@@ -96,7 +96,7 @@ aliases:
     - { model: groq/openai/gpt-oss-120b, tier: free, credential: groq_free, tools: true }
     - { model: groq/qwen/qwen3.8-27b, tier: free, credential: groq_free, tools: true }
     - { model: cerebras/gpt-oss-120b, tier: free, credential: cerebras_free, tools: true }
-    - { model: gemini/gemini-3.5-flash, tier: free, credential: gemini_free, tools: true }
+    - { model: gemini/gemini-3.5-flash-lite, tier: free, credential: gemini_free, tools: true }
     - { model: openrouter/recursive/flint-v1.1:free, tier: free, credential: openrouter_free, tools: true }
     - { model: cerebras/qwen-3.8-27b, tier: free, credential: cerebras_free, tools: true }
     - { model: openai/gpt-mini-latest, tier: paid, credential: openai_paid, tools: true }
