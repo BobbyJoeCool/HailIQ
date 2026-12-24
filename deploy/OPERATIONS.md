@@ -106,7 +106,7 @@ hard spend limits on paid accounts where the provider supports them.
 | --- | --- | --- |
 | `hailiq-backup` | nightly | Copies `data/hailiq.db` to `data/backups/hailiq-<date>.db` with SQLite's online backup, checks the copy, keeps the newest 14. Alerts if it fails. |
 | `hailiq-alert` | hourly | Calls `/health` and `/usage`. Alerts if HailIQ is down, the log can't be written, no enabled app has an eligible chat route under its defaults, a reply is malformed, the admin key is missing (unless `--no-spend-check`), or committed paid budget is at 80% of the cap. `--always` also sends an all-good summary (Mondays). Exit 0 fine, 1 problem found, 2 the alert couldn't be delivered. |
-| `hailiq-watch-models` | Mondays | Probes eligible configured free routes, compares provider listings with the catalog and last week's listings, and writes `data/reports/models-<date>.md`. A missing listing plus a model-not-found probe establishes retirement. Other probe failures leave the absence unconfirmed. Newly discovered routes are leads until a credential and exact endpoint are verified. |
+| `hailiq-watch-models` | Mondays | Probes eligible configured free routes, compares provider listings with the catalog and last week's listings, and writes `data/reports/models-<date>.md`, plus a `.json` of the results that the dashboard shows on Overview and Models as soon as the run ends. A missing listing plus a model-not-found probe establishes retirement. Other probe failures leave the absence unconfirmed. Newly discovered routes are leads until a credential and exact endpoint are verified. |
 
 ## When an alert arrives
 
@@ -121,7 +121,8 @@ hard spend limits on paid accounts where the provider supports them.
   shows recorded charges and unsettled reservations. At the cap, HailIQ refuses new paid
   attempts with HTTP 402. Unsettled attempts from a crash or failed log write retain their
   reservations for that UTC billing period.
-- **Models need attention.** Read the report in `data/reports/`. For a gone model, try the
+- **Models need attention.** Read the report on the dashboard (`/admin/models`) or in
+  `data/reports/`. For a gone model, try the
   suggested replacement, run `hailiq-check-models --alias <alias>` (and `--tools`), check the
   provider's data terms, then edit `config/models.yaml` in git, pull on Voyager and
   `docker compose kill -s HUP hailiq`.

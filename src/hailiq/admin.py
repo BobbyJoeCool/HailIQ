@@ -8,6 +8,7 @@ Never shown, logged or stored: the admin key, the session token, provider keys, 
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -38,6 +39,7 @@ from .cooldown import provider_key
 from .db import now_iso
 from .keycheck import check_key
 from .keystore import KeyStoreError, clean_key
+from .reports import latest
 from .usage import usage_report
 
 log = logging.getLogger("hailiq.admin")
@@ -526,7 +528,7 @@ async def logout(request: Request, _: Annotated[dict, Depends(checked_form)]):
 
 @router.get("")
 async def home(request: Request, session: Annotated[Session, Depends(current_session)]):
-    """Read usage metadata and render the dashboard overview and recent audit log.
+    """Render the dashboard overview: counts, the newest model report and the audit log.
 
     Args:
         request: Incoming ASGI request.
@@ -552,8 +554,31 @@ async def home(request: Request, session: Annotated[Session, Depends(current_ses
             "aliases": len(gw.catalog.aliases),
             "keys_set": sum(k.is_set for k in keys),
             "keys_total": len(keys),
+            "report": await asyncio.to_thread(latest, state.settings.data_dir),
             "audit": await gw.ledger.recent_audit(25),
         },
+    )
+
+
+# --- model report ---------------------------------------------------------------
+
+
+@router.get("/models")
+async def models(request: Request, session: Annotated[Session, Depends(current_session)]):
+    """Show the newest weekly model report in full.
+
+    Args:
+        request: Incoming ASGI request.
+        session: Authenticated admin session.
+
+    Returns:
+        The model report page, or its empty state before the first run.
+    """
+    report = await asyncio.to_thread(latest, request.app.state.settings.data_dir)
+    return render(
+        request,
+        "admin/models.html",
+        {"csrf": session.csrf, "page": "models", "report": report},
     )
 
 
