@@ -13,7 +13,7 @@ body { margin: 0; font: 15px/1.5 system-ui, -apple-system, sans-serif; backgroun
 .top { display: flex; align-items: center; gap: 1.5rem; padding: .75rem 1.5rem; border-bottom: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: .5rem; font-weight: 650; color: var(--fg); text-decoration: none; }
 .brand img { border-radius: 6px; }
-nav { display: flex; gap: 1rem; flex: 1; }
+nav { display: flex; flex-wrap: wrap; gap: .25rem 1rem; flex: 1; }
 nav a, a { color: var(--accent); }
 .logout { margin-left: auto; }
 main { max-width: 960px; margin: 0 auto; padding: 1.5rem; }
@@ -81,3 +81,7 @@ select { padding: .45rem .5rem; font: inherit; border: 1px solid var(--line); bo
 .status-warning { color: var(--warn); }
 .status-critical { color: var(--bad); font-weight: 600; }
 input[readonly] { color: var(--muted); }
+.scroll { overflow-x: auto; margin-bottom: 1rem; }
+.wrap { overflow-wrap: anywhere; }
+.report { padding: 1rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  font: .85rem/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }

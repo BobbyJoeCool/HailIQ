@@ -1,0 +1,30 @@
+{# Outcome of the newest model check, shared by the overview and the Models page. -#}
+{% set r = report.results %}
+{% if r %}
+<p>
+  {% if r.problems %}<span class="pill pill-bad">Needs attention</span>{% else %}<span class="pill pill-good">All answered</span>{% endif %}
+  {{ r.checked - r.failing|length }} of {{ r.checked }} free models passed, {{ r.gone|length }} gone, {{ r.new }} new.
+  <span class="muted small">Checked {{ r.finished }} UTC</span>
+</p>
+{% else %}
+<p class="muted">The report from {{ report.date }} has no summary the dashboard can read. Its full text is on the Models page.</p>
+{% endif %}
+{% if report.overdue %}<p class="error">No new report since {{ report.date }}. The check runs every Monday, so look at the scheduled job on the server.</p>{% endif %}
+{% if r and r.failing %}
+<div class="scroll"><table>
+  <thead><tr><th>Failing model</th><th>Why</th></tr></thead>
+  <tbody>{% for model, reason in r.failing %}
+    <tr><td><code>{{ model }}</code></td><td class="wrap">{{ reason }}</td></tr>
+  {% endfor %}</tbody>
+</table></div>
+{% endif %}
+{% if r and r.gone %}
+<div class="scroll"><table>
+  <thead><tr><th>Gone at the provider</th><th>Used in</th></tr></thead>
+  <tbody>{% for model, aliases in r.gone %}
+    <tr><td><code>{{ model }}</code></td><td>{{ aliases }}</td></tr>
+  {% endfor %}</tbody>
+</table></div>
+{% endif %}
+{% if r and r.by_hand %}<p class="muted small">Paid and not in the provider's list, so check by hand: {{ r.by_hand|join(", ") }}.</p>{% endif %}
+{% if r and r.unchecked %}<p class="muted small">Model list not read: {% for provider, why in r.unchecked %}{{ provider }} ({{ why }}){% if not loop.last %}, {% endif %}{% endfor %}.</p>{% endif %}

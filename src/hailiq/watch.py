@@ -7,8 +7,9 @@ paid and unchecked, or known to answer.
 
 The report offers catalog-ready replacements from passing, verified routes with the required
 capabilities. Newly listed routes remain discovery leads until their credential and endpoint
-are verified. The command writes a dated Markdown report and listing snapshot and sends a
-short status summary to the configured ntfy topic.
+are verified. The command writes a dated Markdown report, the same results as JSON for the
+admin dashboard, and a listing snapshot, and sends a short status summary to the configured
+ntfy topic.
 """
 
 import argparse
@@ -615,6 +616,27 @@ def _leads(out: list[str], report: Report, g: Gone) -> None:
         out.append("  - no replacement found at that provider")
 
 
+def results(report: Report, finished: datetime) -> dict:
+    """Build the JSON results that the admin dashboard lays out (see `reports.py`).
+
+    Args:
+        report: Collected discovery and probe results.
+        finished: When the run ended, in UTC.
+
+    Returns:
+        JSON-serializable outcomes with the same bounded diagnostics as the Markdown report.
+    """
+    return {
+        "finished": finished.strftime("%Y-%m-%d %H:%M"),
+        "checked": report.checked,
+        "failing": [{"model": m, "reason": _text(why).strip("`")} for m, why in report.failing],
+        "gone": [{"model": g.model, "aliases": g.aliases} for g in report.really_gone],
+        "new": [m for models in report.new.values() for m in models],
+        "by_hand": [g.model for g in report.unlisted if g.status == "not_probed"],
+        "unchecked": {p: _text(why).strip("`") for p, why in report.unchecked.items()},
+    }
+
+
 def summary(report: Report) -> str:
     """Summarize failures, confirmed retirements and discoveries for alerts.
 
@@ -783,6 +805,8 @@ async def _main(settings: Settings) -> int:
     reports = settings.data_dir / "reports"
     reports.mkdir(parents=True, exist_ok=True)
     path = reports / f"models-{date}.md"
+    # Results first: the dashboard looks for the Markdown file, then the JSON beside it.
+    _write_atomic(path.with_suffix(".json"), json.dumps(results(report, datetime.now(UTC))))
     _write_atomic(path, render(report))
     _write_atomic(state_file, json.dumps(snapshot(listings, previous), indent=1, sort_keys=True))
     title = "HailIQ models need attention" if report.problems else "HailIQ weekly model report"

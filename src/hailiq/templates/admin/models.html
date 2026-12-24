@@ -1,0 +1,13 @@
+{# Newest weekly model report: outcome first, then the full text the check wrote. -#}
+{% extends "admin/base.html" %}
+{% block title %}Models{% endblock %}
+{% block main %}
+<h1>Model report</h1>
+{% if report %}
+{% include "admin/_model_report.html" %}
+<h2>Full report, {{ report.date }}</h2>
+<pre class="report">{{ report.text }}</pre>
+{% else %}
+<p class="muted">No report yet. The weekly check (<code>hailiq-watch-models</code>) writes one each time it runs.</p>
+{% endif %}
+{% endblock %}

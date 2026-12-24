@@ -9,6 +9,7 @@ import pytest
 from hailiq import watch
 from hailiq.catalog import Catalog, ModelEntry
 from hailiq.config import Settings
+from hailiq.reports import latest
 from hailiq.watch import Listed, Listing, Probe, compare, parse_listing, render
 
 GROQ = ModelEntry("groq/openai/gpt-oss-120b", "free", "no-train", tools=True)
@@ -501,6 +502,11 @@ def test_main_writes_the_report_and_the_snapshot(tmp_path, monkeypatch):
     assert len(reports) == 1
     assert "- groq: `no key set`" in reports[0].read_text()
     assert json.loads((tmp_path / "data" / "model-lists.json").read_text()) == {}
+    shown = latest(tmp_path / "data")  # what the dashboard reads
+    assert shown.text == reports[0].read_text() and not shown.overdue
+    assert shown.results.problems and shown.results.checked == 1
+    assert shown.results.failing == [("groq/m1", "no key set")]
+    assert shown.results.unchecked == [("groq", "no key set")]
 
 
 @pytest.mark.parametrize("failure", ["not_found", "rate_limited", "timeout"])

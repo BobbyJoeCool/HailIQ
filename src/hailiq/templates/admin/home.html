@@ -9,6 +9,14 @@
   <div><dt>Aliases</dt><dd>{{ aliases }}</dd></div>
 </dl>
 
+<h2>Model check</h2>
+{% if report %}
+{% include "admin/_model_report.html" %}
+<p><a href="/admin/models">Full report</a></p>
+{% else %}
+<p class="muted">No report yet. The weekly check (<code>hailiq-watch-models</code>) writes one each time it runs.</p>
+{% endif %}
+
 <h2>Recent activity</h2>
 {% if audit %}
 <table>
