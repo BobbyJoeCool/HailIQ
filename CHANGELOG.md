@@ -54,6 +54,9 @@
 - `smart` and `agent`: both `nemotron-3-ultra-550b-a55b` routes (OpenRouter's free one and
   NVIDIA's own) replaced by `recursive/flint-v1.1:free`. NVIDIA hosts the model for both, and it
   answered 400 on Dec 21 and 404 on Dec 24, 2026. The NVIDIA provider and its key stay set up.
+- `smart` and `agent`: `gemini-3.5-flash` replaced by `gemini-3.5-flash-lite`, already used in
+  `fast`. Google has deprecated 3.5 Flash, and it was overloaded (503) or timed out in three of
+  five model checks from Dec 21 to 24, 2026. Flash-Lite passed all five.
 
 ### Fixed
 - NVIDIA reports a hosted model that is down as a 400 ("DEGRADED function"), directly or through
