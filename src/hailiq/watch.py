@@ -8,9 +8,9 @@ paid and unchecked, or known to answer.
 The report offers catalog-ready replacements from passing, verified routes with the required
 capabilities. Newly listed routes remain discovery leads until their credential and endpoint
 are verified. A rate limit, a provider-side error or a timeout is temporary: it is reported
-but needs no attention. The command writes a dated Markdown report, the same results as JSON for the
-admin dashboard, and a listing snapshot, and sends a short status summary to the configured
-ntfy topic.
+but needs no attention until it has happened on several check days in a row. The command
+writes a dated Markdown report, the same results as JSON for the admin dashboard, and a listing
+snapshot, and sends a short status summary to the configured ntfy topic.
 """
 
 import argparse
@@ -35,6 +35,8 @@ from .notify import notify
 SUGGESTIONS = 3
 # Probe outcomes that say the provider is busy or unwell, not that the model is down.
 TEMPORARY = frozenset({"rate_limited", "timeout", "provider_error"})
+# A temporary failure on this many check days in a row needs attention after all.
+REPEAT_DAYS = 3
 
 
 @dataclass(frozen=True)
@@ -122,6 +124,7 @@ class Report:
         tiers: Billing classifications suggested for discovery leads.
         notes: Operational notes, such as a recovered listing snapshot error.
         temporary: Configured models that failed for a reason that should pass by itself.
+        temporary_days: Check days in a row that each model has failed that way.
     """
 
     date: str
@@ -135,6 +138,7 @@ class Report:
     tiers: dict[str, str]  # full model name -> suggested tier
     notes: list[str] = field(default_factory=list)
     temporary: list[tuple[str, str]] = field(default_factory=list)  # not in failing
+    temporary_days: dict[str, int] = field(default_factory=dict)
 
     @property
     def really_gone(self) -> list[Gone]:
@@ -643,6 +647,7 @@ def results(report: Report, finished: datetime) -> dict:
         "checked": report.checked,
         "failing": [{"model": m, "reason": _text(why).strip("`")} for m, why in report.failing],
         "temporary": [{"model": m, "reason": _text(why).strip("`")} for m, why in report.temporary],
+        "temporary_days": report.temporary_days,
         "gone": [{"model": g.model, "aliases": g.aliases} for g in report.really_gone],
         "new": [m for models in report.new.values() for m in models],
         "by_hand": [g.model for g in report.unlisted if g.status == "not_probed"],
@@ -785,6 +790,37 @@ def load_previous(state_file: Path) -> tuple[dict[str, list[str]], str | None]:
     return {}, f"{state_file.name} was damaged; this run starts the lists over."
 
 
+def flag_repeats(report: Report, reports: Path) -> None:
+    """Move models that keep failing temporarily to the failures that need attention.
+
+    Counts days rather than runs, so pressing "Run model check now" a few times during one
+    busy spell doesn't raise the alert.
+
+    Args:
+        report: Today's report, updated in place.
+        reports: Folder with the earlier runs' results, read before today's are written.
+    """
+    last_date, last = "", {}
+    paths = sorted(reports.glob("models-????-??-??.json"))
+    if paths:
+        try:
+            last = json.loads(paths[-1].read_text())["temporary_days"]
+            last_date = paths[-1].stem.removeprefix("models-")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # damaged, or from before days were counted
+    still_temporary = []
+    for model, why in report.temporary:
+        before = last.get(model, 0) if isinstance(last, dict) else 0
+        before = before if isinstance(before, int) else 0
+        days = max(before, 1) if last_date == report.date else before + 1
+        report.temporary_days[model] = days
+        if days >= REPEAT_DAYS:
+            report.failing.append((model, f"{days} check days in a row: {why}"))
+        else:
+            still_temporary.append((model, why))
+    report.temporary = still_temporary
+
+
 def _write_atomic(path: Path, text: str) -> None:
     """Stage text beside the destination file and replace it atomically.
 
@@ -823,6 +859,7 @@ async def _main(settings: Settings) -> int:
         report.notes.append(note)
     reports = settings.data_dir / "reports"
     reports.mkdir(parents=True, exist_ok=True)
+    flag_repeats(report, reports)
     path = reports / f"models-{date}.md"
     # Results first: the dashboard looks for the Markdown file, then the JSON beside it.
     _write_atomic(path.with_suffix(".json"), json.dumps(results(report, datetime.now(UTC))))

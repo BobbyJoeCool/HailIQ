@@ -670,3 +670,38 @@ def test_only_a_model_that_is_down_needs_attention(
     assert [f["model"] for f in data["temporary"]] == ([] if needs_attention else [GROQ.model])
     assert ("1 temporarily unavailable" in watch.summary(report)) is not needs_attention
     assert ("## Temporarily unavailable" in render(report)) is not needs_attention
+
+
+def test_temporary_failure_on_three_check_days_in_a_row_needs_attention(tmp_path):
+    """Count check days, not runs, and start over after a pass.
+
+    Args:
+        tmp_path: Temporary test directory.
+    """
+
+    def run(day, *busy):
+        """Save one run's results as the weekly job does.
+
+        Args:
+            day: Date of the run.
+            *busy: Models that failed temporarily.
+
+        Returns:
+            Whether the run needs attention.
+        """
+        report = watch.Report(day, [], 2, [], {}, {}, {}, {}, {}, [], [(m, "busy") for m in busy])
+        watch.flag_repeats(report, tmp_path)
+        data = json.dumps(watch.results(report, watch.datetime.now(watch.UTC)))
+        (tmp_path / f"models-{day}.json").write_text(data)
+        return report.problems
+
+    assert not run("2026-12-07", "a")
+    assert not run("2026-12-14", "a", "b")
+    assert not run("2026-12-14", "a", "b")  # the button, same day
+    assert not run("2026-12-14", "a", "b")
+    assert run("2026-12-21", "a")  # third day for a; b passed
+    assert run("2026-12-21", "a")
+    assert not run("2026-12-28", "b")  # a passed, b starts over
+    assert not run("2027-01-04", "a", "b")
+    (tmp_path / "models-2027-01-04.json").write_text('{"temporary_days": []}')
+    assert not run("2027-01-11", "a", "b")

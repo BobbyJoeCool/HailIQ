@@ -9,7 +9,8 @@
 - "Run model check now" on the Models page: runs that same check on the spot, one at a time.
 - The model check says "needs attention" only for models that are down. A rate limit, a
   provider-side error (such as a 503 for high demand) or a timeout is listed as temporarily
-  unavailable instead, and the ntfy message for it isn't urgent.
+  unavailable instead, and the ntfy message for it isn't urgent. If the same model fails that
+  way on three check days in a row, it does need attention.
 - Provider balances (#38): a Balances page on the dashboard and `GET /balances` (admin key)
   show, for each provider with a key, what's left where the provider reports it: ElevenLabs'
   monthly plan credits and reset date (plus about how many minutes of transcription that
