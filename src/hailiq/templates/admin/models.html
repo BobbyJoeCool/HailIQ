@@ -1,8 +1,20 @@
 {# Newest weekly model report: outcome first, then the full text the check wrote. -#}
 {% extends "admin/base.html" %}
 {% block title %}Models{% endblock %}
+{% block head %}{% if running %}
+  <meta http-equiv="refresh" content="5;url=/admin/models">{% endif %}{% endblock %}
 {% block main %}
 <h1>Model report</h1>
+{% if running %}
+<p class="notice" role="status">Checking the models now. This page updates by itself when the check is done.</p>
+{% else %}
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="/admin/models/check" class="filters">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Run model check now</button>
+  <span class="muted small">Tests the free models and sends the usual notification.</span>
+</form>
+{% endif %}
 {% if report %}
 {% include "admin/_model_report.html" %}
 <h2>Full report, {{ report.date }}</h2>
