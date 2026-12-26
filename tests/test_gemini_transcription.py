@@ -1,6 +1,7 @@
 """Gemini Transcribe through /v1/audio/transcriptions: the wire, speakers and the length limit."""
 
 import asyncio
+import base64
 import json
 from dataclasses import replace
 
@@ -47,14 +48,24 @@ def word(text: str, start: str, end: str, speaker: str | None = None) -> dict:
 def reply(words: list[dict]) -> dict:
     """Build a completed Gemini Interactions API response.
 
+    As in Google's own example, the transcript has the punctuation, and the annotations have
+    bare words with their UTF-8 byte positions in it.
+
     Args:
-        words: Word annotations.
+        words: Word annotations whose text is as written in the transcript.
 
     Returns:
         The response body.
     """
-    text = " ".join(w["text"] for w in words)
-    content = [{"type": "text", "text": text, "annotations": words}]
+    text, annotations = "", []
+    for item in words:
+        bare = item["text"].strip(".,!?¿。 ")
+        start = len((text + item["text"][: item["text"].index(bare)]).encode())
+        annotations.append(
+            item | {"text": bare, "start_index": start, "end_index": start + len(bare.encode())}
+        )
+        text += item["text"] + " "
+    content = [{"type": "text", "text": text.strip(), "annotations": annotations}]
     return {"status": "completed", "steps": [{"type": "model_output", "content": content}]}
 
 
@@ -94,7 +105,9 @@ def gemini(monkeypatch):
     monkeypatch.setattr(
         AsyncHTTPHandler,
         "create_client",
-        lambda self, **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(serve)),
+        lambda self, **kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(serve), follow_redirects=self.follow_redirects
+        ),
     )
     return state
 
@@ -125,10 +138,15 @@ def test_request_has_word_timestamps_and_no_speakers_unless_asked(gemini):
     body = json.loads(request.content)
     assert body["model"] == "gemini-transcribe-1"
     assert body["input"][0]["mime_type"] == "audio/m4a"
+    assert base64.b64decode(body["input"][0]["data"]) == wav(3)  # not LiteLLM's placeholder
+    assert body["store"] is False
     config = body["generation_config"]["transcription_config"]
     assert config["mode"] == {"type": "verbatim", "timestamp_granularities": ["word"]}
     assert config["language_codes"] == ["en-US"]
     assert data["words"][0] == {"word": "Hello", "start": 0.1, "end": 0.4}
+    assert data["words"][1]["word"] == "there."  # punctuation included, like other providers
+    assert set(data["words"][0]) == {"word", "start", "end"}
+    assert data["segments"][0]["text"] == data["text"] == "Hello there. General Kenobi."
     assert "speaker" not in data["segments"][0]
     assert data["language"] == "en"
     assert data["duration"] == 3.0  # the file's length, not the end of the last word
@@ -149,6 +167,54 @@ def test_diarize_names_speakers_like_elevenlabs(gemini):
         ("speaker_0", "Hello there."),
         ("speaker_1", "General Kenobi."),
     ]
+
+
+def test_segments_keep_the_transcript_as_written(gemini):
+    """Cut segments by byte position, so accents and text without spaces survive.
+
+    Args:
+        gemini: Fake Gemini server.
+    """
+    body = reply([word("¿Qué", "0s", "1s", "a"), word("tal?", "1s", "2s", "a")])
+    [content] = body["steps"][0]["content"]
+    spaceless = {
+        "text": "你好。",
+        "annotations": [
+            word("你", "3s", "3.2s", "b") | {"start_index": 0, "end_index": 3},
+            word("好", "3.2s", "3.4s", "b") | {"start_index": 3, "end_index": 6},
+        ],
+    }
+    body["steps"][0]["content"] = [content, {"type": "text"} | spaceless]
+    gemini["response"] = httpx.Response(200, json=body)
+    data = run(transcribe.Audio("a.wav", wav(4), diarize=True))
+    assert [s["text"] for s in data["segments"]] == ["¿Qué tal?", "你好。"]
+    assert data["text"] == "¿Qué tal? 你好。"
+
+
+def test_words_without_positions_still_make_segments(gemini):
+    """Fall back to the bare words when Gemini doesn't say where they are.
+
+    Args:
+        gemini: Fake Gemini server.
+    """
+    content = [{"type": "text", "text": "Hello there.", "annotations": SPOKEN[:2]}]
+    gemini["response"] = httpx.Response(
+        200, json={"status": "completed", "steps": [{"content": content}]}
+    )
+    data = run(transcribe.Audio("a.wav", wav(3)))
+    assert [s["text"] for s in data["segments"]] == ["Hello there."]
+
+
+def test_redirects_are_not_followed(gemini):
+    """Keep the key and the audio from any other host.
+
+    Args:
+        gemini: Fake Gemini server.
+    """
+    gemini["response"] = httpx.Response(307, headers={"location": "https://elsewhere.example/"})
+    with pytest.raises(Exception):  # noqa: B017 - whichever error LiteLLM makes of it
+        run(transcribe.Audio("a.wav", wav(1)))
+    assert [r.url.host for r in gemini["requests"]] == ["generativelanguage.googleapis.com"]
 
 
 def test_bad_words_are_dropped_without_shifting_speakers(gemini):
@@ -335,6 +401,30 @@ def test_length_limit_only_applies_to_speaker_labels():
     assert transcribe.refusal(GEMINI, transcribe.Audio("a.wav", short, diarize=True)) is None
     assert transcribe.refusal(GEMINI, transcribe.Audio("a.wav", long, diarize=True)) is not None
     assert transcribe.refusal(eleven, transcribe.Audio("a.wav", long, diarize=True)) is None
+
+
+def test_files_over_an_hour_are_refused():
+    """Refuse a recording too long for one plain request, unless its length is a guess."""
+    hours = wav(3601, rate=10)
+    code, _ = transcribe.refusal(GEMINI, transcribe.Audio("a.wav", hours))
+    assert code == "audio_too_long"
+    assert transcribe.refusal(GEMINI, transcribe.Audio("a.wav", wav(3600, rate=10))) is None
+    guessed = transcribe.Audio("a.mp3", b"\xff\xfb\x90\x00" + b"\x00" * 400, diarize=True)
+    guessed._seconds = 9999.0
+    assert transcribe.refusal(GEMINI, guessed) is None
+
+
+@pytest.mark.parametrize("tag", [b"", b"ID3\x04\x00\x00\x00\x00\x40\x00" + b"\x00" * 8192])
+def test_mp3_length_is_exact_only_with_a_length_header(tag):
+    """Look for the header in the first frame, past an ID3 tag of any size.
+
+    Args:
+        tag: Bytes before the first frame.
+    """
+    frame = b"\xff\xfb\x90\x00" + b"\x00" * 32
+    assert transcribe.Audio("a.mp3", tag + frame + b"Xing" + b"\x00" * 400).length_is_exact()
+    assert not transcribe.Audio("a.wav", tag + frame + b"\x00" * 400).length_is_exact()
+    assert transcribe.Audio("a.mp3", wav(1)).length_is_exact()
 
 
 def test_catalog_accepts_only_what_gemini_supports():
