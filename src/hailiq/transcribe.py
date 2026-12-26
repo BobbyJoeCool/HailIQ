@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import io
 import math
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO
 
@@ -116,24 +117,40 @@ class Audio:
         return self._seconds
 
 
-def too_long_for_speakers(entry: ModelEntry, audio: Audio) -> bool:
-    """Tell whether the app wants speaker labels on a file longer than the provider can label.
+def refusal(entry: ModelEntry, audio: Audio) -> tuple[str, str] | None:
+    """Say why a provider can't honor this upload's options, before anything is sent to it.
+
+    Reads the file's length when speaker labels are asked for, which can take a moment on a
+    large file: call it from a worker thread.
 
     Args:
         entry: Candidate model.
         audio: Upload and requested speech options.
 
     Returns:
-        True when the provider would refuse. False when the length can't be read: the provider
-        then decides.
+        An error code and a message for the app, or None when the provider can take it.
     """
+    # 0 is what other providers use by default, so it asks for nothing special.
+    if entry.provider == "gemini" and audio.options.get("temperature"):
+        return "audio_options_unavailable", "Gemini transcription has no temperature setting."
     limit = SPEAKER_LIMITS.get(entry.provider)
     if not audio.diarize or limit is None:
-        return False
+        return None
+    allowed = f"{entry.provider} only labels speakers on recordings up to {limit / 60:.0f} minutes"
     try:
-        return audio.seconds() > limit
+        seconds = audio.seconds()
     except (UnreadableAudio, OSError):
-        return False
+        return (
+            "audio_unreadable",
+            f"{allowed}, and HailIQ couldn't read this file's length. "
+            "Send MP3, M4A, Ogg/Opus, FLAC or WAV.",
+        )
+    if seconds > limit:
+        return (
+            "audio_too_long_for_speakers",
+            f"{allowed}. Split the file, use another transcription alias, or leave out diarize.",
+        )
+    return None
 
 
 class GeminiClient(AsyncHTTPHandler):
@@ -155,6 +172,7 @@ class GeminiClient(AsyncHTTPHandler):
         super().__init__(timeout=timeout_s)
         self.diarize = diarize
         self.mime_type = mime_type
+        self.language: str | None = None  # what Gemini detected, set by post()
 
     def fix(self, body: dict[str, Any]) -> dict[str, Any]:
         """Build the corrected request body.
@@ -190,7 +208,31 @@ class GeminiClient(AsyncHTTPHandler):
         """
         if isinstance(kwargs.get("json"), dict):
             kwargs["json"] = self.fix(kwargs["json"])
-        return await super().post(url, *args, **kwargs)
+        response = await super().post(url, *args, **kwargs)
+        self.language = spoken_language(response)
+        return response
+
+
+def spoken_language(response: Any) -> str | None:
+    """Read the main language from Gemini's own reply, because LiteLLM leaves it out.
+
+    Args:
+        response: Gemini's HTTP response.
+
+    Returns:
+        The language code most words are tagged with, or None if there isn't one.
+    """
+    try:
+        found = Counter(
+            word["language_code"]
+            for step in response.json().get("steps", [])
+            for content in step.get("content", [])
+            for word in content.get("annotations", [])
+            if isinstance(word.get("language_code"), str)
+        )
+    except (ValueError, TypeError, AttributeError):
+        return None  # not the shape we expect: LiteLLM reports the real problem
+    return found.most_common(1)[0][0] if found else None
 
 
 async def _call_gemini(kwargs: dict[str, Any], audio: Audio, timeout_s: float) -> Any:
@@ -210,16 +252,20 @@ async def _call_gemini(kwargs: dict[str, Any], audio: Audio, timeout_s: float) -
         await asyncio.to_thread(audio.seconds)
     extension = audio.filename.rpartition(".")[2].lower()
     client = GeminiClient(audio.diarize, GEMINI_AUDIO_TYPES.get(extension), timeout_s)
-    # Gemini has no temperature setting for transcription; `prompt` is refused before this.
+    # `prompt` and `temperature` never get here: Gemini has neither, so refusal() and the
+    # catalog's capabilities turn those requests away.
     if audio.options.get("language") is not None:
         kwargs["language"] = audio.options["language"]
     try:
-        return await litellm.atranscription(
+        response = await litellm.atranscription(
             **kwargs,
             response_format="verbose_json",
             timestamp_granularities=["word"],
             client=client,
         )
+        # The OpenAI SDK expects a string, so there is always one.
+        response["language"] = client.language or audio.options.get("language") or "unknown"
+        return response
     finally:
         await client.close()
 
@@ -506,7 +552,7 @@ def clean(response: Any, entry: ModelEntry, audio: Audio | None = None) -> dict[
         duration = audio._seconds if audio is not None else None
         return {
             "task": "transcribe",
-            "language": None,  # LiteLLM drops the language Gemini detected
+            "language": data.get("language"),
             "duration": duration if duration is not None else _duration(data, response),
             "text": str(data.get("text") or "").strip(),
             "segments": group_segments(words),

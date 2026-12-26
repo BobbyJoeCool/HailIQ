@@ -183,17 +183,13 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
     )
     if job.audio is None:
         return chosen
-    # Refuse here, before any upload, when no model can label speakers on a file this long.
-    fits = [e for e in chosen if not transcribe.too_long_for_speakers(e, job.audio)]
+    # Settle here, before any upload, which providers can honor this file's options. In a
+    # thread, because reading a large file's length would hold up every other request.
+    refusals = [await asyncio.to_thread(transcribe.refusal, e, job.audio) for e in chosen]
+    fits = [e for e, why in zip(chosen, refusals, strict=True) if why is None]
     if not fits:
-        minutes = max(transcribe.SPEAKER_LIMITS[e.provider] for e in chosen) / 60
-        raise GatewayError(
-            400,
-            f"'{job.alias}' can only label speakers on recordings up to {minutes:.0f} minutes. "
-            "Split the file, use another transcription alias, or leave out diarize.",
-            "invalid_request_error",
-            "audio_too_long_for_speakers",
-        )
+        code, message = refusals[0]
+        raise GatewayError(400, message, "invalid_request_error", code)
     return fits
 
 

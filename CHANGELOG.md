@@ -54,7 +54,8 @@
   word timestamps, segments grouped from the words, and speaker labels with `diarize=true`
   (tag it `capabilities: [diarization]`). Gemini labels speakers only on files up to 15 minutes,
   so a longer one with `diarize=true` gets a 400 `audio_too_long_for_speakers` before anything
-  is sent. Longer files work without `diarize`.
+  is sent (a file whose length can't be read gets `audio_unreadable`). Longer files work without
+  `diarize`. Gemini has no `prompt` or `temperature`, so requests that set them get a 400.
 - New dependencies: `python-multipart`, for the upload, and `tinytag` (MIT), for audio length.
 
 ### Changed

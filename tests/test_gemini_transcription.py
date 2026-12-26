@@ -8,11 +8,12 @@ import httpx
 import litellm
 import pytest
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from openai.types.audio import TranscriptionVerbose
 
 from hailiq import providers, transcribe
 from hailiq.catalog import CatalogError, ModelEntry, parse_catalog
 
-from .conftest import _REAL_ATRANSCRIPTION, GOOD_KEY, auth
+from .conftest import _REAL_ATRANSCRIPTION, GOOD_KEY, auth, verify_catalog
 from .test_elevenlabs import wav
 
 URL = "/v1/audio/transcriptions"
@@ -39,6 +40,7 @@ def word(text: str, start: str, end: str, speaker: str | None = None) -> dict:
         The annotation.
     """
     out = {"type": "word_info", "text": text, "start_offset": start, "end_offset": end}
+    out["language_code"] = "en"
     return out | ({"speaker": speaker} if speaker else {})
 
 
@@ -128,6 +130,7 @@ def test_request_has_word_timestamps_and_no_speakers_unless_asked(gemini):
     assert config["language_codes"] == ["en-US"]
     assert data["words"][0] == {"word": "Hello", "start": 0.1, "end": 0.4}
     assert "speaker" not in data["segments"][0]
+    assert data["language"] == "en"
     assert data["duration"] == 3.0  # the file's length, not the end of the last word
 
 
@@ -172,6 +175,7 @@ def test_silence_and_unreadable_length_still_answer(gemini):
     """
     gemini["response"] = httpx.Response(200, json={"status": "completed", "steps": []})
     data = run(transcribe.Audio("a.wav", b"not really audio"))
+    assert data["language"] == "unknown"  # a string, as the OpenAI SDK requires
     assert (data["text"], data["words"], data["segments"], data["duration"]) == ("", [], [], None)
 
 
@@ -196,25 +200,24 @@ def test_errors_are_classified(gemini, status, outcome, retryable):
 
 
 @pytest.fixture
-def gemini_alias(client):
-    """Add a Gemini transcription alias to the test gateway.
+def gemini_alias(client, settings):
+    """Add an approved Gemini transcription alias to the test gateway.
 
     Args:
         client: In-process HTTP client for the fixture gateway.
+        settings: Isolated settings whose key store holds the billing approvals.
 
     Returns:
         The same client.
     """
     gateway = client.app.state.gateway
-    catalog = gateway.catalog
-    # No credential profile check here: billing approval has its own tests.
-    entry = replace(
-        GEMINI,
-        credential=next(name for name, p in catalog.credentials.items() if p.provider == "gemini"),
-    )
+    [profile] = [n for n, p in gateway.catalog.credentials.items() if p.provider == "gemini"]
+    entry = replace(GEMINI, credential=profile)
     gateway.catalog = replace(
-        catalog, transcription={**catalog.transcription, "gemini-transcribe": (entry,)}
+        gateway.catalog,
+        transcription={**gateway.catalog.transcription, "gemini-transcribe": (entry,)},
     )
+    verify_catalog(settings, gateway.catalog)
     return client
 
 
@@ -237,6 +240,32 @@ def post(client, seconds: float, **data):
     )
 
 
+def test_upload_through_the_endpoint(gemini_alias, gemini, ledger):
+    """Answer a real multipart upload with labelled words and log only metadata.
+
+    Args:
+        gemini_alias: Client with a Gemini alias.
+        gemini: Fake Gemini server.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
+    response = post(
+        gemini_alias,
+        5,
+        diarize="true",
+        response_format="verbose_json",
+        **{"timestamp_granularities[]": ["word", "segment"]},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # The OpenAI SDK's strict shape. Segments are left out: HailIQ's shared format has never had
+    # Whisper's per-segment statistics, whichever provider answered.
+    TranscriptionVerbose.model_validate({k: v for k, v in body.items() if k != "segments"})
+    assert (body["model"], body["language"], body["duration"]) == (GEMINI.model, "en", 5.0)
+    assert body["words"][2]["speaker"] == "speaker_1"
+    assert [s["text"] for s in body["segments"]] == ["Hello there.", "General Kenobi."]
+    assert len(gemini["requests"]) == 1
+
+
 def test_speakers_on_a_long_file_are_refused_before_upload(gemini_alias, transcriber):
     """Return a clear 400 for speaker labels on a recording over 15 minutes.
 
@@ -250,17 +279,40 @@ def test_speakers_on_a_long_file_are_refused_before_upload(gemini_alias, transcr
     assert transcriber.calls == []
 
 
-def test_num_speakers_and_prompt_are_refused(gemini_alias, transcriber):
+def test_speakers_need_a_readable_length(gemini_alias, transcriber):
+    """Refuse labels when the 15-minute limit can't be checked, but accept the file without them.
+
+    Args:
+        gemini_alias: Client with a Gemini alias.
+        transcriber: Spy standing in for transcription providers.
+    """
+    form = {"model": "gemini-transcribe", "privacy": "open"}
+    files = {"file": ("a.webm", b"not a length HailIQ can read", "audio/webm")}
+    refused = gemini_alias.post(
+        URL, headers=auth(GOOD_KEY), data=form | {"diarize": "true"}, files=files
+    )
+    assert refused.status_code == 400
+    assert refused.json()["error"]["code"] == "audio_unreadable"
+    assert transcriber.calls == []
+    assert gemini_alias.post(URL, headers=auth(GOOD_KEY), data=form, files=files).is_success
+
+
+def test_unsupported_options_are_refused(gemini_alias, transcriber):
     """Refuse options Gemini can't honor rather than ignore them.
 
     Args:
         gemini_alias: Client with a Gemini alias.
         transcriber: Spy standing in for transcription providers.
     """
-    for extra in ({"diarize": "true", "num_speakers": "2"}, {"prompt": "names"}):
+    for extra in (
+        {"diarize": "true", "num_speakers": "2"},
+        {"prompt": "names"},
+        {"temperature": "0.8"},
+    ):
         response = post(gemini_alias, 5, **extra)
         assert response.json()["error"]["code"] == "audio_options_unavailable"
     assert transcriber.calls == []
+    assert post(gemini_alias, 5, temperature="0").is_success  # 0 asks for nothing special
 
 
 def test_no_train_never_reaches_gemini(gemini_alias, transcriber):
@@ -278,15 +330,11 @@ def test_no_train_never_reaches_gemini(gemini_alias, transcriber):
 def test_length_limit_only_applies_to_speaker_labels():
     """Accept long files without labels, and labels up to the limit."""
     long, short = wav(901, rate=100), wav(900, rate=100)
-    assert not transcribe.too_long_for_speakers(GEMINI, transcribe.Audio("a.wav", long))
-    assert not transcribe.too_long_for_speakers(
-        GEMINI, transcribe.Audio("a.wav", short, diarize=True)
-    )
-    assert transcribe.too_long_for_speakers(GEMINI, transcribe.Audio("a.wav", long, diarize=True))
     eleven = replace(GEMINI, model="elevenlabs/scribe_v3")
-    assert not transcribe.too_long_for_speakers(
-        eleven, transcribe.Audio("a.wav", long, diarize=True)
-    )
+    assert transcribe.refusal(GEMINI, transcribe.Audio("a.wav", long)) is None
+    assert transcribe.refusal(GEMINI, transcribe.Audio("a.wav", short, diarize=True)) is None
+    assert transcribe.refusal(GEMINI, transcribe.Audio("a.wav", long, diarize=True)) is not None
+    assert transcribe.refusal(eleven, transcribe.Audio("a.wav", long, diarize=True)) is None
 
 
 def test_catalog_accepts_only_what_gemini_supports():
