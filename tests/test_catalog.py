@@ -26,6 +26,16 @@ def test_example_catalog_is_valid():
     assert {"fast", "smart", "cheap", "agent"} <= set(catalog.aliases)
     assert {"whisper", "scribe"} <= set(catalog.transcription)
     assert all(e.tools for e in catalog.aliases["agent"])
+    policies = {e.provider: e.data for e in catalog.models()}
+    assert policies == {
+        "groq": "no-train",
+        "openai": "no-train",
+        "gemini": "may-train",
+        "elevenlabs": "may-train",
+    }
+    # An app that asks for no-train needs a free model for tools and for audio.
+    for entries in (catalog.aliases["agent"], catalog.transcription["whisper"]):
+        assert any(e.tier == "free" and e.data == "no-train" for e in entries)
     # Free routes without a credential profile are never called, so each one must name it.
     assert all(e.credential for e in catalog.models())
 

@@ -20,9 +20,12 @@ cd "$(dirname "$0")/.."
 check='
 import sys
 from pathlib import Path
-from hailiq.catalog import load_catalog
 try:
-    catalog = load_catalog(Path(sys.argv[1]))
+    from hailiq.catalog import read_catalog
+except ImportError:
+    sys.exit("This HailIQ is too old to confirm a push. Upgrade it first.")
+try:
+    catalog, _ = read_catalog(Path(sys.argv[1]))
 except Exception as exc:
     sys.exit(f"Not a valid catalog: {exc}")
 print(f"{len(catalog.all_aliases())} aliases, {len(catalog.models())} models")
@@ -45,28 +48,44 @@ new=config/$2
 trap 'rm -f "$new"' EXIT
 # The container runs as another user, so the file must be readable by everyone.
 chmod 644 "$new"
-# In a container of its own, so this works when HailIQ is down too.
-docker compose run --rm --no-deps -T hailiq python -c "$3" "/app/$new" < /dev/null
 
-# One push at a time from here: keep the old file, swap, reload, confirm.
+# One push at a time from here: check, keep the old file, swap, reload, confirm.
 exec 9> config/models.yaml.lock
 flock -w 60 9 || { echo "Another push is still running." >&2; exit 1; }
-digest=$(sha256sum "$new" | cut -c1-16)
-start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# If Docker can't answer, the script stops here with the old catalog live.
+running=$(docker compose ps -q --status running hailiq < /dev/null)
+if [ -n "$running" ]; then
+  # In the running container: a newer image may be built but not started yet.
+  docker compose exec -T hailiq python -c "$3" "/app/$new" < /dev/null
+else
+  docker compose run --rm --no-deps -T hailiq python -c "$3" "/app/$new" < /dev/null
+fi
 
-# Prints how many times since the start HailIQ has said it loaded this catalog.
+# Prints how many times HailIQ has said it loaded a catalog. $1: its digest, $2: since when.
 loads() {
   local log
-  log=$(docker compose logs --no-color --since "$start" hailiq < /dev/null 2>&1) || return 1
-  grep -cF "models.yaml $digest" <<< "$log" || true  # grep fails when the count is 0
+  log=$(docker compose logs --no-color --since "$2" hailiq < /dev/null 2>&1) || return 1
+  grep -cF "models.yaml $1" <<< "$log" || true  # grep fails when the count is 0
 }
+digest_of() { sha256sum "$1" | cut -c1-16; }
 
-# Ask Docker before the swap, so if it can't answer, the script stops with the old catalog live.
-running=$(docker compose ps -q --status running hailiq < /dev/null)
+digest=$(digest_of "$new")
+start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 # The start time is cut to a whole second, so an earlier push of this same file can show up too.
 before=0
-[ -z "$running" ] || before=$(loads)
-[ ! -f config/models.yaml ] || cp -p config/models.yaml config/models.yaml.previous
+[ -z "$running" ] || before=$(loads "$digest" "$start")
+
+# This file is here while the live catalog hasn't been confirmed, and holds when it was pushed.
+# Such a catalog replaces the rollback copy only if HailIQ has loaded it since.
+pending=config/models.yaml.unconfirmed
+if [ -f config/models.yaml ]; then
+  keep=yes
+  if [ -f "$pending" ]; then
+    [ "$(loads "$(digest_of config/models.yaml)" "$(cat "$pending")")" -gt 0 ] || keep=
+  fi
+  [ -z "$keep" ] || cp -p config/models.yaml config/models.yaml.previous
+fi
+echo "$start" > "$pending"
 mv -f "$new" config/models.yaml
 if [ -z "$running" ]; then
   echo "The new catalog is in place. HailIQ isn't running: start it with docker compose up -d."
@@ -76,14 +95,15 @@ docker compose kill -s HUP hailiq < /dev/null
 # A reload also reads the app registry and keys, and can fail on those. HailIQ logs which
 # models.yaml it loaded, so wait for a new line that names this one.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  now=$(loads) || now=0
+  now=$(loads "$digest" "$start") || now=0
   if [ "$now" -gt "$before" ]; then
+    rm -f "$pending"
     echo "HailIQ loaded the new catalog."
     exit 0
   fi
   sleep 1
 done
 echo "The new catalog is in place, but HailIQ did not confirm loading it." >&2
-echo "Check: docker compose logs hailiq. The one before is config/models.yaml.previous." >&2
+echo "Check: docker compose logs hailiq. To go back: config/models.yaml.previous." >&2
 exit 1
 REMOTE

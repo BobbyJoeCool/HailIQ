@@ -1,5 +1,6 @@
 """deploy/push-models.sh against a fake server: a local folder and a stub docker."""
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -16,15 +17,19 @@ STUBS = {
     "scp": '#!/bin/bash\ncp "$2" "$SERVER/${3#*:}"\n',
     "ssh": '#!/bin/bash\n[ "$1" = testhost ] || exit 9\nshift\ncd "$SERVER" && exec bash -c "$*"\n',
     "flock": "#!/bin/bash\nexit 0\n",  # not on macOS
+    "sleep": "#!/bin/bash\nexit 0\n",  # the script waits up to 10 s for a reload
     # run refuses a file others can't read, like the container's own user would.
-    # $4 on is the command inside the container, where the config folder is /app/config.
+    # exec is for a running HailIQ, run for a stopped one. The last two arguments are the check
+    # and the file, and the config folder is /app/config in the container.
     "docker": """#!/bin/bash
 echo "$2" >> "$SERVER/docker-calls"
 case $2 in
-  run)
-    file=${10/#\\/app/$SERVER/hailiq}
+  run|exec)
+    [ "$2" = "$([ -n "$RUNNING" ] && echo exec || echo run)" ] || exit 8
+    file=${@: -1}
+    file=${file/#\\/app/$SERVER/hailiq}
     [ -n "$(find "$file" -perm -004)" ] || { echo "Permission denied" >&2; exit 1; }
-    exec "$PYTHON" -c "$9" "$file" ;;
+    exec "$PYTHON" -c "${@: -2:1}" "$file" ;;
   ps) [ -z "$PS_FAILS" ] || { echo "no Docker" >&2; exit 1; }; echo "$RUNNING" ;;
   kill)
     [ -z "$RELOADS" ] || echo "Config reloaded: 3 aliases, 1 apps, models.yaml $(
@@ -166,3 +171,25 @@ def test_push_ignores_the_confirmation_of_an_earlier_push(push):
     assert push(EXAMPLE).returncode == 0  # the fake log keeps this one's confirmation
     done = push(EXAMPLE, reloads=False)
     assert done.returncode == 1 and "did not confirm" in done.stderr
+
+
+def test_retry_keeps_the_last_catalog_that_worked(push, tmp_path):
+    """Keep the rollback copy until HailIQ has loaded what would replace it.
+
+    Args:
+        push: Runs the script against the fake server.
+        tmp_path: Temporary test directory.
+    """
+    previous = push.config / "models.yaml.previous"
+    assert push(EXAMPLE, reloads=False).returncode == 1
+    assert push(EXAMPLE, reloads=False).returncode == 1
+    assert previous.read_text() == "old"
+    # HailIQ is restarted and loads it after all, so now it is the one to go back to.
+    digest = hashlib.sha256(EXAMPLE.read_bytes()).hexdigest()[:16]
+    with (tmp_path / "server" / "log").open("a") as log:
+        log.write(f"Config loaded: models.yaml {digest}\n")
+    newer = tmp_path / "newer.yaml"
+    newer.write_text(EXAMPLE.read_text() + "# newer\n")
+    assert push(newer).returncode == 0
+    assert previous.read_text() == EXAMPLE.read_text()
+    assert not (push.config / "models.yaml.unconfirmed").exists()

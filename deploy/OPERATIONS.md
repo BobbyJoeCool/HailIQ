@@ -77,18 +77,23 @@ the registry atomically.
 
 `config/models.yaml` isn't in git. Edit it on your own machine and run `deploy/push-models.sh`,
 which checks it, copies it to Voyager over SSH, keeps the replaced one as
-`config/models.yaml.previous` and reloads HailIQ. A new install starts from
+`config/models.yaml.previous` and reloads HailIQ. If HailIQ never confirmed the one being
+replaced, `.previous` stays as it was, so it is always one that worked. A new install starts from
 `config/models.example.yaml`.
 
 **Upgrading a checkout from when it was in git.** The pull that stops tracking the file also
 deletes it, so save it first and put it back before anything reloads or restarts:
 
 ```bash
-cd ~/hailiq
-cp -p config/models.yaml ~/models.yaml.keep
-git pull --ff-only && cp -p ~/models.yaml.keep config/models.yaml
-docker compose up -d --build
+cd ~/hailiq &&
+  cp -p config/models.yaml ~/models.yaml.keep &&
+  git pull --ff-only &&
+  cp -p ~/models.yaml.keep config/models.yaml &&
+  docker compose up -d --build
 ```
+
+Each step runs only if the one before it worked. If it stops, fix the cause and make sure
+`config/models.yaml` is back (the copy is `~/models.yaml.keep`) before you go on.
 
 HailIQ keeps running on the catalog it has loaded in the meantime. Do the same on any other
 checkout that has your catalog.
