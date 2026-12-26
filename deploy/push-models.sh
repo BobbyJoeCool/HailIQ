@@ -53,18 +53,31 @@ exec 9> config/models.yaml.lock
 flock -w 60 9 || { echo "Another push is still running." >&2; exit 1; }
 digest=$(sha256sum "$new" | cut -c1-16)
 start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+# Prints how many times since the start HailIQ has said it loaded this catalog.
+loads() {
+  local log
+  log=$(docker compose logs --no-color --since "$start" hailiq < /dev/null 2>&1) || return 1
+  grep -cF "models.yaml $digest" <<< "$log" || true  # grep fails when the count is 0
+}
+
+# Ask Docker before the swap, so if it can't answer, the script stops with the old catalog live.
+running=$(docker compose ps -q --status running hailiq < /dev/null)
+# The start time is cut to a whole second, so an earlier push of this same file can show up too.
+before=0
+[ -z "$running" ] || before=$(loads)
 [ ! -f config/models.yaml ] || cp -p config/models.yaml config/models.yaml.previous
 mv -f "$new" config/models.yaml
-if [ -z "$(docker compose ps -q --status running hailiq < /dev/null)" ]; then
+if [ -z "$running" ]; then
   echo "The new catalog is in place. HailIQ isn't running: start it with docker compose up -d."
   exit 0
 fi
 docker compose kill -s HUP hailiq < /dev/null
 # A reload also reads the app registry and keys, and can fail on those. HailIQ logs which
-# models.yaml it loaded, so wait for this one by name.
+# models.yaml it loaded, so wait for a new line that names this one.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  log=$(docker compose logs --no-color --since "$start" hailiq < /dev/null 2>&1)
-  if [[ $log == *"models.yaml $digest"* ]]; then
+  now=$(loads) || now=0
+  if [ "$now" -gt "$before" ]; then
     echo "HailIQ loaded the new catalog."
     exit 0
   fi

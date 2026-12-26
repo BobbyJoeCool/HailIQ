@@ -7,7 +7,6 @@ the same active gateway state.
 
 import asyncio
 import contextlib
-import hashlib
 import logging
 import math
 import os
@@ -28,7 +27,7 @@ from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
 from .auth import require_admin, require_app
 from .balances import balances_report
 from .billing import verification_issues
-from .catalog import Catalog, load_catalog, secret_provider
+from .catalog import Catalog, load_catalog, read_catalog, secret_provider
 from .config import Settings, get_settings
 from .cooldown import Cooldowns
 from .db import Ledger, parse_since
@@ -81,10 +80,7 @@ def create_app(
             Whether the new configuration was installed successfully.
         """
         try:
-            # Taken before loading: if the file changes in between, the log names the older one,
-            # so deploy/push-models.sh can never mistake it for the catalog it sent.
-            digest = hashlib.sha256(settings.models_file.read_bytes()).hexdigest()[:16]
-            new_catalog = load_catalog(settings.models_file)
+            new_catalog, digest = read_catalog(settings.models_file)
             new_registry = AppRegistry.from_file(settings.apps_file, reload=True)
             old_keys = keystore.identities()
             keystore.reload()  # last: it commits as it succeeds

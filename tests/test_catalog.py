@@ -1,12 +1,13 @@
 """Model catalog parsing, validation and live reload tests."""
 
+import hashlib
 import os
 from pathlib import Path
 
 import pytest
 import yaml
 
-from hailiq.catalog import CatalogError, load_catalog, parse_catalog
+from hailiq.catalog import CatalogError, load_catalog, parse_catalog, read_catalog
 
 CONFIG = Path(__file__).parent.parent / "config"
 EXAMPLE_MODELS = CONFIG / "models.example.yaml"
@@ -21,10 +22,40 @@ needs_private_models = pytest.mark.skipif(
 def test_example_catalog_is_valid():
     """Keep the example usable as a starting catalog."""
     catalog = load_catalog(EXAMPLE_MODELS)
-    # The aliases the README's examples use
-    assert {"fast", "smart"} <= set(catalog.aliases) and "whisper" in catalog.transcription
+    # The aliases the README tells apps to use
+    assert {"fast", "smart", "cheap", "agent"} <= set(catalog.aliases)
+    assert {"whisper", "scribe"} <= set(catalog.transcription)
+    assert all(e.tools for e in catalog.aliases["agent"])
     # Free routes without a credential profile are never called, so each one must name it.
     assert all(e.credential for e in catalog.models())
+
+
+def test_digest_describes_the_catalog_that_was_read(tmp_path, monkeypatch):
+    """Identify the parsed contents, even when the file is replaced while it is loading.
+
+    Args:
+        tmp_path: Temporary test directory.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+    path = tmp_path / "models.yaml"
+    path.write_bytes(EXAMPLE_MODELS.read_bytes())
+
+    def replace_then_parse(data):
+        """Replace the file on disk, then parse what was already read.
+
+        Args:
+            data: Decoded catalog.
+
+        Returns:
+            The parsed catalog.
+        """
+        path.write_text("replaced")
+        return parse_catalog(data)
+
+    monkeypatch.setattr("hailiq.catalog.parse_catalog", replace_then_parse)
+    catalog, digest = read_catalog(path)
+    assert "fast" in catalog.aliases
+    assert digest == hashlib.sha256(EXAMPLE_MODELS.read_bytes()).hexdigest()[:16]
 
 
 def test_missing_catalog_says_how_to_make_one(tmp_path):

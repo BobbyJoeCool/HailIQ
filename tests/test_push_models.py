@@ -25,7 +25,7 @@ case $2 in
     file=${10/#\\/app/$SERVER/hailiq}
     [ -n "$(find "$file" -perm -004)" ] || { echo "Permission denied" >&2; exit 1; }
     exec "$PYTHON" -c "$9" "$file" ;;
-  ps) echo "$RUNNING" ;;
+  ps) [ -z "$PS_FAILS" ] || { echo "no Docker" >&2; exit 1; }; echo "$RUNNING" ;;
   kill)
     [ -z "$RELOADS" ] || echo "Config reloaded: 3 aliases, 1 apps, models.yaml $(
       sha256sum "$SERVER/hailiq/config/models.yaml" | cut -c1-16)" >> "$SERVER/log" ;;
@@ -58,13 +58,14 @@ def push(tmp_path):
         "Config reloaded: 1 aliases, 1 apps, models.yaml 0123\n"
     )
 
-    def run(file: Path, reloads: bool = True, running: bool = True):
+    def run(file: Path, reloads: bool = True, running: bool = True, ps_fails: bool = False):
         """Run the script.
 
         Args:
             file: Catalog to send.
             reloads: Whether HailIQ loads its new config when told to.
             running: Whether HailIQ is up.
+            ps_fails: Whether Docker can't say if HailIQ is up.
 
         Returns:
             The finished process, with its output as text.
@@ -76,6 +77,7 @@ def push(tmp_path):
             "HAILIQ_HOST": "testhost",
             "RELOADS": "yes" if reloads else "",
             "RUNNING": "a-container-id" if running else "",
+            "PS_FAILS": "yes" if ps_fails else "",
         }
         script = REPO / "deploy" / "push-models.sh"
         return subprocess.run(  # noqa: S603 - our own script, on a test file
@@ -142,3 +144,25 @@ def test_push_installs_the_catalog_when_hailiq_is_down(push):
     done = push(EXAMPLE, running=False)
     assert done.returncode == 0 and "isn't running" in done.stdout
     assert (push.config / "models.yaml").read_text() == EXAMPLE.read_text()
+
+
+def test_push_stops_when_docker_cannot_say_if_hailiq_is_up(push):
+    """Never take a failed status check for a stopped HailIQ.
+
+    Args:
+        push: Runs the script against the fake server.
+    """
+    done = push(EXAMPLE, ps_fails=True)
+    assert done.returncode != 0 and "in place" not in done.stdout
+    assert (push.config / "models.yaml").read_text() == "old"
+
+
+def test_push_ignores_the_confirmation_of_an_earlier_push(push):
+    """Fail a repeat push whose own reload failed, though the log shows this catalog loading.
+
+    Args:
+        push: Runs the script against the fake server.
+    """
+    assert push(EXAMPLE).returncode == 0  # the fake log keeps this one's confirmation
+    done = push(EXAMPLE, reloads=False)
+    assert done.returncode == 1 and "did not confirm" in done.stderr
