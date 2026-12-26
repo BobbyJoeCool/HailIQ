@@ -7,7 +7,7 @@
 # Every job runs in a throwaway container (`run`), so it works even when HailIQ is stopped,
 # and can send its own alert if it fails.
 
-# Nightly backup of the request log to data/backups/ (keeps the newest 14).
+# Nightly backup of the request log and models.yaml to data/backups/ (keeps the newest 14).
 15 3 * * *   cd ~/hailiq && docker compose run --rm --no-deps -T hailiq hailiq-backup >> ~/hailiq-cron.log 2>&1
 
 # Hourly: alert if HailIQ is down, can't serve chat, or paid spend is at 80% of the cap.

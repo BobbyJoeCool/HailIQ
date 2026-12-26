@@ -1,0 +1,113 @@
+"""deploy/push-models.sh against a fake server: a local folder and a stub docker."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).parent.parent
+EXAMPLE = REPO / "config" / "models.example.yaml"
+
+# Stand-ins for the real commands. ssh runs its command in the fake home, as sshd would.
+STUBS = {
+    "uv": '#!/bin/bash\nshift 3\nexec "$PYTHON" "$@"\n',
+    "scp": '#!/bin/bash\ncp "$2" "$SERVER/${3#*:}"\n',
+    "ssh": '#!/bin/bash\n[ "$1" = testhost ] || exit 9\nshift\ncd "$SERVER" && exec bash -c "$*"\n',
+    # $4 on is the command inside the container, where the config folder is /app/config.
+    "docker": """#!/bin/bash
+echo "$2" >> "$SERVER/docker-calls"
+case $2 in
+  exec) exec "$PYTHON" -c "$7" "${8/#\\/app/$SERVER/hailiq}" ;;
+  logs) echo "$RELOAD_LOG" ;;
+esac
+""",
+}
+
+
+@pytest.fixture
+def push(tmp_path):
+    """Set up a fake server with an old catalog.
+
+    Args:
+        tmp_path: Temporary test directory.
+
+    Returns:
+        A function that runs the script on a file and returns the finished process.
+    """
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    for name, text in STUBS.items():
+        (commands / name).write_text(text)
+        (commands / name).chmod(0o755)
+    config = tmp_path / "server" / "hailiq" / "config"
+    config.mkdir(parents=True)
+    (config / "models.yaml").write_text("old")
+
+    def run(file: Path, log: str = "Config reloaded: 3 aliases, 1 apps"):
+        """Run the script.
+
+        Args:
+            file: Catalog to send.
+            log: What HailIQ writes to its log after the reload.
+
+        Returns:
+            The finished process, with its output as text.
+        """
+        env = os.environ | {
+            "PATH": f"{commands}:{os.environ['PATH']}",
+            "PYTHON": sys.executable,
+            "SERVER": str(tmp_path / "server"),
+            "HAILIQ_HOST": "testhost",
+            "RELOAD_LOG": log,
+        }
+        script = REPO / "deploy" / "push-models.sh"
+        return subprocess.run(  # noqa: S603 - our own script, on a test file
+            [script, file], env=env, capture_output=True, text=True, timeout=60
+        )
+
+    run.config = config
+    return run
+
+
+def test_push_swaps_the_catalog_and_keeps_the_old_one(push):
+    """Install a valid catalog, readable by the container, and reload.
+
+    Args:
+        push: Runs the script against the fake server.
+    """
+    done = push(EXAMPLE)
+    assert done.returncode == 0, done.stderr
+    assert "HailIQ loaded the new catalog" in done.stdout
+    new = push.config / "models.yaml"
+    assert new.read_text() == EXAMPLE.read_text()
+    assert new.stat().st_mode & 0o777 == 0o644
+    assert (push.config / "models.yaml.previous").read_text() == "old"
+    assert not (push.config / "models.yaml.new").exists()
+
+
+def test_push_refuses_a_bad_catalog(push, tmp_path):
+    """Leave the server alone when the file has a mistake.
+
+    Args:
+        push: Runs the script against the fake server.
+        tmp_path: Temporary test directory.
+    """
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("aliases: {}")
+    done = push(bad)
+    assert done.returncode != 0 and "no aliases defined" in done.stderr
+    assert (push.config / "models.yaml").read_text() == "old"
+    assert not (push.config.parent.parent / "docker-calls").exists()
+
+
+def test_push_reports_a_reload_that_failed(push):
+    """Fail loudly when HailIQ keeps its old config, and leave the old file to go back to.
+
+    Args:
+        push: Runs the script against the fake server.
+    """
+    done = push(EXAMPLE, log="Config reload failed; keeping the current config (RegistryError)")
+    assert done.returncode == 1 and "did not confirm" in done.stderr
+    assert (push.config / "models.yaml.previous").read_text() == "old"

@@ -44,7 +44,7 @@ checked the dashboard shows them as set. To change a key by hand instead of on t
 edit the file as uid 10001 and `docker compose kill -s HUP hailiq`; a malformed file is refused
 and the running keys are kept.
 
-**Not backed up.** `hailiq-backup` copies only the request log, so provider keys never leave
+**Not backed up.** `hailiq-backup` copies only the request log and `models.yaml`, so provider keys never leave
 Voyager. If the disk is lost, paste the keys again from each provider's console.
 
 **Locked out?** Five failed sign-ins from one address lock it out for 15 minutes (20 from
@@ -72,6 +72,30 @@ For a new install, create the directories and start Compose. The dashboard or
 An external deployment may set `HAILIQ_APPS_PATH` to its own path. The registry directory
 must allow creation of a lock and a same-directory temporary file so writes can replace
 the registry atomically.
+
+## Model catalog
+
+`config/models.yaml` isn't in git. Edit it on your own machine and run `deploy/push-models.sh`,
+which checks it, copies it to Voyager over SSH, keeps the replaced one as
+`config/models.yaml.previous` and reloads HailIQ. A new install starts from
+`config/models.example.yaml`.
+
+**Upgrading a checkout from when it was in git.** The pull that stops tracking the file also
+deletes it, so save it first and put it back before anything reloads or restarts:
+
+```bash
+cd ~/hailiq
+cp -p config/models.yaml ~/models.yaml.keep
+git pull --ff-only && cp -p ~/models.yaml.keep config/models.yaml
+docker compose up -d --build
+```
+
+HailIQ keeps running on the catalog it has loaded in the meantime. Do the same on any other
+checkout that has your catalog.
+
+**Backups.** `hailiq-backup` copies it to `data/backups/models-<date>.yaml` every night with the
+log, so whatever copies that folder off the machine takes it too. To go back to one, copy it to
+your own `config/models.yaml` and run `deploy/push-models.sh`.
 
 ## Verifying free credentials
 
@@ -124,8 +148,8 @@ hard spend limits on paid accounts where the provider supports them.
 - **Models need attention.** Read the report on the dashboard (`/admin/models`) or in
   `data/reports/`. For a gone model, try the
   suggested replacement, run `hailiq-check-models --alias <alias>` (and `--tools`), check the
-  provider's data terms, then edit `config/models.yaml` in git, pull on Voyager and
-  `docker compose kill -s HUP hailiq`.
+  provider's data terms, then edit `config/models.yaml` and run
+  `deploy/push-models.sh`.
 - **Backup failed.** Run `docker compose run --rm --no-deps hailiq hailiq-backup` by hand to
   see the error.
 - **Alert exit code 2 in the cron log.** ntfy refused or couldn't be reached: check

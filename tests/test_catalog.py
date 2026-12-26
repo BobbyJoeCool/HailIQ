@@ -7,12 +7,37 @@ import yaml
 
 from hailiq.catalog import CatalogError, load_catalog, parse_catalog
 
-REPO_MODELS = Path(__file__).parent.parent / "config" / "models.yaml"
+CONFIG = Path(__file__).parent.parent / "config"
+EXAMPLE_MODELS = CONFIG / "models.example.yaml"
+# The real catalog isn't in git. Where it exists (the owner's Mac), check it too.
+PRIVATE_MODELS = CONFIG / "models.yaml"
+needs_private_models = pytest.mark.skipif(
+    not PRIVATE_MODELS.exists(), reason="config/models.yaml is private and not here"
+)
 
 
-def test_repo_models_yaml_is_valid():
-    """Load the checked-in model catalog successfully."""
-    catalog = load_catalog(REPO_MODELS)
+def test_example_catalog_is_valid():
+    """Keep the example usable as a starting catalog."""
+    catalog = load_catalog(EXAMPLE_MODELS)
+    assert catalog.aliases and catalog.transcription
+    # Free routes without a credential profile are never called, so each one must name it.
+    assert all(e.credential for e in catalog.models())
+
+
+def test_missing_catalog_says_how_to_make_one(tmp_path):
+    """Point a new install at the example file.
+
+    Args:
+        tmp_path: Temporary test directory.
+    """
+    with pytest.raises(CatalogError, match="models.example.yaml"):
+        load_catalog(tmp_path / "models.yaml")
+
+
+@needs_private_models
+def test_private_models_yaml_is_valid():
+    """Load the private model catalog successfully."""
+    catalog = load_catalog(PRIVATE_MODELS)
     assert {"fast", "smart", "cheap"} <= set(catalog.aliases)
     for entries in catalog.aliases.values():
         for e in entries:
@@ -21,9 +46,10 @@ def test_repo_models_yaml_is_valid():
     assert all(e.data == "may-train" for e in catalog.models() if e.provider == "openrouter")
 
 
-def test_repo_agent_alias_is_usable_for_tool_calls():
+@needs_private_models
+def test_private_agent_alias_is_usable_for_tool_calls():
     """Check that the configured agent alias offers models tagged for tools."""
-    catalog = load_catalog(REPO_MODELS)
+    catalog = load_catalog(PRIVATE_MODELS)
     agent = catalog.aliases["agent"]
     assert all(e.tools for e in agent), "every agent model must be tagged tools: true"
     # lensiq is no-train: it needs a free no-train tool model before it reaches paid ones
@@ -226,9 +252,10 @@ def with_transcription(section):
     return {**BASE, "transcription": section}
 
 
-def test_repo_whisper_alias_is_free_no_train_transcription():
+@needs_private_models
+def test_private_whisper_alias_is_free_no_train_transcription():
     """Check the Whisper alias's endpoint, billing tier and no-train policy."""
-    catalog = load_catalog(REPO_MODELS)
+    catalog = load_catalog(PRIVATE_MODELS)
     whisper = catalog.transcription["whisper"]
     assert whisper and all(e.kind == "transcription" for e in whisper)
     # ScribeIQ's Free cloud sends no-train requests: Whisper must be reachable at that level

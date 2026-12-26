@@ -216,7 +216,10 @@ def load_catalog(path: Path) -> Catalog:
         yaml.YAMLError: The file is malformed YAML.
     """
     if not path.exists():
-        raise CatalogError(f"Model catalog not found: {path}")
+        raise CatalogError(
+            f"Model catalog not found: {path}. Copy config/models.example.yaml to "
+            "config/models.yaml and edit it."
+        )
     try:
         data = load_yaml(path.read_text()) or {}
     except CatalogError as exc:

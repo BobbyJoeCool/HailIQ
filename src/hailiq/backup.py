@@ -1,4 +1,7 @@
-"""`hailiq-backup`: copy the request log to data/backups/, check the copy, keep the newest 14.
+"""`hailiq-backup`: copy the request log and the model catalog to data/backups/.
+
+The log's copy is checked, and the newest 14 of each are kept. The catalog (config/models.yaml)
+is included because it isn't in git.
 
 Nightly on Voyager (safe while HailIQ is running):
     docker compose exec -T hailiq hailiq-backup
@@ -7,6 +10,7 @@ Restore (stop HailIQ first, so nothing writes during the restore):
     docker compose stop hailiq
     docker compose run --rm --no-deps hailiq hailiq-backup --restore data/backups/hailiq-<date>.db
     docker compose start hailiq
+This restores the log only. To restore the catalog, copy models-<date>.yaml back by hand.
 """
 
 import argparse
@@ -26,6 +30,7 @@ from .notify import notify
 
 KEEP = 14
 _NAME = re.compile(r"^hailiq-\d{4}-\d{2}-\d{2}\.db$")
+_MODELS_NAME = re.compile(r"^models-\d{4}-\d{2}-\d{2}\.yaml$")
 # Columns HailIQ writes. A restore must have at least these, or HailIQ would fail later.
 REQUIRED = {
     "requests": {
@@ -171,6 +176,43 @@ def backup(db_path: Path, backup_dir: Path, keep: int = KEEP, today: str | None 
     return final
 
 
+def backup_models(
+    models_path: Path, backup_dir: Path, keep: int = KEEP, today: str | None = None
+) -> Path:
+    """Copy the model catalog next to the log backups and prune older copies.
+
+    The file is copied as it is, without checking it: a catalog with a mistake in it is still
+    worth keeping.
+
+    Args:
+        models_path: The live models.yaml.
+        backup_dir: Directory for published copies.
+        keep: Maximum dated copies to keep.
+        today: Optional UTC date stamp for the filename.
+
+    Returns:
+        The published copy's path.
+
+    Raises:
+        BackupError: The catalog is missing.
+        OSError: A file cannot be read or written.
+    """
+    if not models_path.exists():
+        raise BackupError(f"No model catalog at {models_path}")
+    today = today or datetime.now(UTC).strftime("%Y-%m-%d")
+    final = backup_dir / f"models-{today}.yaml"
+    with _lock(backup_dir):
+        partial = _staging(backup_dir)
+        try:
+            partial.write_bytes(models_path.read_bytes())
+            partial.replace(final)
+        finally:
+            partial.unlink(missing_ok=True)
+        for old in sorted(p for p in backup_dir.iterdir() if _MODELS_NAME.match(p.name))[:-keep]:
+            old.unlink()
+    return final
+
+
 def restore(backup_path: Path, db_path: Path, backup_dir: Path | None = None) -> Path | None:
     """Restore a checked backup and pause paid work for the current UTC month.
 
@@ -241,6 +283,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             path = backup(db_path, settings.data_dir / "backups", args.keep)
+            print(f"Backed up to {path} ({path.stat().st_size} bytes).")
+            # After the log, so a missing catalog can't cost a night's log backup.
+            path = backup_models(settings.models_file, settings.data_dir / "backups", args.keep)
             print(f"Backed up to {path} ({path.stat().st_size} bytes).")
     except (BackupError, sqlite3.Error, OSError) as exc:
         if args.restore:
