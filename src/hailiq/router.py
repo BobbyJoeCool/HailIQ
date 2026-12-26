@@ -172,7 +172,7 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
             message = f"Unknown model '{job.alias}'. Use one of: {names}."
         raise GatewayError(400, message, "invalid_request_error", "model_not_found")
 
-    return policy_candidates(
+    chosen = policy_candidates(
         job.app,
         job.alias,
         job.mode,
@@ -181,6 +181,20 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
         tools=bool(job.params.get("tools")),
         capabilities=job.audio.required_capabilities() if job.audio else frozenset(),
     )
+    if job.audio is None:
+        return chosen
+    # Refuse here, before any upload, when no model can label speakers on a file this long.
+    fits = [e for e in chosen if not transcribe.too_long_for_speakers(e, job.audio)]
+    if not fits:
+        minutes = max(transcribe.SPEAKER_LIMITS[e.provider] for e in chosen) / 60
+        raise GatewayError(
+            400,
+            f"'{job.alias}' can only label speakers on recordings up to {minutes:.0f} minutes. "
+            "Split the file, use another transcription alias, or leave out diarize.",
+            "invalid_request_error",
+            "audio_too_long_for_speakers",
+        )
+    return fits
 
 
 def policy_candidates(

@@ -20,6 +20,7 @@ KINDS = ("chat", "transcription")
 CREDIT_PROVIDERS = ("elevenlabs",)
 AUDIO_CAPABILITIES = {
     "elevenlabs": frozenset({"diarization", "num_speakers"}),
+    "gemini": frozenset({"diarization"}),
 }
 WHISPER_CAPABILITIES = frozenset({"prompt"})
 PROFILE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")

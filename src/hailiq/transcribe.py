@@ -3,10 +3,12 @@
 Apps get the same JSON whichever model answered: `text`, `language`, `duration`, `segments`
 (`id`, `start`, `end`, `text`) and `words` (`word`, `start`, `end`), plus `model`, the
 models.yaml entry that answered. When the app asks for speakers (`diarize`) and the provider
-labels them (ElevenLabs), words and segments also carry `speaker` (`speaker_0`, ...).
+labels them (ElevenLabs, Gemini), words and segments also carry `speaker` (`speaker_0`, ...).
 Audio and transcript text are never logged or stored.
 """
 
+import asyncio
+import contextlib
 import io
 import math
 from dataclasses import dataclass, field
@@ -14,6 +16,7 @@ from typing import Any, BinaryIO
 
 import litellm
 from fastapi.responses import JSONResponse, PlainTextResponse
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from tinytag import TinyTag, TinyTagException
 
 from .catalog import ModelEntry
@@ -21,7 +24,28 @@ from .catalog import ModelEntry
 RESPONSE_FORMATS = ("json", "verbose_json", "text")
 GRANULARITIES = ("segment", "word")
 OPTIONS = ("language", "prompt", "temperature")  # passed to the provider when the app sets them
-SPEAKER_PROVIDERS = ("elevenlabs",)  # providers that label speakers
+SPEAKER_PROVIDERS = ("elevenlabs", "gemini")  # providers that label speakers
+# Longest recording, in seconds, a provider can label speakers on (none listed: no known limit).
+# Gemini: https://ai.google.dev/gemini-api/docs/transcribe#limitations (checked Dec 26, 2026).
+SPEAKER_LIMITS = {"gemini": 15 * 60.0}
+# File extension -> the type name Gemini documents. LiteLLM's own guess is wrong for some of
+# these (it calls .m4a "audio/x-m4a" and .webm "video/webm").
+GEMINI_AUDIO_TYPES = {
+    "aac": "audio/aac",
+    "aif": "audio/aiff",
+    "aiff": "audio/aiff",
+    "flac": "audio/flac",
+    "m4a": "audio/m4a",
+    "mp3": "audio/mp3",
+    "mp4": "audio/m4a",
+    "mpeg": "audio/mpeg",
+    "mpga": "audio/mpeg",
+    "oga": "audio/ogg",
+    "ogg": "audio/ogg",
+    "opus": "audio/opus",
+    "wav": "audio/wav",
+    "webm": "audio/webm",
+}
 MAX_SPEAKERS = 32  # ElevenLabs' limit for num_speakers
 PAUSE = 1.0  # seconds of silence between words that start a new segment (grouped providers)
 MAX_SEGMENT = 30.0  # seconds after which a grouped segment ends at the next sentence end
@@ -92,6 +116,114 @@ class Audio:
         return self._seconds
 
 
+def too_long_for_speakers(entry: ModelEntry, audio: Audio) -> bool:
+    """Tell whether the app wants speaker labels on a file longer than the provider can label.
+
+    Args:
+        entry: Candidate model.
+        audio: Upload and requested speech options.
+
+    Returns:
+        True when the provider would refuse. False when the length can't be read: the provider
+        then decides.
+    """
+    limit = SPEAKER_LIMITS.get(entry.provider)
+    if not audio.diarize or limit is None:
+        return False
+    try:
+        return audio.seconds() > limit
+    except (UnreadableAudio, OSError):
+        return False
+
+
+class GeminiClient(AsyncHTTPHandler):
+    """Correct LiteLLM's Gemini transcription request just before it is sent.
+
+    LiteLLM asks for speaker labels whenever it asks for word timestamps, and has no option to
+    turn them off. Gemini refuses labels on recordings over 15 minutes, so without this a long
+    file could not be transcribed with timestamps at all.
+    """
+
+    def __init__(self, diarize: bool, mime_type: str | None, timeout_s: float):
+        """Create a client for one transcription call.
+
+        Args:
+            diarize: Whether the app asked for speaker labels.
+            mime_type: Audio type to declare, or None to keep LiteLLM's guess.
+            timeout_s: Seconds allowed for the call.
+        """
+        super().__init__(timeout=timeout_s)
+        self.diarize = diarize
+        self.mime_type = mime_type
+
+    def fix(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Build the corrected request body.
+
+        Args:
+            body: LiteLLM's request. It is not changed: parts of it are constants that LiteLLM
+                shares between requests.
+
+        Returns:
+            A copy with the audio type set, and without speaker labels unless asked for.
+        """
+        body = dict(body)
+        if self.mime_type:
+            body["input"] = [{**part, "mime_type": self.mime_type} for part in body["input"]]
+        if not self.diarize:
+            generation = dict(body["generation_config"])
+            config = dict(generation["transcription_config"])
+            config["mode"] = {k: v for k, v in config["mode"].items() if k != "diarization_mode"}
+            generation["transcription_config"] = config
+            body["generation_config"] = generation
+        return body
+
+    async def post(self, url: str, *args: Any, **kwargs: Any) -> Any:
+        """Send LiteLLM's request to Gemini after correcting its body.
+
+        Args:
+            url: Gemini endpoint.
+            *args: Positional arguments for the LiteLLM client.
+            **kwargs: Keyword arguments for the LiteLLM client; `json` is the request body.
+
+        Returns:
+            The HTTP response.
+        """
+        if isinstance(kwargs.get("json"), dict):
+            kwargs["json"] = self.fix(kwargs["json"])
+        return await super().post(url, *args, **kwargs)
+
+
+async def _call_gemini(kwargs: dict[str, Any], audio: Audio, timeout_s: float) -> Any:
+    """Transcribe with Gemini, always with word timestamps.
+
+    Args:
+        kwargs: Arguments every provider takes (model, file, key, timeout).
+        audio: Upload and requested speech options.
+        timeout_s: Time remaining to finish this attempt.
+
+    Returns:
+        LiteLLM's transcription response.
+    """
+    # Gemini doesn't report the length, so read it from the file's headers for the log and the
+    # reply. In a thread, because a large file takes a moment. Optional: clean() has a fallback.
+    with contextlib.suppress(UnreadableAudio, OSError):
+        await asyncio.to_thread(audio.seconds)
+    extension = audio.filename.rpartition(".")[2].lower()
+    client = GeminiClient(audio.diarize, GEMINI_AUDIO_TYPES.get(extension), timeout_s)
+    # Gemini has no temperature setting for transcription; `prompt` is refused before this.
+    if audio.options.get("language") is not None:
+        kwargs["language"] = audio.options["language"]
+    try:
+        return await litellm.atranscription(
+            **kwargs,
+            response_format="verbose_json",
+            timestamp_granularities=["word"],
+            client=client,
+        )
+    finally:
+        await client.close()
+
+
 async def call(entry: ModelEntry, audio: Audio, api_key: str, timeout_s: float) -> Any:
     """Send an audio attempt with the options supported by its provider adapter.
 
@@ -116,6 +248,8 @@ async def call(entry: ModelEntry, audio: Audio, api_key: str, timeout_s: float) 
         "timeout": timeout_s,
         "max_retries": 0,
     }
+    if entry.provider == "gemini":
+        return await _call_gemini(kwargs, audio, timeout_s)
     if entry.provider == "elevenlabs":
         # Word timestamps always come back. Booleans go as "true"/"false": LiteLLM writes
         # each extra field into the form with str(). ElevenLabs takes no prompt.
@@ -274,6 +408,31 @@ def speaker_words(raw: list[dict[str, Any]], diarize: bool) -> list[dict[str, An
     return out
 
 
+def gemini_words(raw: Any, diarize: bool) -> list[dict[str, Any]]:
+    """Convert Gemini's words to HailIQ's timed word records.
+
+    Args:
+        raw: LiteLLM's word list, where `speaker` is Gemini's own label such as `spk:0`.
+        diarize: Whether to include speaker labels.
+
+    Returns:
+        Normalized timed words, with speakers named `speaker_0`, `speaker_1`, ... in the order
+        they first speak, so labels look the same whichever provider answered.
+    """
+    names: dict[str, str] = {}
+    out = []
+    for item in raw if isinstance(raw, list) else []:
+        # One at a time, so each word stays paired with its speaker when a bad one is dropped.
+        for word in _words([item]):
+            if diarize:
+                label = _as_dict(item).get("speaker")
+                word["speaker"] = (
+                    names.setdefault(str(label), f"speaker_{len(names)}") if label else "unknown"
+                )
+            out.append(word)
+    return out
+
+
 def group_segments(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Group words by speaker changes, silence gaps and sentence boundaries.
 
@@ -337,6 +496,18 @@ def clean(response: Any, entry: ModelEntry, audio: Audio | None = None) -> dict[
             "task": "transcribe",
             "language": language if isinstance(language, str) else data.get("language"),
             "duration": duration,
+            "text": str(data.get("text") or "").strip(),
+            "segments": group_segments(words),
+            "words": words,
+            "model": entry.model,
+        }
+    if entry.provider == "gemini":
+        words = gemini_words(data.get("words"), bool(audio and audio.diarize))
+        duration = audio._seconds if audio is not None else None
+        return {
+            "task": "transcribe",
+            "language": None,  # LiteLLM drops the language Gemini detected
+            "duration": duration if duration is not None else _duration(data, response),
             "text": str(data.get("text") or "").strip(),
             "segments": group_segments(words),
             "words": words,
