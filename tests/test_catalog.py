@@ -1,5 +1,6 @@
 """Model catalog parsing, validation and live reload tests."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -9,10 +10,11 @@ from hailiq.catalog import CatalogError, load_catalog, parse_catalog
 
 CONFIG = Path(__file__).parent.parent / "config"
 EXAMPLE_MODELS = CONFIG / "models.example.yaml"
-# The real catalog isn't in git. Where it exists (the owner's Mac), check it too.
-PRIVATE_MODELS = CONFIG / "models.yaml"
+# The real catalog isn't in git, and these checks are about its aliases, so they only run when
+# asked: HAILIQ_TEST_MODELS=config/models.yaml uv run pytest tests/test_catalog.py
+PRIVATE_MODELS = Path(os.environ.get("HAILIQ_TEST_MODELS", ""))
 needs_private_models = pytest.mark.skipif(
-    not PRIVATE_MODELS.exists(), reason="config/models.yaml is private and not here"
+    "HAILIQ_TEST_MODELS" not in os.environ, reason="set HAILIQ_TEST_MODELS to check a real catalog"
 )
 
 

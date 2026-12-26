@@ -45,29 +45,29 @@ new=config/$2
 trap 'rm -f "$new"' EXIT
 # The container runs as another user, so the file must be readable by everyone.
 chmod 644 "$new"
-docker compose exec -T hailiq python -c "$3" "/app/$new" < /dev/null
+# In a container of its own, so this works when HailIQ is down too.
+docker compose run --rm --no-deps -T hailiq python -c "$3" "/app/$new" < /dev/null
 
 # One push at a time from here: keep the old file, swap, reload, confirm.
 exec 9> config/models.yaml.lock
 flock -w 60 9 || { echo "Another push is still running." >&2; exit 1; }
+digest=$(sha256sum "$new" | cut -c1-16)
 start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-# Prints the reload results HailIQ has logged since this push started.
-reloads() {
-  docker compose logs --no-color --since "$start" hailiq < /dev/null 2>&1 |
-    grep -E "Config reloaded|Config reload failed" || true
-}
-# Log times are only good to the second, so also skip any result that was already there.
-before=$(reloads | wc -l)
 [ ! -f config/models.yaml ] || cp -p config/models.yaml config/models.yaml.previous
 mv -f "$new" config/models.yaml
+if [ -z "$(docker compose ps -q --status running hailiq < /dev/null)" ]; then
+  echo "The new catalog is in place. HailIQ isn't running: start it with docker compose up -d."
+  exit 0
+fi
 docker compose kill -s HUP hailiq < /dev/null
-# A reload also reads the app registry and keys, so confirm it from the log.
+# A reload also reads the app registry and keys, and can fail on those. HailIQ logs which
+# models.yaml it loaded, so wait for this one by name.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  result=$(reloads | tail -n "+$((before + 1))" | head -n 1)
-  case $result in
-    *"Config reload failed"*) break ;;
-    *"Config reloaded"*) echo "HailIQ loaded the new catalog."; exit 0 ;;
-  esac
+  log=$(docker compose logs --no-color --since "$start" hailiq < /dev/null 2>&1)
+  if [[ $log == *"models.yaml $digest"* ]]; then
+    echo "HailIQ loaded the new catalog."
+    exit 0
+  fi
   sleep 1
 done
 echo "The new catalog is in place, but HailIQ did not confirm loading it." >&2

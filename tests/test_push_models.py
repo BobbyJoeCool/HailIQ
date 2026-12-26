@@ -16,16 +16,19 @@ STUBS = {
     "scp": '#!/bin/bash\ncp "$2" "$SERVER/${3#*:}"\n',
     "ssh": '#!/bin/bash\n[ "$1" = testhost ] || exit 9\nshift\ncd "$SERVER" && exec bash -c "$*"\n',
     "flock": "#!/bin/bash\nexit 0\n",  # not on macOS
-    # exec refuses a file others can't read, like the container's own user would.
+    # run refuses a file others can't read, like the container's own user would.
     # $4 on is the command inside the container, where the config folder is /app/config.
     "docker": """#!/bin/bash
 echo "$2" >> "$SERVER/docker-calls"
 case $2 in
-  exec)
-    file=${8/#\\/app/$SERVER/hailiq}
+  run)
+    file=${10/#\\/app/$SERVER/hailiq}
     [ -n "$(find "$file" -perm -004)" ] || { echo "Permission denied" >&2; exit 1; }
-    exec "$PYTHON" -c "$7" "$file" ;;
-  kill) echo "$RELOAD_LOG" >> "$SERVER/log" ;;
+    exec "$PYTHON" -c "$9" "$file" ;;
+  ps) echo "$RUNNING" ;;
+  kill)
+    [ -z "$RELOADS" ] || echo "Config reloaded: 3 aliases, 1 apps, models.yaml $(
+      sha256sum "$SERVER/hailiq/config/models.yaml" | cut -c1-16)" >> "$SERVER/log" ;;
   logs) cat "$SERVER/log" ;;
 esac
 """,
@@ -50,15 +53,18 @@ def push(tmp_path):
     config = tmp_path / "server" / "hailiq" / "config"
     config.mkdir(parents=True)
     (config / "models.yaml").write_text("old")
-    # A reload by someone else, logged in the same second: never proof that this push worked.
-    (tmp_path / "server" / "log").write_text("Config reloaded: 1 aliases, 1 apps\n")
+    # A reload of another catalog, logged in the same second: never proof that this push worked.
+    (tmp_path / "server" / "log").write_text(
+        "Config reloaded: 1 aliases, 1 apps, models.yaml 0123\n"
+    )
 
-    def run(file: Path, log: str = "Config reloaded: 3 aliases, 1 apps"):
+    def run(file: Path, reloads: bool = True, running: bool = True):
         """Run the script.
 
         Args:
             file: Catalog to send.
-            log: What HailIQ writes to its log after the reload.
+            reloads: Whether HailIQ loads its new config when told to.
+            running: Whether HailIQ is up.
 
         Returns:
             The finished process, with its output as text.
@@ -68,7 +74,8 @@ def push(tmp_path):
             "PYTHON": sys.executable,
             "SERVER": str(tmp_path / "server"),
             "HAILIQ_HOST": "testhost",
-            "RELOAD_LOG": log,
+            "RELOADS": "yes" if reloads else "",
+            "RUNNING": "a-container-id" if running else "",
         }
         script = REPO / "deploy" / "push-models.sh"
         return subprocess.run(  # noqa: S603 - our own script, on a test file
@@ -120,6 +127,18 @@ def test_push_reports_a_reload_that_failed(push):
     Args:
         push: Runs the script against the fake server.
     """
-    done = push(EXAMPLE, log="Config reload failed; keeping the current config (RegistryError)")
+    done = push(EXAMPLE, reloads=False)
     assert done.returncode == 1 and "did not confirm" in done.stderr
     assert (push.config / "models.yaml.previous").read_text() == "old"
+
+
+def test_push_installs_the_catalog_when_hailiq_is_down(push):
+    """Put a catalog back on a server whose HailIQ can't start without one.
+
+    Args:
+        push: Runs the script against the fake server.
+    """
+    (push.config / "models.yaml").unlink()
+    done = push(EXAMPLE, running=False)
+    assert done.returncode == 0 and "isn't running" in done.stdout
+    assert (push.config / "models.yaml").read_text() == EXAMPLE.read_text()

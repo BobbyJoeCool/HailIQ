@@ -95,7 +95,8 @@ checkout that has your catalog.
 
 **Backups.** `hailiq-backup` copies it to `data/backups/models-<date>.yaml` every night with the
 log, so whatever copies that folder off the machine takes it too. To go back to one, copy it to
-your own `config/models.yaml` and run `deploy/push-models.sh`.
+your own `config/models.yaml` and run `deploy/push-models.sh`. That also works when HailIQ is
+down, which it is when `models.yaml` is missing; then `docker compose up -d` on Voyager.
 
 ## Verifying free credentials
 

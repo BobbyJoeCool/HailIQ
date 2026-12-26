@@ -7,6 +7,7 @@ the same active gateway state.
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import math
 import os
@@ -80,6 +81,9 @@ def create_app(
             Whether the new configuration was installed successfully.
         """
         try:
+            # Taken before loading: if the file changes in between, the log names the older one,
+            # so deploy/push-models.sh can never mistake it for the catalog it sent.
+            digest = hashlib.sha256(settings.models_file.read_bytes()).hexdigest()[:16]
             new_catalog = load_catalog(settings.models_file)
             new_registry = AppRegistry.from_file(settings.apps_file, reload=True)
             old_keys = keystore.identities()
@@ -99,7 +103,10 @@ def create_app(
             app.state.balances.forget(provider)
             app.state.gateway.cooldowns.clear_provider(provider)
         log.info(
-            "Config reloaded: %d aliases, %d apps", len(new_catalog.aliases), len(new_registry)
+            "Config reloaded: %d aliases, %d apps, models.yaml %s",
+            len(new_catalog.aliases),
+            len(new_registry),
+            digest,
         )
         return True
 
