@@ -58,7 +58,7 @@
   checkout, so save it first**: see "Model catalog" in `deploy/OPERATIONS.md`.
   `deploy/push-models.sh` checks a catalog, sends it to the server and reloads HailIQ.
 - `hailiq-backup` also copies `models.yaml` to `data/backups/models-<date>.yaml` and keeps the
-  newest 14. If the catalog is missing, the log is still backed up and the alert is sent.
+  newest 14. If one of the two can't be copied, the other still is, and the alert is sent.
 - `fast`: `meta/muse-ember-1.1:free`, no longer offered free on OpenRouter, replaced by
   `recursive/flint-v1.1:free` (answered and called the tool in the Dec 21, 2026 model report).
 - `smart` and `agent`: both `nemotron-3-ultra-550b-a55b` routes (OpenRouter's free one and

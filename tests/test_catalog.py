@@ -19,7 +19,8 @@ needs_private_models = pytest.mark.skipif(
 def test_example_catalog_is_valid():
     """Keep the example usable as a starting catalog."""
     catalog = load_catalog(EXAMPLE_MODELS)
-    assert catalog.aliases and catalog.transcription
+    # The aliases the README's examples use
+    assert {"fast", "smart"} <= set(catalog.aliases) and "whisper" in catalog.transcription
     # Free routes without a credential profile are never called, so each one must name it.
     assert all(e.credential for e in catalog.models())
 

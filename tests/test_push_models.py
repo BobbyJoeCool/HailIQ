@@ -15,12 +15,18 @@ STUBS = {
     "uv": '#!/bin/bash\nshift 3\nexec "$PYTHON" "$@"\n',
     "scp": '#!/bin/bash\ncp "$2" "$SERVER/${3#*:}"\n',
     "ssh": '#!/bin/bash\n[ "$1" = testhost ] || exit 9\nshift\ncd "$SERVER" && exec bash -c "$*"\n',
+    "flock": "#!/bin/bash\nexit 0\n",  # not on macOS
+    # exec refuses a file others can't read, like the container's own user would.
     # $4 on is the command inside the container, where the config folder is /app/config.
     "docker": """#!/bin/bash
 echo "$2" >> "$SERVER/docker-calls"
 case $2 in
-  exec) exec "$PYTHON" -c "$7" "${8/#\\/app/$SERVER/hailiq}" ;;
-  logs) echo "$RELOAD_LOG" ;;
+  exec)
+    file=${8/#\\/app/$SERVER/hailiq}
+    [ -n "$(find "$file" -perm -004)" ] || { echo "Permission denied" >&2; exit 1; }
+    exec "$PYTHON" -c "$7" "$file" ;;
+  kill) echo "$RELOAD_LOG" >> "$SERVER/log" ;;
+  logs) cat "$SERVER/log" ;;
 esac
 """,
 }
@@ -44,6 +50,8 @@ def push(tmp_path):
     config = tmp_path / "server" / "hailiq" / "config"
     config.mkdir(parents=True)
     (config / "models.yaml").write_text("old")
+    # A reload by someone else, logged in the same second: never proof that this push worked.
+    (tmp_path / "server" / "log").write_text("Config reloaded: 1 aliases, 1 apps\n")
 
     def run(file: Path, log: str = "Config reloaded: 3 aliases, 1 apps"):
         """Run the script.
@@ -71,20 +79,24 @@ def push(tmp_path):
     return run
 
 
-def test_push_swaps_the_catalog_and_keeps_the_old_one(push):
+def test_push_swaps_the_catalog_and_keeps_the_old_one(push, tmp_path):
     """Install a valid catalog, readable by the container, and reload.
 
     Args:
         push: Runs the script against the fake server.
+        tmp_path: Temporary test directory.
     """
-    done = push(EXAMPLE)
+    private = tmp_path / "models.yaml"
+    private.write_text(EXAMPLE.read_text())
+    private.chmod(0o600)  # the container must still be able to read it
+    done = push(private)
     assert done.returncode == 0, done.stderr
     assert "HailIQ loaded the new catalog" in done.stdout
     new = push.config / "models.yaml"
     assert new.read_text() == EXAMPLE.read_text()
     assert new.stat().st_mode & 0o777 == 0o644
     assert (push.config / "models.yaml.previous").read_text() == "old"
-    assert not (push.config / "models.yaml.new").exists()
+    assert not list(push.config.glob("*.new-*"))
 
 
 def test_push_refuses_a_bad_catalog(push, tmp_path):

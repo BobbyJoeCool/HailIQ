@@ -225,8 +225,8 @@ def test_backup_copies_the_model_catalog(tmp_path):
     ]
 
 
-def test_command_backs_up_the_log_even_without_a_catalog(ledger, settings, monkeypatch):
-    """Save both files, and alert but keep the log's backup when the catalog is missing.
+def test_command_backs_up_each_file_without_the_other(ledger, settings, monkeypatch):
+    """Alert when either file is missing, but still back up the other one.
 
     Args:
         ledger: Isolated SQLite ledger used for the test records.
@@ -245,4 +245,11 @@ def test_command_backs_up_the_log_even_without_a_catalog(ledger, settings, monke
 
     settings.models_file.write_text("aliases: {}")
     assert main([]) == 0
-    assert len(list(folder.glob("models-*.yaml"))) == 1 and len(alerts) == 1
+    [copy] = folder.glob("models-*.yaml")
+    assert copy.stat().st_mode & 0o777 == 0o644  # the server's user copies it off the machine
+    assert len(alerts) == 1
+
+    copy.unlink()
+    monkeypatch.setattr(settings, "hailiq_db_path", settings.data_dir / "gone.db")
+    assert main([]) == 1
+    assert copy.exists() and "No request log" in alerts[1][1]

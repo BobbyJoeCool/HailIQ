@@ -44,6 +44,10 @@ aliases:
     - { model: gemini/gemini-3.5-flash-lite, tier: free, credential: gemini_free, tools: true }
     - { model: openai/gpt-mini-latest, tier: paid, credential: openai_paid, tools: true }
 
+  smart:
+    - { model: groq/openai/gpt-oss-120b, tier: free, credential: groq_free, tools: true }
+    - { model: gemini/gemini-3.5-flash-lite, tier: free, credential: gemini_free, tools: true }
+
 # Audio to text: POST /v1/audio/transcriptions. These aliases take audio only; chat aliases
 # above take messages only. Paid transcription models aren't supported yet.
 transcription:

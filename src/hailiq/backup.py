@@ -205,6 +205,9 @@ def backup_models(
         partial = _staging(backup_dir)
         try:
             partial.write_bytes(models_path.read_bytes())
+            # Staged files are private to the container's user. The catalog holds no keys and is
+            # readable on the server anyway, so let the server's own user copy it off the machine.
+            partial.chmod(0o644)
             partial.replace(final)
         finally:
             partial.unlink(missing_ok=True)
@@ -271,27 +274,31 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--keep must be at least 1")
     settings = get_settings()
     db_path = settings.hailiq_db_path
-    try:
-        if args.restore:
-            saved = restore(args.restore, db_path, settings.data_dir / "backups")
-            print(f"Restored {args.restore} into {db_path}. Start HailIQ again.")
-            if saved:
-                print(f"The log as it was is saved at {saved}.")
-            print(
-                "Spend recorded after that backup is no longer counted against the cap: "
-                "check the providers' billing pages for this month."
-            )
-        else:
-            path = backup(db_path, settings.data_dir / "backups", args.keep)
-            print(f"Backed up to {path} ({path.stat().st_size} bytes).")
-            # After the log, so a missing catalog can't cost a night's log backup.
-            path = backup_models(settings.models_file, settings.data_dir / "backups", args.keep)
-            print(f"Backed up to {path} ({path.stat().st_size} bytes).")
-    except (BackupError, sqlite3.Error, OSError) as exc:
-        if args.restore:
+    backup_dir = settings.data_dir / "backups"
+    if args.restore:
+        try:
+            saved = restore(args.restore, db_path, backup_dir)
+        except (BackupError, sqlite3.Error, OSError) as exc:
             print(f"Restore failed: {exc}", file=sys.stderr)
-        else:
-            notify(settings, "HailIQ backup failed", str(exc), urgent=True)
+            return 1
+        print(f"Restored {args.restore} into {db_path}. Start HailIQ again.")
+        if saved:
+            print(f"The log as it was is saved at {saved}.")
+        print(
+            "Spend recorded after that backup is no longer counted against the cap: "
+            "check the providers' billing pages for this month."
+        )
+        return 0
+    problems = []
+    # Each on its own, so trouble with one file never costs the other its nightly copy.
+    for copy, source in ((backup, db_path), (backup_models, settings.models_file)):
+        try:
+            path = copy(source, backup_dir, args.keep)
+            print(f"Backed up to {path} ({path.stat().st_size} bytes).")
+        except (BackupError, sqlite3.Error, OSError) as exc:
+            problems.append(str(exc))
+    if problems:
+        notify(settings, "HailIQ backup failed", "\n".join(problems), urgent=True)
         return 1
     return 0
 
