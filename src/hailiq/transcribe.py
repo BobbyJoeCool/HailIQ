@@ -32,6 +32,8 @@ SPEAKER_PROVIDERS = ("elevenlabs", "gemini")  # providers that label speakers
 # Longest recording, in seconds, a provider can label speakers on (none listed: no known limit).
 # Gemini: https://ai.google.dev/gemini-api/docs/transcribe#limitations (checked Dec 26, 2026).
 SPEAKER_LIMITS = {"gemini": 15 * 60.0}
+# What a sentence ends with, Chinese and Japanese included.
+SENTENCE_ENDS = (".", "?", "!", "。", "！", "？")  # noqa: RUF001
 # Longest recording, in seconds, HailIQ sends at all. Gemini takes longer ones only as background
 # jobs that are polled, which HailIQ doesn't do; a plain request risks timing out.
 LENGTH_LIMITS = {"gemini": 60 * 60.0}
@@ -672,7 +674,7 @@ def group_segments(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
             segments.append({**current, "id": len(segments), "text": "".join(parts).strip()})
 
     for w in words:
-        sentence_done = bool(parts) and parts[-1].rstrip().endswith((".", "?", "!"))
+        sentence_done = bool(parts) and parts[-1].rstrip().endswith(SENTENCE_ENDS)
         if (
             current is None
             or w.get("speaker") != current.get("speaker")
@@ -724,10 +726,14 @@ def clean(response: Any, entry: ModelEntry, audio: Audio | None = None) -> dict[
     if entry.provider == "gemini":
         words = gemini_words(data.get("words"), bool(audio and audio.diarize))
         duration = audio._seconds if audio is not None else None
+        if duration is None:
+            duration = _duration(data, response)
+        if words:  # the file's length can be an estimate, but it can't end before the speech
+            duration = max([duration or 0.0] + [w["end"] for w in words])
         return {
             "task": "transcribe",
             "language": data.get("language"),
-            "duration": duration if duration is not None else _duration(data, response),
+            "duration": duration,
             "text": str(data.get("text") or "").strip(),
             "segments": group_segments(words),
             "words": [{k: v for k, v in w.items() if k != "written"} for w in words],
@@ -765,6 +771,8 @@ def reply(data: dict[str, Any], audio: Audio, headers: dict[str, str]):
     if audio.response_format == "json":
         return JSONResponse({"text": data["text"], "model": data["model"]}, headers=headers)
     body = {k: data[k] for k in ("task", "language", "duration", "text", "model")}
+    if body["duration"] is None:
+        body["duration"] = 0.0  # unknown; the OpenAI SDK requires a number. The log keeps NULL.
     wanted = audio.granularities or ("segment",)
     if "segment" in wanted:
         body["segments"] = data["segments"]

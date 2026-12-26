@@ -273,6 +273,51 @@ def test_silence_and_unreadable_length_still_answer(gemini):
     assert (data["text"], data["words"], data["segments"], data["duration"]) == ("", [], [], None)
 
 
+def test_unknown_length_is_a_number_for_the_sdk(gemini_alias, gemini, ledger):
+    """Answer silence of unknown length in the SDK's shape, and log the length as unknown.
+
+    Args:
+        gemini_alias: Client with a Gemini alias.
+        gemini: Fake Gemini server.
+        ledger: Isolated SQLite ledger used for the test records.
+    """
+    gemini["response"] = httpx.Response(200, json={"status": "completed", "steps": []})
+    response = gemini_alias.post(
+        URL,
+        headers=auth(GOOD_KEY),
+        data={
+            "model": "gemini-transcribe",
+            "privacy": "open",
+            "response_format": "verbose_json",
+        },
+        files={"file": ("a.webm", b"unreadable", "audio/webm")},
+    )
+    assert response.status_code == 200, response.text
+    assert TranscriptionVerbose.model_validate(response.json(), strict=True).duration == 0
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute("SELECT audio_seconds FROM requests").fetchall() == [(None,)]
+
+
+def test_duration_reaches_the_last_word(gemini):
+    """Correct a length estimated too short.
+
+    Args:
+        gemini: Fake Gemini server.
+    """
+    audio = transcribe.Audio("a.mp3", b"mp3")
+    audio._seconds = 1.0
+    assert run(audio)["duration"] == 2.4
+
+
+def test_chinese_sentences_split_long_segments():
+    """End a segment over 30 seconds at a Chinese or Japanese full stop."""
+    words = [
+        {"word": "你好。", "start": 0.0, "end": 31.0},
+        {"word": "再见。", "start": 31.0, "end": 33.0},
+    ]
+    assert [s["text"] for s in transcribe.group_segments(words)] == ["你好。", "再见。"]
+
+
 @pytest.mark.parametrize(
     ("status", "outcome", "retryable"),
     [(429, "rate_limited", True), (503, "provider_error", True), (400, "bad_request", False)],
