@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import sqlite3
 from dataclasses import replace
 
 import httpx
@@ -191,6 +192,33 @@ def test_segments_keep_the_transcript_as_written(gemini):
     assert data["text"] == "¿Qué tal? 你好。"
 
 
+def test_opening_punctuation_goes_with_the_next_speaker(gemini):
+    """Keep `¿` with the question it opens when the speaker changes there.
+
+    Args:
+        gemini: Fake Gemini server.
+    """
+    turns = [word("Right.", "0s", "1s", "a"), word("¿Qué", "1s", "2s", "b")]
+    gemini["response"] = httpx.Response(200, json=reply([*turns, word("tal?", "2s", "3s", "b")]))
+    data = run(transcribe.Audio("a.wav", wav(3), diarize=True))
+    assert [s["text"] for s in data["segments"]] == ["Right.", "¿Qué tal?"]
+    assert [w["word"] for w in data["words"]] == ["Right.", "¿Qué", "tal?"]
+
+
+@pytest.mark.parametrize(
+    ("gap", "opening"),
+    [("", ""), (" ", ""), (". ", ""), (". ¿", "¿"), (' "', '"'), (" - ", ""), ("。「", "「")],
+)
+def test_gap_between_words_is_shared_out(gap, opening):
+    """Split what is between two words into closing and opening punctuation.
+
+    Args:
+        gap: Text between the words.
+        opening: The part that belongs to the second word.
+    """
+    assert transcribe._opening(gap) == opening
+
+
 def test_words_without_positions_still_make_segments(gemini):
     """Fall back to the bare words when Gemini doesn't say where they are.
 
@@ -330,6 +358,11 @@ def test_upload_through_the_endpoint(gemini_alias, gemini, ledger):
     assert body["words"][2]["speaker"] == "speaker_1"
     assert [s["text"] for s in body["segments"]] == ["Hello there.", "General Kenobi."]
     assert len(gemini["requests"]) == 1
+    with sqlite3.connect(ledger.path) as conn:
+        logged = conn.execute("SELECT model_used, audio_seconds, status FROM requests").fetchall()
+        everything = "\n".join(conn.iterdump())
+    assert logged == [(GEMINI.model, 5.0, "ok")]
+    assert not any(text in everything for text in ("Hello", "there", "General", "Kenobi"))
 
 
 def test_speakers_on_a_long_file_are_refused_before_upload(gemini_alias, transcriber):

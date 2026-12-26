@@ -13,6 +13,7 @@ import contextlib
 import io
 import json
 import math
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO
@@ -334,15 +335,21 @@ def written_words(reply: Any) -> list[dict[str, Any]]:
     out = []
     for text, words in _texts(reply):
         raw = text.encode()  # positions count UTF-8 bytes, not characters
-        # Each word runs to where the next one starts; the first also takes what's before it.
         starts = [w.get("start_index", 0) for w in words]
         if not all(isinstance(n, int) for n in starts) or starts != sorted(set(starts)):
             starts = []  # positions missing or out of order: use the bare words
+        # Where to cut the transcript: the first word also takes what's before it, the last one
+        # what's after it, and in between each gap is shared out by _opening().
+        cuts = [0]
+        for word, following in zip(words, starts[1:], strict=False):
+            end = word.get("end_index")
+            gap = raw[end:following].decode(errors="ignore") if isinstance(end, int) else ""
+            cuts.append(following - len(_opening(gap).encode()))
+        cuts.append(len(raw))
         for n, word in enumerate(words):
             written = word["text"] + " "
             if starts:
-                end = starts[n + 1] if n + 1 < len(words) else len(raw)
-                written = raw[starts[n] if n else 0 : end].decode(errors="ignore")
+                written = raw[cuts[n] : cuts[n + 1]].decode(errors="ignore")
                 if n + 1 == len(words):
                     written += " "  # LiteLLM joins transcript parts with a space
             out.append(
@@ -355,6 +362,27 @@ def written_words(reply: Any) -> list[dict[str, Any]]:
                 }
             )
     return out
+
+
+def _opening(gap: str) -> str:
+    """Find the punctuation between two words that belongs to the second one.
+
+    Args:
+        gap: Transcript text between the words, such as `. ¿`.
+
+    Returns:
+        The end of the gap that opens the next word (`¿`), or an empty string.
+    """
+    if any(c.isspace() for c in gap):
+        return "" if gap[-1].isspace() else gap.split()[-1]
+    # No space, as in Chinese: take only marks that open something. Ps and Pi are Unicode's
+    # categories for opening brackets and opening quotes.
+    start = len(gap)
+    while start and (
+        gap[start - 1] in "¿¡" or unicodedata.category(gap[start - 1]) in ("Ps", "Pi")
+    ):
+        start -= 1
+    return gap[start:]
 
 
 def _offset(value: Any) -> float | None:
