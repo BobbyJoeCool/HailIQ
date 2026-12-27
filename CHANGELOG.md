@@ -50,6 +50,15 @@
   in flight hold their credits, and finished ones keep holding them for 10 minutes while the
   usage numbers catch up. `credits_per_minute` and `reserve_minutes` are set per provider in
   `models.yaml`. A file whose length can't be read gets a 400 `audio_unreadable`.
+- Gemini Transcribe 1 (`gemini/gemini-transcribe-1`) can be used in a transcription alias:
+  word timestamps, segments grouped from the words, and speaker labels with `diarize=true`
+  (tag it `capabilities: [diarization]`). Gemini labels speakers only on files up to 15 minutes,
+  so a longer one with `diarize=true` gets a 400 `audio_too_long_for_speakers` before anything
+  is sent (a file whose length can't be read gets `audio_unreadable`). Without
+  `diarize`, files up to an hour work (`audio_too_long` beyond that). WebM and
+  raw AAC files, whose length HailIQ can't read, work only without `diarize`. Those, MP3s
+  that don't state an exact length, and joined Ogg files can pass the limits before upload. Requests ask Gemini not to
+  store them. Gemini has no `prompt` or `temperature`, so requests that set them get a 400.
 - New dependencies: `python-multipart`, for the upload, and `tinytag` (MIT), for audio length.
 
 ### Changed

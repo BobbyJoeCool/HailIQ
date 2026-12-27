@@ -172,7 +172,7 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
             message = f"Unknown model '{job.alias}'. Use one of: {names}."
         raise GatewayError(400, message, "invalid_request_error", "model_not_found")
 
-    return policy_candidates(
+    chosen = policy_candidates(
         job.app,
         job.alias,
         job.mode,
@@ -181,6 +181,16 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
         tools=bool(job.params.get("tools")),
         capabilities=job.audio.required_capabilities() if job.audio else frozenset(),
     )
+    if job.audio is None:
+        return chosen
+    # Settle here, before any upload, which providers can honor this file's options. In a
+    # thread, because reading a large file's length would hold up every other request.
+    refusals = [await asyncio.to_thread(transcribe.refusal, e, job.audio) for e in chosen]
+    fits = [e for e, why in zip(chosen, refusals, strict=True) if why is None]
+    if not fits:
+        code, message = refusals[0]
+        raise GatewayError(400, message, "invalid_request_error", code)
+    return fits
 
 
 def policy_candidates(
