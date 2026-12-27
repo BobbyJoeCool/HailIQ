@@ -713,8 +713,7 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                     timeout_s = min(gw.catalog.request_timeout_seconds, remaining)
                 if job.kind != "chat":
                     caller = media.Caller(api_key, detail, timeout_s, gw.http)
-                    with anyio.fail_after(timeout_s):
-                        response = await providers.send(entry, job.item, caller)
+                    response = await providers.send(entry, job.item, caller)
                 else:
                     response = await providers.complete(
                         entry,
@@ -823,10 +822,10 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
 
         if job.kind != "chat":
             seconds = None
+            cost = providers.item_cost(entry, job.item, response)  # before clean() reshapes it
             if job.kind == "transcription":
                 response = transcribe.clean(response, entry, job.item)
                 seconds = response["duration"]
-            cost = providers.item_cost(entry, job.item, response)
             await _save(
                 gw,
                 record(

@@ -211,6 +211,75 @@ class Audio:
         return any(name in head for name in (b"Xing", b"Info", b"VBRI"))
 
 
+def _headers_cover_file(audio: Audio, seconds: float, size: int) -> bool:
+    """Check that the length in a file's headers accounts for all of the file.
+
+    Joined recordings keep the first one's headers, so their real length can be much longer.
+
+    Args:
+        audio: Upload to check.
+        seconds: Length its headers give.
+        size: File size in bytes.
+
+    Returns:
+        Whether the length can be trusted as a maximum.
+
+    Raises:
+        OSError: The input cannot be read or rewound.
+    """
+    source = io.BytesIO(audio.content) if isinstance(audio.content, bytes) else audio.content
+    try:
+        source.seek(0)
+        head = source.read(4096)
+        if head[:4] == b"RIFF" and head[12:16] == b"fmt ":
+            # Bytes per second are at 28. Allow a second for headers and tags.
+            rate = int.from_bytes(head[28:32], "little")
+            return rate > 0 and size / rate <= seconds + 1
+        if head[:4] == b"OggS":
+            # Walk the pages: a "first page" flag after ordinary pages starts another recording.
+            started = False
+            position = 0
+            while position < size:
+                source.seek(position)
+                page = source.read(27)
+                if len(page) < 27 or page[:4] != b"OggS":
+                    return False
+                first = bool(page[5] & 2)
+                if first and started:
+                    return False
+                started = started or not first
+                table = source.read(page[26])  # the size of each piece in the page
+                position += 27 + len(table) + sum(table)
+            return True
+        if head[:3] == b"ID3" or (len(head) > 1 and head[0] == 0xFF and head[1] >= 0xE0):
+            # An MP3's length header also says how many bytes it covers.
+            start = 0
+            if head[:3] == b"ID3" and len(head) >= 10:
+                start = 10 + sum(
+                    b << shift for b, shift in zip(head[6:10], (21, 14, 7, 0), strict=True)
+                )
+                source.seek(start)
+                head = source.read(4096)
+            covered = 0
+            for name in (b"Xing", b"Info"):
+                at = head.find(name)
+                if at >= 0:
+                    flags = int.from_bytes(head[at + 4 : at + 8], "big")
+                    if flags & 2:  # a byte count is there, after the frame count if there is one
+                        at += 12 if flags & 1 else 8
+                        covered = int.from_bytes(head[at : at + 4], "big")
+                    break
+            else:
+                at = head.find(b"VBRI")
+                if at >= 0:
+                    covered = int.from_bytes(head[at + 10 : at + 14], "big")
+            # Allow for tags at the end of the file.
+            return covered > 0 and size - start <= covered + 4096
+        return True
+    finally:
+        source.seek(0)
+
+
 def max_minutes(audio: Audio) -> float:
     """Find the longest an upload can be, to reserve money for it.
 
@@ -220,38 +289,39 @@ def max_minutes(audio: Audio) -> float:
         audio: Upload to measure.
 
     Returns:
-        Its length in minutes, or an upper bound from its size when the headers don't give an
-        exact one.
+        Its length in minutes, or an upper bound from its size when the headers don't give one
+        that covers the whole file.
 
     Raises:
         OSError: The input cannot be read.
     """
-    try:
-        seconds = audio.seconds()
-        if audio.length_is_exact():
-            return seconds / 60
-    except UnreadableAudio:
-        pass
     if isinstance(audio.content, bytes):
         size = len(audio.content)
     else:
         size = audio.content.seek(0, io.SEEK_END)
         audio.content.seek(0)
+    try:
+        seconds = audio.seconds()
+        if audio.length_is_exact() and _headers_cover_file(audio, seconds, size):
+            return seconds / 60
+    except UnreadableAudio:
+        pass
     return size / MIN_BYTES_PER_SECOND / 60
 
 
-def billed_minutes(audio: Audio, data: dict[str, Any]) -> float | None:
-    """Work out how many minutes a provider charged for.
+def billed_minutes(response: Any) -> float | None:
+    """Read how many minutes a provider says it transcribed.
+
+    Only the provider's own figure counts. The length HailIQ shows can come from the last spoken
+    word, which leaves out silence that is billed too.
 
     Args:
-        audio: Upload that was sent.
-        data: The cleaned transcript.
+        response: The provider's reply, before clean().
 
     Returns:
-        The longer of the provider's own figure and the file's headers, or None when neither
-        gives a length.
+        Minutes, or None when the provider didn't say.
     """
-    return max(data["duration"] or 0.0, audio._seconds or 0.0) / 60 or None
+    return (_duration(_as_dict(response), None) or 0.0) / 60 or None
 
 
 def refusal(entry: ModelEntry, audio: Audio) -> tuple[str, str] | None:

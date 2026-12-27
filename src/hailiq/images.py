@@ -90,7 +90,7 @@ def units(entry: ModelEntry, image: Image) -> float:
 
 
 async def call(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes:
-    """Have a model make the image.
+    """Have a model make the image, and check that it is one.
 
     Args:
         entry: Model that passed refusal().
@@ -98,7 +98,28 @@ async def call(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes:
         caller: Credentials, time limit and HTTP client.
 
     Returns:
-        The image file.
+        The image file, in one of FORMATS.
+
+    Raises:
+        litellm.APIError: The provider sent something that isn't an image.
+        Exception: The provider refused or failed (see media.post).
+    """
+    content = await _fetch(entry, image, caller)
+    if file_format(content) is None:
+        raise media.unreadable(entry)
+    return content
+
+
+async def _fetch(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes:
+    """Send the request the way the provider wants it.
+
+    Args:
+        entry: Model that passed refusal().
+        image: Prompt and image options.
+        caller: Credentials, time limit and HTTP client.
+
+    Returns:
+        The file the provider sent, not checked yet.
 
     Raises:
         Exception: The provider refused or failed (see media.post).
@@ -159,12 +180,10 @@ def reply(content: bytes, image: Image, entry: ModelEntry, created: int) -> dict
     Returns:
         The response body, with the format the file really has.
     """
-    body = {
+    return {
         "created": created,
         "data": [{"b64_json": base64.b64encode(content).decode()}],
         "size": image.size,
+        "output_format": file_format(content),
         "model": entry.model,
     }
-    if found := file_format(content):
-        body["output_format"] = found
-    return body

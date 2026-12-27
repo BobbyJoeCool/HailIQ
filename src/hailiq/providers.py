@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+import anyio
 import litellm
 
 from . import images, media, speech, transcribe
@@ -340,13 +341,19 @@ async def send(entry: ModelEntry, item: Item, caller: media.Caller) -> Any:
         The provider's transcript, audio or image.
 
     Raises:
+        litellm.Timeout: The whole call took longer than the limit.
         Exception: The provider refused or failed.
     """
-    if isinstance(item, transcribe.Audio):
-        return await transcribe.call(entry, item, caller)
-    if isinstance(item, speech.Speech):
-        return await speech.call(entry, item, caller)
-    return await images.call(entry, item, caller)
+    try:
+        # HTTP timeouts count from the last byte, so a slow trickle would never hit them.
+        with anyio.fail_after(caller.timeout_s):
+            if isinstance(item, transcribe.Audio):
+                return await transcribe.call(entry, item, caller)
+            if isinstance(item, speech.Speech):
+                return await speech.call(entry, item, caller)
+            return await images.call(entry, item, caller)
+    except TimeoutError:
+        raise litellm.Timeout("no answer in time", entry.model, entry.provider) from None
 
 
 def unit_cost(entry: ModelEntry, units: float) -> float:
@@ -397,7 +404,7 @@ def item_cost(entry: ModelEntry, item: Item, answer: Any) -> float | None:
     Args:
         entry: Model that answered.
         item: What the app asked for.
-        answer: The cleaned transcript, or what send() returned for the other kinds.
+        answer: What send() returned.
 
     Returns:
         Dollars, or None when the router must book the reservation.
@@ -405,7 +412,7 @@ def item_cost(entry: ModelEntry, item: Item, answer: Any) -> float | None:
     if entry.tier == "free":
         return 0.0
     if isinstance(item, transcribe.Audio):
-        units = transcribe.billed_minutes(item, answer)
+        units = transcribe.billed_minutes(answer)
     elif isinstance(item, speech.Speech):
         units = speech.units(entry, item, answer)
     else:

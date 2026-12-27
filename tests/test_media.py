@@ -779,7 +779,15 @@ def test_image_limits_are_checked_before_any_call(api, web):
     assert web.calls == []
 
 
-@pytest.mark.parametrize("body", [{"data": []}, {"data": [{"b64_json": "%%%"}]}, {"data": "x"}])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"data": [{"b64_json": "bm90IGFuIGltYWdl"}]},
+        {"data": []},
+        {"data": [{"b64_json": "%%%"}]},
+        {"data": "x"},
+    ],
+)
 def test_image_reply_without_an_image(api, web, body):
     """Treat a reply with no usable image as a provider failure.
 
@@ -1032,6 +1040,83 @@ def test_reservation_for_a_file_of_unknown_length():
     assert transcribe.max_minutes(transcribe.Audio("a.webm", unknown)) == pytest.approx(minutes)
 
 
+def ogg(*flags):
+    """Build an Ogg file from pages of 100 bytes.
+
+    Args:
+        *flags: Header flag of each page; 2 marks the first page of a recording.
+
+    Returns:
+        File bytes.
+    """
+    return b"".join(
+        b"OggS\x00" + bytes([flag]) + bytes(20) + b"\x01" + b"\x64" + bytes(100) for flag in flags
+    )
+
+
+def mp3(covered, size):
+    """Build the start of an MP3 whose length header covers part of the file.
+
+    Args:
+        covered: Bytes the header says there are.
+        size: Real size in bytes.
+
+    Returns:
+        File bytes.
+    """
+    header = b"\xff\xfb" + bytes(30) + b"Xing" + (3).to_bytes(4, "big") + bytes(4)
+    return (header + covered.to_bytes(4, "big")).ljust(size, b"\x00")
+
+
+@pytest.mark.parametrize(
+    ("content", "whole"),
+    [
+        (ogg(2, 0, 0), True),
+        (ogg(2, 2, 0, 0), True),  # two streams side by side, not one after the other
+        (ogg(2, 0, 2, 0), False),
+        (ogg(2, 0) + b"junk" * 20, False),
+        (mp3(50_000, 50_000), True),
+        (mp3(50_000, 100_000), False),
+        (wav(60), True),
+        (wav(60) + wav(60), False),
+    ],
+)
+def test_joined_recordings_are_reserved_by_size(monkeypatch, content, whole):
+    """Don't trust a header length that covers only the first of several joined recordings.
+
+    Args:
+        monkeypatch: Pytest fixture used to fix the length read from the headers.
+        content: File to measure.
+        whole: Whether its headers account for all of it.
+    """
+    monkeypatch.setattr(transcribe.Audio, "seconds", lambda self: 60.0)
+    minutes = 1.0 if whole else len(content) / transcribe.MIN_BYTES_PER_SECOND / 60
+    assert transcribe.max_minutes(transcribe.Audio("a", content)) == pytest.approx(minutes)
+
+
+def test_calls_that_trickle_are_cut_off(web):
+    """End a call at its limit even when bytes keep arriving.
+
+    Args:
+        web: Fake internet.
+    """
+
+    async def trickle():
+        """Send a byte at a time, never pausing long enough for an HTTP timeout.
+
+        Yields:
+            One byte.
+        """
+        while True:
+            await asyncio.sleep(0.01)
+            yield b"x"
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=trickle()))
+    slow = caller("k", None, lambda: httpx.AsyncClient(transport=transport), timeout_s=0.1)
+    with pytest.raises(litellm.Timeout):
+        asyncio.run(providers.send(VENICE, speech.Speech("hi", "guide"), slow))
+
+
 def test_unknown_duration_books_the_reservation(api, web, settings):
     """Keep the worst case booked when neither the file nor the provider gives a length.
 
@@ -1040,7 +1125,9 @@ def test_unknown_duration_books_the_reservation(api, web, settings):
         web: Fake internet.
         settings: Settings naming the database.
     """
-    channel = {"alternatives": [{"transcript": "", "words": []}]}
+    # A word near the start says nothing about how long the file is.
+    words = [{"word": "Hi", "start": 0.0, "end": 0.5}]
+    channel = {"alternatives": [{"transcript": "Hi", "words": words}]}
     web.answers["api.deepgram.com"] = httpx.Response(200, json={"results": {"channels": [channel]}})
     upload = b"\x1aE\xdf\xa3 webm" + b"x" * 60_000
     assert listen(api, "nova", upload).status_code == 200
@@ -1191,8 +1278,10 @@ def test_example_catalog_has_every_kind():
 # --- hailiq-check-models ------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("entry", [VENICE, VENICE_IMAGE, NOVA])
-def test_probe_of_a_paid_media_model(api, web, settings, ledger, monkeypatch, entry):
+@pytest.mark.parametrize(
+    ("entry", "cost"), [(VENICE, 3 * 10 / 1e6), (VENICE_IMAGE, 0.02), (NOVA, 61 / 60 * 0.06)]
+)
+def test_probe_of_a_paid_media_model(api, web, settings, ledger, monkeypatch, entry, cost):
     """Probe with the smallest request, and record what it cost.
 
     Args:
@@ -1202,6 +1291,7 @@ def test_probe_of_a_paid_media_model(api, web, settings, ledger, monkeypatch, en
         ledger: Isolated request log.
         monkeypatch: Pytest fixture used to route the checker to the fake internet.
         entry: Paid model to probe.
+        cost: What the provider charges for the probe.
     """
     web.answers["api.venice.ai"] = (
         sound()
@@ -1214,7 +1304,7 @@ def test_probe_of_a_paid_media_model(api, web, settings, ledger, monkeypatch, en
     result = asyncio.run(check._check(entry, settings, 5, catalog=MEDIA_CATALOG, ledger=ledger))
     assert result.outcome == "ok" and len(web.calls) == 1
     assert logged(settings)["endpoint"] == entry.kind
-    assert 0 < logged(settings)["cost_usd"] < 0.05
+    assert logged(settings)["cost_usd"] == pytest.approx(cost)  # without the safety margin
 
 
 def test_images_module_measures_area():

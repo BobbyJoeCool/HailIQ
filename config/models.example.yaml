@@ -124,7 +124,7 @@ speech:
     - { model: deepgram/aura-2, tier: paid, credential: deepgram_paid, price: { characters: 30 }, voices: { woman: thalia-en, man: apollo-en } }
   # GET https://api.speechify.ai/v1/voices lists the voices your key can use.
   speechify:
-    - { model: speechify/simba-3.5, tier: free, credential: speechify_free, voices: { woman: harper_32, man: geffen_32 } }
+    - { model: speechify/simba-3.5, tier: free, credential: speechify_free, voices: { harper: harper_32, geffen: geffen_32 } }
 
 # Text to image: POST /v1/images/generations.
 image:

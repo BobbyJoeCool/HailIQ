@@ -177,7 +177,10 @@ async def _check(
             caller = media.Caller(
                 key, detail, timeout_s, lambda: httpx.AsyncClient(follow_redirects=False)
             )
-            await providers.send(entry, item, caller)
+            answer = await providers.send(entry, item, caller)
+            actual = providers.item_cost(entry, item, answer)
+            if actual is not None:
+                charge = actual
         else:
             reply = await providers.complete(entry, messages, params, key, timeout_s, detail=detail)
             if reservation:
