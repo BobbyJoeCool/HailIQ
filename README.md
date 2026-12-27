@@ -98,7 +98,7 @@ of the host's intake slots before parsing (`HAILIQ_MAX_AUDIO_INFLIGHT`, 4 by def
 
 | Page | What it does |
 | --- | --- |
-| Provider keys | Shows each provider HailIQ knows as set (last 4 characters, when it changed) or not set, and which aliases use it. HailIQ checks new keys with an unmetered provider endpoint where available. NVIDIA keys can be saved without an inference test. Replacing a key requires a fresh billing verification for its free routes. |
+| Provider keys | Shows each provider HailIQ knows as set (last 4 characters, when it changed) or not set, and which aliases use it. HailIQ checks new keys with an unmetered provider endpoint where available. NVIDIA keys can be saved without an inference test. Replacing a key requires a fresh billing verification for its free routes. OpenRouter and Gemini have a second slot for a paid key. Azure Speech, Cloudflare, Deepgram, DeepInfra, Speechify and Venice keys can be stored, but HailIQ can't send requests to those providers yet. |
 | Apps | Add an app (its key is shown once), make a new key for one (the old key stops working at once), turn it on or off, and change its default mode, default and minimum privacy, and paid use. Changes apply without a restart. |
 | Usage | The `/usage` report for this month, the last 7 days, 24 hours or today: spend against the cap, success rate, the share answered by free models, and requests, tokens, cost and latency per app and model, free tiers running out, and errors. |
 | Balances | What's left at each provider with a key: ElevenLabs' monthly plan credits (with the reset date and about how many minutes of transcription that is) and OpenRouter's prepaid credit. Groq, Gemini, Cerebras, NVIDIA and OpenAI have no balance a normal key can read, so they show "not reported". Every row also shows HailIQ's own logged spend there this month. Readings are kept for 5 minutes; "Check again now" asks the providers again. |
@@ -196,7 +196,7 @@ provider's API terms say otherwise. Bind free entries to a verified credential p
 1. Edit `config/models.yaml`, then send it to the server with `deploy/push-models.sh`. It checks the file, keeps the replaced one as `config/models.yaml.previous` and reloads HailIQ. (Editing on the server itself? Run `docker compose kill -s HUP hailiq`. A file that doesn't parse is rejected and the running config is kept.)
 2. Check it: `docker compose exec hailiq hailiq-check-models --alias <alias>`, and `--tools` before tagging a model `tools: true`.
 
-The weekly model report (`hailiq-watch-models`) separates confirmed model-not-found results from unconfirmed absences and lists newly discovered models. Adding a new provider is a code change: its key field and key check in `config.py`, `.env.example`, and its `data` tag reviewed.
+The weekly model report (`hailiq-watch-models`) separates confirmed model-not-found results from unconfirmed absences and lists newly discovered models. Adding a new provider is a code change: its key field (or, for a key that is only stored, `KEY_ONLY_PROVIDERS`) and key check in `config.py`, `.env.example`, and its `data` tag reviewed.
 
 ## Operations
 

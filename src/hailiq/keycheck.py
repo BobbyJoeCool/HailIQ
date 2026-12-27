@@ -58,16 +58,23 @@ def _headers(provider: str, key: str) -> dict[str, str]:
         return {"x-goog-api-key": key}
     if provider == "elevenlabs":
         return {"xi-api-key": key}
+    if provider == "azure":
+        return {"Ocp-Apim-Subscription-Key": key}
+    if provider == "deepgram":
+        return {"Authorization": f"Token {key}"}
     return {"Authorization": f"Bearer {key}"}
 
 
-async def check_key(provider: str, key: str, client: httpx.AsyncClient) -> KeyCheck:
+async def check_key(
+    provider: str, key: str, client: httpx.AsyncClient, detail: str | None = None
+) -> KeyCheck:
     """Check credentials using a provider's unmetered endpoint where available.
 
     Args:
         provider: Provider whose credential is being saved.
         key: Candidate credential.
         client: HTTP client for the key check.
+        detail: Validated extra value for a provider in KEY_DETAILS.
 
     Returns:
         The safe test result, or an unchecked result for NVIDIA inference keys.
@@ -78,7 +85,7 @@ async def check_key(provider: str, key: str, client: httpx.AsyncClient) -> KeyCh
         if provider in PROVIDER_KEY_CHECKS:
             params = {"pageSize": 1} if provider == "gemini" else None
             r = await client.get(
-                PROVIDER_KEY_CHECKS[provider],
+                PROVIDER_KEY_CHECKS[provider].format(detail=detail),
                 headers=_headers(provider, key),
                 params=params,
                 timeout=TIMEOUT_SECONDS,
@@ -89,7 +96,9 @@ async def check_key(provider: str, key: str, client: httpx.AsyncClient) -> KeyCh
         return KeyCheck(False, "unreachable", type(exc).__name__)
     if r.status_code == 200:
         return KeyCheck(True, "accepted", "HTTP 200")
-    # Gemini answers a bad key with 400 API_KEY_INVALID.
-    if r.status_code in (401, 403) or (provider == "gemini" and r.status_code == 400):
+    # Gemini and Cloudflare answer a malformed key with 400.
+    if r.status_code in (401, 403) or (
+        provider in ("gemini", "cloudflare") and r.status_code == 400
+    ):
         return KeyCheck(False, "rejected", f"HTTP {r.status_code}")
     return KeyCheck(False, "unexpected", f"HTTP {r.status_code}")

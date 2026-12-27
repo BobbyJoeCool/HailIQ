@@ -5,7 +5,8 @@
 <h1>Provider keys</h1>
 <p class="muted">Stored on Voyager in <code>data/provider-keys.json</code>. A key is never shown
 again after it's saved, apart from its last 4 characters. Free routes need a current billing
-verification after a key is replaced.</p>
+verification after a key is replaced. A <code>__paid</code> key is a second key for paid use, so
+the main one can stay free.</p>
 {% if notice %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
 {% if error %}<p class="error" role="alert">{{ error_provider }}: {{ error }}</p>{% endif %}
 {# Free profiles whose zero-overage approval is missing, incomplete or about to expire. #}
@@ -29,11 +30,19 @@ verification after a key is replaced.</p>
     </header>
     <p class="muted small">
       {% if row.is_set and row.changed_at %}Changed {{ row.changed_at }}.{% endif %}
-      {% if row.aliases %}Used by {{ row.aliases | join(", ") }}.{% else %}No alias uses it.{% endif %}
+      {% if row.detail %}{{ row.detail_label }}: {{ row.detail }}.{% endif %}
+      {% if row.aliases %}Used by {{ row.aliases | join(", ") }}.{% elif row.key_only %}Stored for later: HailIQ can't send requests here yet.{% else %}No alias uses it.{% endif %}
       {% if row.cooling %}<span class="error">Cooling down ({{ row.cooling }}s left).</span>{% endif %}
     </p>
     <form method="post" action="/admin/keys/{{ row.provider }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
+      {% if row.detail_label %}
+      <label for="detail-{{ row.provider }}">{{ row.detail_label }}</label>
+      <div class="row">
+        <input id="detail-{{ row.provider }}" name="detail" type="text" autocomplete="off"
+               spellcheck="false" required maxlength="64" value="{{ row.detail or '' }}">
+      </div>
+      {% endif %}
       <label for="key-{{ row.provider }}">{% if row.is_set %}Replace key{% else %}Set key{% endif %}</label>
       <div class="row">
         <input id="key-{{ row.provider }}" name="key" type="password" autocomplete="off"

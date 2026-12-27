@@ -5,6 +5,7 @@ No real provider is called: key checks go through an httpx.MockTransport.
 
 import json
 import logging
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -12,7 +13,12 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from hailiq import admin
-from hailiq.config import PROVIDER_KEY_CHECKS, PROVIDER_KEY_FIELDS
+from hailiq.config import (
+    KEY_ONLY_PROVIDERS,
+    KEY_SLOTS,
+    PROVIDER_KEY_CHECKS,
+    PROVIDER_KEY_FIELDS,
+)
 from hailiq.cooldown import Cooldowns, provider_key
 from hailiq.main import create_app
 from tests.conftest import CATALOG, GROQ, OPENROUTER, auth
@@ -48,7 +54,8 @@ class FakeProviders:
         if self.error:
             raise self.error
         sent = (
-            request.headers.get("authorization", "").removeprefix("Bearer ")
+            request.headers.get("authorization", "").removeprefix("Bearer ").removeprefix("Token ")
+            or request.headers.get("ocp-apim-subscription-key")
             or request.headers.get("x-goog-api-key")
             or request.headers.get("xi-api-key")
         )
@@ -137,7 +144,8 @@ def post(dash, path, **fields):
 
 def test_metered_provider_check_is_excluded():
     """Key validation uses only the supported unmetered provider endpoints."""
-    assert set(PROVIDER_KEY_FIELDS) - {"nvidia_nim"} == set(PROVIDER_KEY_CHECKS)
+    known = {*PROVIDER_KEY_FIELDS, *KEY_ONLY_PROVIDERS}
+    assert known - {"nvidia_nim"} == set(PROVIDER_KEY_CHECKS)
 
 
 def test_page_lists_every_provider_with_last4_only(dash, settings):
@@ -149,7 +157,7 @@ def test_page_lists_every_provider_with_last4_only(dash, settings):
     """
     page = dash.get("/admin/keys")
     assert page.status_code == 200
-    for provider in PROVIDER_KEY_FIELDS:
+    for provider in KEY_SLOTS:
         assert f'id="{provider}"' in page.text
     # conftest keys are short, so not even the last 4 is shown; and never the value.
     for value in ("gsk-test", "sk-or-test", "gem-test", "sk-openai-test"):
@@ -421,3 +429,142 @@ def test_audit_rows_name_the_provider_never_the_key(dash, ledger):
 
     dump = "\n".join(sqlite3.connect(ledger.path).iterdump())
     assert NEW_GROQ not in dump
+
+
+NEW_KEY = "brand-new-provider-key-0000NEWK"
+ACCOUNT = "0123456789abcdef0123456789abcdef"
+
+
+@pytest.mark.parametrize(
+    ("slot", "detail", "url"),
+    [
+        (
+            "azure",
+            "eastus",
+            "https://eastus.tts.speech.microsoft.com/cognitiveservices/voices/list",
+        ),
+        (
+            "cloudflare",
+            ACCOUNT,
+            f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/ai/models/search",
+        ),
+        ("deepgram", None, "https://api.deepgram.com/v1/projects"),
+        ("deepinfra", None, "https://api.deepinfra.com/v1/openai/models"),
+        ("speechify", None, "https://api.speechify.ai/v1/voices"),
+        ("venice", None, "https://api.venice.ai/api/v1/api_keys/rate_limits"),
+    ],
+)
+def test_key_for_a_later_provider_is_checked_and_stored(dash, settings, fake, slot, detail, url):
+    """Check and store a key HailIQ can't use yet, and say so.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        fake: Stub provider with configurable responses and captured requests.
+        slot: Key slot to fill.
+        detail: The extra value it needs, if any.
+        url: Where the key must be checked.
+    """
+    fake.good.add(NEW_KEY)
+    fields = {"key": NEW_KEY} | ({"detail": detail} if detail else {})
+    r = post(dash, f"/admin/keys/{slot}", **fields)
+    assert r.status_code == 303 and "done=stored" in r.headers["location"]
+    assert [str(call.url) for call in fake.calls] == [url]
+    page = dash.get(r.headers["location"]).text
+    assert "send requests to" in page and NEW_KEY not in page
+    settings.keystore.reload()  # what a restart reads back
+    assert settings.key_for(slot) == NEW_KEY
+    assert settings.keystore.detail(slot) == detail
+
+
+@pytest.mark.parametrize(
+    ("slot", "detail"),
+    [
+        ("azure", ""),
+        ("azure", "evil.example/x"),
+        ("cloudflare", "not-an-account"),
+        ("cloudflare", ACCOUNT + "/.."),
+    ],
+)
+def test_bad_detail_is_refused_before_any_call(dash, settings, fake, slot, detail):
+    """Never build a URL from a missing or malformed region or account ID.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        fake: Stub provider with configurable responses and captured requests.
+        slot: Key slot to fill.
+        detail: Value to refuse.
+    """
+    fake.good.add(NEW_KEY)
+    assert post(dash, f"/admin/keys/{slot}", key=NEW_KEY, detail=detail).status_code == 400
+    assert fake.calls == [] and settings.key_for(slot) is None
+
+
+@pytest.mark.parametrize("base", ["openrouter", "gemini"])
+def test_paid_key_is_kept_apart_from_the_free_one(dash, settings, fake, base):
+    """Store a paid key in its own slot, leave the free one alone, and refuse the same key twice.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        fake: Stub provider with configurable responses and captured requests.
+        base: Provider with a second slot.
+    """
+    free = settings.key_for(base)
+    r = post(dash, f"/admin/keys/{base}__paid", key=free)
+    assert r.status_code == 400 and f"already in {base}" in r.text and fake.calls == []
+    fake.good.add(NEW_KEY)
+    assert "done=saved" in post(dash, f"/admin/keys/{base}__paid", key=NEW_KEY).headers["location"]
+    assert (settings.key_for(base), settings.key_for(f"{base}__paid")) == (free, NEW_KEY)
+    r = post(dash, f"/admin/keys/{base}__paid/remove", confirm=f"{base}__paid")
+    assert r.status_code == 303
+    assert (settings.key_for(base), settings.key_for(f"{base}__paid")) == (free, None)
+
+
+def test_overlapping_saves_cannot_put_one_key_in_both_slots(dash, settings, fake, monkeypatch):
+    """Refuse a paid key that landed in the free slot while the provider was being asked.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        fake: Stub provider with configurable responses and captured requests.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+    real = admin.check_key
+
+    async def other_save_wins(*args):
+        """Save the same key to the main slot, then finish this request's check.
+
+        Args:
+            *args: The key check's arguments.
+
+        Returns:
+            The key check's result.
+        """
+        settings.keystore.set("openrouter", NEW_KEY)
+        return await real(*args)
+
+    fake.good.add(NEW_KEY)
+    monkeypatch.setattr(admin, "check_key", other_save_wins)
+    r = post(dash, "/admin/keys/openrouter__paid", key=NEW_KEY)
+    assert r.status_code == 409 and "already in openrouter" in r.text and NEW_KEY not in r.text
+    assert settings.key_for("openrouter__paid") is None
+
+
+def test_alias_on_a_custom_slot_is_listed_under_its_provider(dash):
+    """Keep an alias visible when its credential profile uses a slot without its own card.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+    """
+    gateway = dash.app.state.gateway
+    custom = {"secret_ref": "groq__free_project"}
+    profiles = {
+        name: replace(p, **custom) if p.provider == "groq" else p
+        for name, p in gateway.catalog.credentials.items()
+    }
+    gateway.catalog = replace(gateway.catalog, credentials=profiles)
+    page = dash.get("/admin/keys").text
+    card = page.split('id="groq"')[1].split("</section>")[0]
+    assert "Used by" in card and "fast" in card

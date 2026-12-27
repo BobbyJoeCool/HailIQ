@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -61,6 +62,34 @@ PROVIDER_KEY_FIELDS = {
     "elevenlabs": "elevenlabs_api_key",
 }
 
+# Providers whose key the dashboard can store, but that HailIQ can't send requests to yet.
+# models.yaml can't use them. Move one to PROVIDER_KEY_FIELDS when its calls are supported.
+KEY_ONLY_PROVIDERS = ("azure", "cloudflare", "deepgram", "deepinfra", "speechify", "venice")
+
+# Every key the dashboard manages. A "__paid" slot holds a second key for a provider whose main
+# key must stay free: models.yaml picks it with `secret_ref: openrouter__paid`.
+KEY_SLOTS = (*PROVIDER_KEY_FIELDS, "gemini__paid", "openrouter__paid", *KEY_ONLY_PROVIDERS)
+
+
+@dataclass(frozen=True)
+class KeyDetail:
+    """Describe the one extra value a provider needs next to its key. It is not a secret.
+
+    Attributes:
+        label: Name of the value, as the provider's console calls it.
+        pattern: Regular expression the whole value must match. It goes into a URL, so it must
+            not allow dots, slashes or other URL syntax.
+    """
+
+    label: str
+    pattern: str
+
+
+KEY_DETAILS = {
+    "azure": KeyDetail("Region", r"[a-z0-9]{3,30}"),  # such as eastus
+    "cloudflare": KeyDetail("Account ID", r"[0-9a-f]{32}"),
+}
+
 # Where each provider lists the models a key can use (hailiq-watch-models).
 # Gemini takes its key in a header and pages its list; the rest are OpenAI-style /models.
 PROVIDER_MODEL_LISTS = {
@@ -74,7 +103,8 @@ PROVIDER_MODEL_LISTS = {
 
 # Where the dashboard test-calls a pasted key before saving it. A GET that needs a valid key
 # and costs nothing: OpenRouter's and NVIDIA's model lists answer without one, so OpenRouter
-# uses its key-info endpoint instead.
+# uses its key-info endpoint instead, and Venice its rate limits for the same reason.
+# {detail} is the provider's KEY_DETAILS value.
 PROVIDER_KEY_CHECKS = {
     "openrouter": "https://openrouter.ai/api/v1/key",
     "groq": PROVIDER_MODEL_LISTS["groq"],
@@ -82,6 +112,13 @@ PROVIDER_KEY_CHECKS = {
     "cerebras": PROVIDER_MODEL_LISTS["cerebras"],
     "openai": PROVIDER_MODEL_LISTS["openai"],
     "elevenlabs": "https://api.elevenlabs.io/v1/models",
+    "azure": "https://{detail}.tts.speech.microsoft.com/cognitiveservices/voices/list",
+    # Needs the Workers AI permission on this account, so it checks both values together.
+    "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{detail}/ai/models/search",
+    "deepgram": "https://api.deepgram.com/v1/projects",
+    "deepinfra": "https://api.deepinfra.com/v1/openai/models",
+    "speechify": "https://api.speechify.ai/v1/voices",
+    "venice": "https://api.venice.ai/api/v1/api_keys/rate_limits",
 }
 ADMIN_KEY_MIN_LENGTH = 24
 

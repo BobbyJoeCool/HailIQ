@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-from .config import PROVIDER_KEY_FIELDS
+from .config import KEY_ONLY_PROVIDERS, PROVIDER_KEY_FIELDS
 
 TIERS = ("free", "paid")
 DATA_POLICIES = ("no-train", "may-train")
@@ -289,7 +289,8 @@ def secret_provider(ref: str) -> str | None:
         The owning provider, if the slot name is valid.
     """
     provider, sep, suffix = ref.partition("__")
-    if provider in PROVIDER_KEY_FIELDS and (not sep or PROFILE_NAME.fullmatch(suffix)):
+    known = provider in PROVIDER_KEY_FIELDS or provider in KEY_ONLY_PROVIDERS
+    if known and (not sep or PROFILE_NAME.fullmatch(suffix)):
         return provider
     return None
 
@@ -320,6 +321,8 @@ def _parse_credentials(raw: object) -> dict[str, CredentialProfile]:
         required = item.get("require_hard_zero_overage", False)
         if not isinstance(ref, str) or secret_provider(ref) != provider or provider is None:
             raise CatalogError(f"{where}: secret_ref must belong to its provider")
+        if provider in KEY_ONLY_PROVIDERS:
+            raise CatalogError(f"{where}: HailIQ can't send requests to {provider} yet")
         if not isinstance(required, bool):
             raise CatalogError(f"{where}: require_hard_zero_overage must be true or false")
         credentials[name] = CredentialProfile(provider, ref, required)
