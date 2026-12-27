@@ -916,6 +916,10 @@ def test_speechify_and_deepinfra_credit(fake, clock, provider, reply, remaining,
         (200, {"available_usd": "9", "held_usd": 0}, "check_failed"),
         (200, {"stripe_balance": -9}, "check_failed"),  # usage missing: the total would be a guess
         (200, {"stripe_balance": -9, "recent": None}, "check_failed"),
+        (200, {"available_usd": 10**400, "held_usd": 0}, "check_failed"),
+        (200, {"stripe_balance": 10**400, "recent": 0}, "check_failed"),
+        (200, {"stripe_balance": 1e308, "recent": 1e308}, "check_failed"),  # adds up to infinity
+        (503, {"error": ERROR_TEXT}, "check_failed"),
     ],
 )
 def test_speechify_and_deepinfra_never_guess(
@@ -938,3 +942,39 @@ def test_speechify_and_deepinfra_never_guess(
     assert (balance.status, balance.remaining) == (status, None)
     assert balance.http_status == http_status
     assert ERROR_TEXT not in caplog.text
+
+
+@pytest.mark.parametrize("slot", ["speechify", "deepinfra"])
+def test_speechify_and_deepinfra_unreachable(fake, clock, slot):
+    """Report a connection failure as a failed check with no HTTP status.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        slot: Key slot to read.
+    """
+    fake.error = httpx.ConnectError(ERROR_TEXT)
+    balance = read(BalanceBook(clock), slot, fake)
+    assert (balance.status, balance.http_status) == ("check_failed", None)
+
+
+def test_saved_speechify_and_deepinfra_keys_get_rows(api, dash, settings, fake):
+    """Show a saved key's balance and note in the JSON report and on the page.
+
+    Args:
+        api: API client.
+        dash: Signed-in dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        fake: Stub provider with configurable responses and captured requests.
+    """
+    settings.keystore.set("speechify", "speechify-key-1234567890")
+    settings.keystore.set("deepinfra", "deepinfra-key-1234567890")
+    fake.others[SPEECHIFY[0]] = {SPEECHIFY[2]: (200, {"available_usd": 88.62, "held_usd": 5})}
+    checklist = {"stripe_balance": -28.65, "recent": 26.29, "suspended": True}
+    fake.others[DEEPINFRA[0]] = {DEEPINFRA[2]: (200, checklist)}
+    rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
+    assert rows["speechify"]["remaining"] == 88.62
+    assert rows["deepinfra"]["remaining"] == pytest.approx(2.36)
+    page = dash.get("/admin/balances").text
+    assert "$88.62" in page and "$5.00 held" in page
+    assert "$2.36" in page and "account is suspended" in page

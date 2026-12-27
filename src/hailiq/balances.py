@@ -119,9 +119,15 @@ def _number(value) -> float:
     Raises:
         TypeError: The field is not a finite numeric value.
     """
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, int | float):
         raise TypeError("not a number")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:  # JSON allows whole numbers too big for a float
+        raise TypeError("not a number") from None
+    if not math.isfinite(number):
+        raise TypeError("not a number")
+    return number
 
 
 async def read_openrouter(client: httpx.AsyncClient, key: str, now: float) -> Reading:
@@ -314,7 +320,7 @@ async def read_deepinfra(client: httpx.AsyncClient, key: str, now: float) -> Rea
     try:
         # Both are dollars. `stripe_balance` is what the account owes, so prepaid funds are
         # negative. It only moves when an invoice is made; `recent` is the usage since then.
-        owed = _number(body["stripe_balance"]) + _number(body["recent"])
+        owed = _number(_number(body["stripe_balance"]) + _number(body["recent"]))
         suspended = body.get("suspended") is True
     except (KeyError, TypeError):
         raise creditlib.CheckFailed("credit_check_failed", 200) from None
