@@ -18,7 +18,7 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>mkdir -p "$HOME/Backups/HailIQ" &amp;&amp; /usr/bin/rsync -a --exclude .lock voyager:hailiq/data/backups/ "$HOME/Backups/HailIQ/" &amp;&amp; /usr/bin/find "$HOME/Backups/HailIQ" -name '*.db' -mtime +90 -delete</string>
+    <string>mkdir -p "$HOME/Backups/HailIQ" &amp;&amp; /usr/bin/rsync -a --exclude .lock voyager:hailiq/data/backups/ "$HOME/Backups/HailIQ/" &amp;&amp; /usr/bin/find "$HOME/Backups/HailIQ" \( -name '*.db' -o -name 'models-*.yaml' \) -mtime +90 -delete</string>
   </array>
   <key>StartCalendarInterval</key>
   <dict>

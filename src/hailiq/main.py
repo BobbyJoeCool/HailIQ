@@ -27,7 +27,7 @@ from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
 from .auth import require_admin, require_app
 from .balances import balances_report
 from .billing import verification_issues
-from .catalog import Catalog, load_catalog, secret_provider
+from .catalog import Catalog, read_catalog, secret_provider
 from .config import Settings, get_settings
 from .cooldown import Cooldowns
 from .db import Ledger, parse_since
@@ -66,7 +66,10 @@ def create_app(
     settings = settings or get_settings()
     # Fail fast at startup if the config is broken.
     keystore = settings.attach_keystore()
-    catalog = catalog or load_catalog(settings.models_file)
+    if catalog is None:
+        catalog, loaded = read_catalog(settings.models_file)
+        # deploy/push-models.sh reads this to tell whether HailIQ has used a pushed catalog.
+        log.info("Config loaded: models.yaml %s", loaded)
     registry = registry if registry is not None else AppRegistry.from_file(settings.apps_file)
     # Say loudly at startup when free routes will be skipped for lack of a billing approval,
     # since the requests themselves only show "billing_unverified" attempts.
@@ -80,7 +83,7 @@ def create_app(
             Whether the new configuration was installed successfully.
         """
         try:
-            new_catalog = load_catalog(settings.models_file)
+            new_catalog, digest = read_catalog(settings.models_file)
             new_registry = AppRegistry.from_file(settings.apps_file, reload=True)
             old_keys = keystore.identities()
             keystore.reload()  # last: it commits as it succeeds
@@ -99,7 +102,10 @@ def create_app(
             app.state.balances.forget(provider)
             app.state.gateway.cooldowns.clear_provider(provider)
         log.info(
-            "Config reloaded: %d aliases, %d apps", len(new_catalog.aliases), len(new_registry)
+            "Config reloaded: %d aliases, %d apps, models.yaml %s",
+            len(new_catalog.aliases),
+            len(new_registry),
+            digest,
         )
         return True
 

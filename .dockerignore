@@ -5,6 +5,8 @@
 .env.*
 data
 config/apps.yaml
+config/models.yaml
+config/models.yaml.*
 DevNotes
 CLAUDE.md
 tests

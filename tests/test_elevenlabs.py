@@ -15,6 +15,7 @@ from hailiq import credits, transcribe
 from hailiq.catalog import CatalogError, CreditPlan, parse_catalog
 
 from .conftest import ELEVEN, ELEVEN_PLAN, ELEVEN_REPLY, GOOD_KEY, auth, err
+from .test_catalog import PRIVATE_MODELS, needs_private_models
 
 URL = "/v1/audio/transcriptions"
 RESET = int(datetime(2027, 1, 10, tzinfo=UTC).timestamp())
@@ -528,13 +529,12 @@ def catalog_with(providers, transcription):
 SCRIBE = {"scribe": [{"model": "elevenlabs/s", "tier": "free"}]}
 
 
-def test_repo_scribe_alias_is_elevenlabs_only_with_a_plan():
+@needs_private_models
+def test_private_scribe_alias_is_elevenlabs_only_with_a_plan():
     """Check that the catalog's Scribe alias uses ElevenLabs and a credit plan."""
     from hailiq.catalog import load_catalog
 
-    from .test_catalog import REPO_MODELS
-
-    catalog = load_catalog(REPO_MODELS)
+    catalog = load_catalog(PRIVATE_MODELS)
     assert {e.provider for e in catalog.transcription["scribe"]} == {"elevenlabs"}
     assert catalog.credit_plans["elevenlabs"].credits_per_minute > 0
     assert all(e.tier == "free" for e in catalog.transcription["scribe"])

@@ -10,7 +10,7 @@ HailIQ is a small self-hosted service that every one of my apps calls for AI ins
 
 | | |
 | --- | --- |
-| **Implemented** | Chat endpoint with streaming; model aliases from `config/models.yaml`; fallback with per-model cooldowns; cost modes (`free`, `free-first`, `paid`) with a monthly cap; privacy levels (`open`, `no-train`); per-app keys and defaults; `GET /v1/models`; a SQLite log of every request and attempt (no content); config reload on SIGHUP; tool calling for agent apps (requests that send `tools` go only to models tagged `tools: true`, and an `agent` alias); the `hailiq-new-key` and `hailiq-check-models` commands (`--tools` checks which models can call tools); a private Docker network for app containers on the same host. Since v1.0: `GET /usage` behind an admin key (spend, errors and busy models per app and model); a fuller `/health` (log writable, cooldown counts); scheduled jobs for nightly backups with restore (`hailiq-backup`), down and spend alerts through ntfy (`hailiq-alert`), and a weekly model report that finds retired and new models and suggests a `models.yaml` change (`hailiq-watch-models`); CI that runs ruff and pytest on every push (see [deploy/OPERATIONS.md](deploy/OPERATIONS.md)). Since v1.1: the admin dashboard at `/admin` for provider keys, apps and usage (see below). All of this runs on Voyager. Not released yet: `POST /v1/audio/transcriptions` with Groq's hosted Whisper and ElevenLabs Scribe with speaker labels and a monthly credit check, and support for Gemini Transcribe 1 (not yet run against the live API; see Transcription below); provider balances on the dashboard and at `GET /balances`. |
+| **Implemented** | Chat endpoint with streaming; model aliases from `config/models.yaml`; fallback with per-model cooldowns; cost modes (`free`, `free-first`, `paid`) with a monthly cap; privacy levels (`open`, `no-train`); per-app keys and defaults; `GET /v1/models`; a SQLite log of every request and attempt (no content); config reload on SIGHUP; tool calling for agent apps (requests that send `tools` go only to models tagged `tools: true`, and an `agent` alias); the `hailiq-new-key` and `hailiq-check-models` commands (`--tools` checks which models can call tools); a private Docker network for app containers on the same host. Since v1.0: `GET /usage` behind an admin key (spend, errors and busy models per app and model); a fuller `/health` (log writable, cooldown counts); scheduled jobs for nightly backups of the log (with restore) and `models.yaml` (`hailiq-backup`), down and spend alerts through ntfy (`hailiq-alert`), and a weekly model report that finds retired and new models and suggests a `models.yaml` change (`hailiq-watch-models`); CI that runs ruff and pytest on every push (see [deploy/OPERATIONS.md](deploy/OPERATIONS.md)). Since v1.1: the admin dashboard at `/admin` for provider keys, apps and usage (see below). All of this runs on Voyager. Not released yet: `POST /v1/audio/transcriptions` with Groq's hosted Whisper and ElevenLabs Scribe with speaker labels and a monthly credit check, and support for Gemini Transcribe 1 (not yet run against the live API; see Transcription below); provider balances on the dashboard and at `GET /balances`. |
 | **Tested** | The pytest suite runs with providers mocked (real LiteLLM response objects) and no network, covering fallback order, cooldowns, every mode, the cap, the privacy filter, tool routing, streaming, the dashboard (sign-in, CSRF, key checks, app changes, usage, provider balances), transcription (response shape, speaker labels, upload limits, the ElevenLabs credit check, fallback, the privacy filter, what is logged, and the real LiteLLM requests to Groq, ElevenLabs and Gemini on a mock transport), and the OpenAI Python SDK in both normal and streaming use, tool calls and transcription included. On Voyager, `hailiq-check-models` reached models at Groq, Cerebras, Gemini, OpenRouter, NVIDIA and OpenAI; with a missing model first in `fast` a real request still answered from the next model; 13 models passed the tool-call check, and every `agent` model accepted tool conversations started by every other one, so fallback can switch provider partway through an agent's turn. |
 | **Planned** | An alert when a provider balance runs low ([#38](https://github.com/BobbyJoeCool/HailIQ/issues/38)); a speech endpoint; my apps connected to HailIQ. |
 
@@ -105,7 +105,7 @@ of the host's intake slots before parsing (`HAILIQ_MAX_AUDIO_INFLIGHT`, 4 by def
 | Models | The newest weekly model report in full: which free models are down and why, which were only busy or slow when checked, which are gone at their provider, new models, and any suggested `models.yaml` change. "Run model check now" runs the weekly check on the spot. |
 | Overview | App and key counts, the outcome of the newest model check, and the audit log: every sign-in and change, with what was changed but never a key. |
 
-Sessions live in memory (a restart signs you out), expire after an hour idle or 8 hours, and every form carries a CSRF token and must come from the dashboard's own origin. Five failed sign-ins lock that client out for 15 minutes. `models.yaml` is not edited from the dashboard: it stays in git.
+Sessions live in memory (a restart signs you out), expire after an hour idle or 8 hours, and every form carries a CSRF token and must come from the dashboard's own origin. Five failed sign-ins lock that client out for 15 minutes. `models.yaml` is not edited from the dashboard.
 
 ## API
 
@@ -157,6 +157,7 @@ Needs [uv](https://docs.astral.sh/uv/); it installs Python 3.12 itself.
 
 ```bash
 uv sync
+cp config/models.example.yaml config/models.yaml   # then choose your models
 cp .env.example .env                    # add provider keys; for this local run set
                                         # HAILIQ_CONFIG_DIR=config, HAILIQ_DB_PATH=data/hailiq.db
 uv run hailiq-new-key myapp --file config/apps.yaml   # prints the app key once
@@ -188,11 +189,11 @@ A new app starts on `mode: free`, `privacy: no-train` and no paid use. Change th
 
 ## Add or change a model
 
-Models live only in `config/models.yaml`, in git. Each entry needs a `tier` (`free` or `paid`) and a `data` tag. Use `may-train` unless the
+Models live only in `config/models.yaml`, which git ignores; `config/models.example.yaml` shows the shape. Each entry needs a `tier` (`free` or `paid`) and a `data` tag. Use `may-train` unless the
 provider's API terms say otherwise. Bind free entries to a verified credential profile and use
 `capabilities` on transcription entries for their supported optional speech features.
 
-1. Edit `config/models.yaml`, then on the server: `git pull && docker compose kill -s HUP hailiq`. A file that doesn't parse is rejected and the running config is kept (check `docker compose logs hailiq`).
+1. Edit `config/models.yaml`, then send it to the server with `deploy/push-models.sh`. It checks the file, keeps the replaced one as `config/models.yaml.previous` and reloads HailIQ. (Editing on the server itself? Run `docker compose kill -s HUP hailiq`. A file that doesn't parse is rejected and the running config is kept.)
 2. Check it: `docker compose exec hailiq hailiq-check-models --alias <alias>`, and `--tools` before tagging a model `tools: true`.
 
 The weekly model report (`hailiq-watch-models`) separates confirmed model-not-found results from unconfirmed absences and lists newly discovered models. Adding a new provider is a code change: its key field and key check in `config.py`, `.env.example`, and its `data` tag reviewed.

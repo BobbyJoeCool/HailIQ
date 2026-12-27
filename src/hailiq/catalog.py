@@ -3,6 +3,7 @@
 Chat aliases live under `aliases:`, transcription aliases under `transcription:`. The two never
 mix: a chat alias can't be sent audio, and a transcription alias can't be sent messages."""
 
+import hashlib
 import math
 import re
 from dataclasses import dataclass, field
@@ -216,15 +217,40 @@ def load_catalog(path: Path) -> Catalog:
         OSError: The file cannot be read.
         yaml.YAMLError: The file is malformed YAML.
     """
+    return read_catalog(path)[0]
+
+
+def read_catalog(path: Path) -> tuple[Catalog, str]:
+    """Read the model catalog, and identify the exact file contents it came from.
+
+    Args:
+        path: Path to the model catalog.
+
+    Returns:
+        The catalog, and the first 16 characters of the file's SHA-256 digest, which
+        deploy/push-models.sh looks for in the log.
+
+    Raises:
+        CatalogError: The file is missing or violates catalog rules.
+        OSError: The file cannot be read.
+        UnicodeDecodeError: The file is not UTF-8 text.
+        yaml.YAMLError: The file is malformed YAML.
+    """
     if not path.exists():
-        raise CatalogError(f"Model catalog not found: {path}")
+        raise CatalogError(
+            f"Model catalog not found: {path}. Copy config/models.example.yaml to "
+            "config/models.yaml and edit it."
+        )
+    # Read once, so the digest always describes the catalog that was parsed, even if the file is
+    # replaced meanwhile.
+    raw = path.read_bytes()
     try:
-        data = load_yaml(path.read_text()) or {}
+        data = load_yaml(raw.decode()) or {}
     except CatalogError as exc:
         raise CatalogError(f"models.yaml: {exc}") from None
     if not isinstance(data, dict):
         raise CatalogError("models.yaml: expected a mapping at the top level")
-    return parse_catalog(data)
+    return parse_catalog(data), hashlib.sha256(raw).hexdigest()[:16]
 
 
 def _number(data: dict, key: str, default: float, minimum: float = 0.0) -> float:

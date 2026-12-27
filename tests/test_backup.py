@@ -5,7 +5,7 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
-from hailiq.backup import BackupError, backup, restore
+from hailiq.backup import BackupError, backup, backup_models, main, restore
 from hailiq.db import Ledger, RequestRecord
 from hailiq.main import create_app
 from tests.conftest import CATALOG, auth
@@ -202,3 +202,54 @@ def test_backups_use_their_own_staging_file(tmp_path, settings, ledger):
     backup(settings.hailiq_db_path, folder, today="2026-12-13")
     assert count(folder / "hailiq-2026-12-13.db") == 1
     assert not list(folder.glob(".hailiq-*.partial"))
+
+
+def test_backup_copies_the_model_catalog(tmp_path):
+    """Copy models.yaml unchanged and keep only the newest copies, apart from the log's.
+
+    Args:
+        tmp_path: Temporary test directory.
+    """
+    models = tmp_path / "models.yaml"
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    (folder / "hailiq-2026-12-01.db").write_text("a log backup")
+    for day in range(1, 5):
+        models.write_text(f"# day {day}\nnot: [valid")
+        path = backup_models(models, folder, keep=2, today=f"2026-12-{day:02d}")
+    assert path.read_text() == "# day 4\nnot: [valid"
+    assert sorted(p.name for p in folder.iterdir() if p.name != ".lock") == [
+        "hailiq-2026-12-01.db",
+        "models-2026-12-03.yaml",
+        "models-2026-12-04.yaml",
+    ]
+
+
+def test_command_backs_up_each_file_without_the_other(ledger, settings, monkeypatch):
+    """Alert when either file is missing, but still back up the other one.
+
+    Args:
+        ledger: Isolated SQLite ledger used for the test records.
+        settings: Isolated gateway settings and temporary data paths.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+    alerts = []
+    monkeypatch.setattr("hailiq.backup.get_settings", lambda: settings)
+    monkeypatch.setattr("hailiq.backup.notify", lambda _s, *args, **kw: alerts.append(args))
+    record(ledger)
+    folder = settings.data_dir / "backups"
+
+    assert main([]) == 1
+    assert len(list(folder.glob("hailiq-*.db"))) == 1
+    assert "No model catalog" in alerts[0][1]
+
+    settings.models_file.write_text("aliases: {}")
+    assert main([]) == 0
+    [copy] = folder.glob("models-*.yaml")
+    assert copy.stat().st_mode & 0o777 == 0o644  # the server's user copies it off the machine
+    assert len(alerts) == 1
+
+    copy.unlink()
+    monkeypatch.setattr(settings, "hailiq_db_path", settings.data_dir / "gone.db")
+    assert main([]) == 1
+    assert copy.exists() and "No request log" in alerts[1][1]

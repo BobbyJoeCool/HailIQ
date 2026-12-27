@@ -1,0 +1,66 @@
+# Example model catalog. Copy it to config/models.yaml, which git ignores, and edit that:
+#   cp config/models.example.yaml config/models.yaml
+# Reload after an edit: docker compose kill -s HUP hailiq
+# Test every model: docker compose exec hailiq hailiq-check-models
+#
+# tier: free | paid      (paid needs paid_allowed on the app, and stays under the monthly cap)
+# data: no-train | may-train
+#   no-train  = the provider's API terms say it does not train models on your prompts. It does
+#               NOT mean zero retention. Check the terms and your own account settings.
+#   may-train = it might (free tiers often do). When unsure, use may-train.
+# Requests with privacy: no-train never reach a may-train model, even during fallback.
+#
+# Free routes need a current verification that the provider can't bill the key for overage:
+# see deploy/OPERATIONS.md, "Verifying free credentials".
+# tools: true            (optional) the model returns valid tool calls. Only these models get
+#                        requests that send tools. Set it from hailiq-check-models --tools.
+
+cooldown_seconds: 300          # skip a model this long after a rate limit, quota error or timeout
+request_timeout_seconds: 60
+monthly_paid_cap_usd: 5.00
+total_timeout_seconds: 120     # one deadline for a request across all its fallback attempts
+paid_max_output_tokens: 8192   # paid calls get this output limit unless they ask for less
+transcription_timeout_seconds: 1800  # one deadline for an audio request across its attempts
+
+# Default data policy per provider; a model entry can override it.
+providers:
+  groq:   { data: no-train }
+  openai: { data: no-train }
+  gemini: { data: may-train }
+  # ElevenLabs needs a credit plan: HailIQ checks what's left this month before each upload.
+  elevenlabs: { data: may-train, credits_per_minute: 66.7, reserve_minutes: 5 }
+
+credentials:
+  groq_free: { provider: groq, secret_ref: groq, require_hard_zero_overage: true }
+  gemini_free: { provider: gemini, secret_ref: gemini, require_hard_zero_overage: true }
+  elevenlabs_free: { provider: elevenlabs, secret_ref: elevenlabs, require_hard_zero_overage: true }
+  openai_paid: { provider: openai, secret_ref: openai }
+
+# Order matters: HailIQ tries each model in turn. Model IDs change often, so check these
+# against each provider's list before using them.
+aliases:
+  fast:
+    - { model: groq/openai/gpt-oss-20b, tier: free, credential: groq_free, tools: true }
+    - { model: gemini/gemini-3.5-flash-lite, tier: free, credential: gemini_free, tools: true }
+    - { model: openai/gpt-mini-latest, tier: paid, credential: openai_paid, tools: true }
+
+  smart:
+    - { model: groq/openai/gpt-oss-120b, tier: free, credential: groq_free, tools: true }
+    - { model: gemini/gemini-3.5-flash-lite, tier: free, credential: gemini_free, tools: true }
+
+  cheap:
+    - { model: groq/openai/gpt-oss-20b, tier: free, credential: groq_free, tools: true }
+    - { model: gemini/gemini-3.5-flash-lite, tier: free, credential: gemini_free, tools: true }
+
+  # For agent apps that send tools: every model here must be tools: true.
+  agent:
+    - { model: groq/openai/gpt-oss-120b, tier: free, credential: groq_free, tools: true }
+    - { model: gemini/gemini-3.5-flash-lite, tier: free, credential: gemini_free, tools: true }
+
+# Audio to text: POST /v1/audio/transcriptions. These aliases take audio only; chat aliases
+# above take messages only. Paid transcription models aren't supported yet.
+transcription:
+  whisper:
+    - { model: groq/whisper-large-v3-turbo, tier: free, credential: groq_free, capabilities: [prompt] }
+  scribe:
+    - { model: elevenlabs/scribe_v3, tier: free, credential: elevenlabs_free, capabilities: [diarization, num_speakers] }
