@@ -19,7 +19,7 @@ from starlette.types import Receive, Scope, Send
 from . import credits as creditlib
 from . import providers, transcribe
 from .apps import App
-from .billing import route_key
+from .billing import key_slot, route_key
 from .catalog import Catalog, ModelEntry
 from .config import Settings
 from .cooldown import Cooldowns, model_key, provider_key
@@ -287,7 +287,7 @@ def operational_key(gw: Gateway, entry: ModelEntry) -> tuple[str | None, str]:
         The credential or an outcome explaining why it cannot be used.
     """
     if gw.cooldowns.blocked(model_key(entry.model)) or gw.cooldowns.blocked(
-        provider_key(entry.provider)
+        provider_key(key_slot(entry, gw.catalog))
     ):
         return None, "skipped_cooldown"
     return route_key(entry, gw.settings, gw.catalog)
@@ -573,7 +573,9 @@ async def _hold_credits(gw, job, entry, api_key, attempts, record, carry, deadli
             log.error(
                 "Gateway key for %s was rejected: replace it on the dashboard", entry.provider
             )
-            gw.cooldowns.block(provider_key(entry.provider), gw.catalog.cooldown_seconds)
+            gw.cooldowns.block(
+                provider_key(key_slot(entry, gw.catalog)), gw.catalog.cooldown_seconds
+            )
     return None
 
 
@@ -620,15 +622,24 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 attempts.append(Attempt(entry.model, "no_price"))
                 continue
             reservation_id = uuid.uuid4().hex
+            slot = key_slot(entry, gw.catalog)
+            store = gw.settings.keystore
+            limit = store.limit_for(slot) if store else None
+            refused = "cap_reached"
             try:
                 admitted = await gw.ledger.reserve_paid(
-                    reservation_id, estimate, gw.catalog.monthly_paid_cap_usd
+                    reservation_id, estimate, gw.catalog.monthly_paid_cap_usd, slot, limit
                 )
+                # Only to name the reason: the reservation itself checked both limits.
+                if not admitted and limit is not None:
+                    spent = (await gw.ledger.slot_spend()).get(slot, 0.0)
+                    if spent + estimate > limit:
+                        refused = "key_limit_reached"
             except sqlite3.Error:
                 log.error("Spend log unreadable: paid calls are refused until it works")
                 admitted = False
             if not admitted:
-                attempts.append(Attempt(entry.model, "cap_reached"))
+                attempts.append(Attempt(entry.model, refused))
                 continue
             reserved = estimate
             remaining = deadline - time.monotonic()
@@ -817,6 +828,9 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
     elif "cap_reached" in outcomes:
         status, code = 402, "paid_cap_reached"
         message = "The monthly paid spending cap leaves no room for this request."
+    elif "key_limit_reached" in outcomes:
+        status, code = 402, "key_limit_reached"
+        message = "The provider key's monthly spend limit leaves no room for this request."
     else:
         tried = ", ".join(f"{a.model} ({a.outcome})" for a in attempts)
         status, code = 503, "all_models_failed"
@@ -843,7 +857,7 @@ def _cool_down(gw: Gateway, entry: ModelEntry, failure: providers.Failure) -> No
     if failure.cooldown == "model":
         gw.cooldowns.block(model_key(entry.model), gw.catalog.cooldown_seconds)
     elif failure.cooldown == "provider":
-        gw.cooldowns.block(provider_key(entry.provider), gw.catalog.cooldown_seconds)
+        gw.cooldowns.block(provider_key(key_slot(entry, gw.catalog)), gw.catalog.cooldown_seconds)
 
 
 async def _next_chunk(iterator, entry: ModelEntry, deadline: float) -> dict[str, Any]:

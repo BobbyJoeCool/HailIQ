@@ -71,6 +71,10 @@ KEY_ONLY_PROVIDERS = ("azure", "cloudflare", "deepgram", "deepinfra", "speechify
 KEY_SLOTS = (*PROVIDER_KEY_FIELDS, "gemini__paid", "openrouter__paid", *KEY_ONLY_PROVIDERS)
 
 
+# Highest monthly spend limit the dashboard accepts for one key, in dollars: catches typos.
+MAX_KEY_LIMIT_USD = 10_000
+
+
 @dataclass(frozen=True)
 class KeyDetail:
     """Describe the one extra value a provider needs next to its key. It is not a secret.

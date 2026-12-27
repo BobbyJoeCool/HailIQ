@@ -12,6 +12,10 @@
 #
 # Free routes need a current verification that the provider can't bill the key for overage:
 # see deploy/OPERATIONS.md, "Verifying free credentials".
+# price: { input: 0.10, output: 0.50 }
+#                        (optional, paid chat models) dollars per million tokens. Needed when
+#                        LiteLLM has no price for the model or lists it at $0. On OpenRouter it is
+#                        also the most a host may charge.
 # tools: true            (optional) the model returns valid tool calls. Only these models get
 #                        requests that send tools. Set it from hailiq-check-models --tools.
 

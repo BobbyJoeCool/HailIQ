@@ -57,6 +57,7 @@ nav a[aria-current=page] { font-weight: 650; text-decoration: none; color: var(-
 .pill-bad { color: var(--bad); border-color: currentColor; }
 button.danger { background: var(--bad); }
 details { margin-top: .75rem; }
+.check { display: flex; gap: .5rem; align-items: baseline; }
 summary { cursor: pointer; color: var(--muted); font-size: .9rem; }
 select { padding: .45rem .5rem; font: inherit; border: 1px solid var(--line); border-radius: 6px;
   background: var(--panel); color: var(--fg); }

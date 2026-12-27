@@ -113,8 +113,9 @@ limit. A free allowance, spend alert or credit display alone does not establish 
 Use the paid tier for chat endpoints that can bill after credits run out. Paid transcription
 is currently unsupported.
 
-Record a verification for each eligible profile after saving its key. For example, after
-checking all the endpoints assigned to `groq_free`:
+Record it by ticking **Free** on the key's card on the Provider keys page. That covers every free
+model that uses the key, takes effect at once, and makes HailIQ refuse paid calls with that key.
+Unticking it turns those free models off. The command does the same for one profile:
 
 ```bash
 docker compose exec hailiq hailiq-check-models --confirm-zero-overage groq_free
@@ -131,6 +132,18 @@ can use the dashboard-managed provider slot, or a separate slot such as `groq__f
 in `data/provider-keys.json` for a different account. Set that profile's `secret_ref` to
 the named slot and manage its credential in the mode-600 file on Voyager. Keep provider-side
 hard spend limits on paid accounts where the provider supports them.
+
+## Spending limits
+
+Each key on the Provider keys page can have a monthly limit in dollars. HailIQ counts the most a
+call could cost before sending it, and refuses it if that doesn't fit under the key's limit or under
+`monthly_paid_cap_usd`, which covers all paid use. Months are UTC. A limit counts only what HailIQ
+spends with that key, from the version that added limits on; it doesn't change the provider's own
+limit. Going back to an older HailIQ version drops these limits.
+
+A paid model needs a known price. LiteLLM lists many, but not all, and some at $0, which HailIQ
+refuses. Give those a `price` in `models.yaml`, in dollars per million tokens. For OpenRouter that is
+also the most HailIQ lets a host charge.
 
 ## The jobs
 

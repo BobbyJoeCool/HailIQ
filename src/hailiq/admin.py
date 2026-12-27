@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import logging
 import secrets
+import sqlite3
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -33,13 +34,13 @@ from . import __version__
 from . import keys as appkeys
 from .apps import MODES, PRIVACY_LEVELS, AppRegistry
 from .balances import BalanceBook, balances_report
-from .billing import verification_issues
+from .billing import free_routes, verification_issues
 from .catalog import secret_provider
 from .config import KEY_DETAILS, KEY_ONLY_PROVIDERS, KEY_SLOTS
 from .cooldown import provider_key
 from .db import now_iso
 from .keycheck import check_key
-from .keystore import KeyStoreError, clean_detail, clean_key
+from .keystore import KeyStoreError, clean_detail, clean_key, clean_limit
 from .modelcheck import ModelCheck
 from .reports import latest
 from .usage import usage_report
@@ -620,10 +621,13 @@ async def run_model_check(
 # --- provider keys -------------------------------------------------------------
 
 KEY_NOTICES = {
-    "saved": "The provider accepted the new {provider} key. Free routes need billing verification.",
+    "saved": "The provider accepted the new {provider} key. If it can't be charged, "
+    "tick Free on its card.",
     "stored": "The provider accepted the new {provider} key. It is stored for later: HailIQ can't "
     "send requests to {provider} yet.",
     "unchecked": "The {provider} key is saved. Verify it in the provider console before use.",
+    "free": "The {provider} key is marked Free. HailIQ won't make paid calls with it.",
+    "billing": "The billing settings for {provider} are saved.",
     "removed": "The {provider} key is removed. Models from {provider} are skipped until a key "
     "is set again.",
 }
@@ -682,6 +686,16 @@ async def keys_page(
         shown = (slot if slot in KEY_SLOTS else secret_provider(slot) for slot in slots)
         for slot in dict.fromkeys(shown):
             used_by.setdefault(slot, []).append(alias)
+    issues = verification_issues(gw.catalog, state.settings)
+    # Keys whose confirmation is missing, incomplete or over: shown unticked, to be ticked again.
+    unconfirmed = {
+        gw.catalog.credentials[i.profile].secret_ref for i in issues if i.state != "expiring"
+    }
+    try:
+        spent = await gw.ledger.slot_spend()
+    except sqlite3.Error:  # the page must still open: it is where keys get replaced
+        log.error("Spend log unreadable: spend per key is missing from the keys page")
+        spent = {}
     rows = [
         {
             "provider": k.provider,
@@ -689,7 +703,13 @@ async def keys_page(
             "last4": k.last4,
             "changed_at": k.changed_at,
             "aliases": used_by.get(k.provider, []),
-            "cooling": active.get(provider_key(secret_provider(k.provider))),
+            "cooling": active.get(provider_key(k.provider)),
+            # A slot made for paid use can't be marked free.
+            "can_be_free": not k.provider.endswith("__paid"),
+            "free": k.free and k.provider not in unconfirmed,
+            "free_until": k.free_until,
+            "limit": k.limit_usd,
+            "spent": spent.get(k.provider, 0.0),
             "detail": k.detail,
             "detail_label": KEY_DETAILS[k.provider].label if k.provider in KEY_DETAILS else None,
             "key_only": k.provider in KEY_ONLY_PROVIDERS,
@@ -706,9 +726,8 @@ async def keys_page(
             "notice": notice,
             "error": error,
             "error_provider": error_provider,
-            "approvals": [
-                issue.message() for issue in verification_issues(gw.catalog, state.settings)
-            ],
+            "approvals": [issue.message() for issue in issues],
+            "cap": gw.catalog.monthly_paid_cap_usd,
         },
         status=status,
     )
@@ -801,7 +820,7 @@ async def set_key(
             error_provider=provider,
             status=500,
         )
-    gw.cooldowns.clear_provider(base)
+    gw.cooldowns.clear_provider(provider)
     request.app.state.balances.forget(provider)  # the balance belonged to the old key
     await audit(
         request, "key_set", result.outcome if result.outcome == "unchecked" else "ok", provider
@@ -811,6 +830,59 @@ async def set_key(
         done = "unchecked"
     else:
         done = "stored" if provider in KEY_ONLY_PROVIDERS else "saved"
+    return RedirectResponse(f"/admin/keys?done={done}&provider={provider}", status_code=303)
+
+
+@router.post("/keys/{provider}/billing")
+async def set_billing(
+    request: Request,
+    provider: str,
+    session: Annotated[Session, Depends(current_session)],
+    form: Annotated[dict, Depends(checked_form)],
+):
+    """Mark a key as free, or set its monthly spend limit. Takes effect at once.
+
+    Args:
+        request: Incoming ASGI request.
+        provider: Key slot.
+        session: Authenticated admin session.
+        form: Validated dashboard form fields: `free`, `limit` and `changed_at`.
+
+    Returns:
+        A redirect after saving or a page explaining why nothing changed.
+
+    Raises:
+        FormError: The slot is unknown.
+        sqlite3.Error: The action cannot be audited.
+    """
+    provider = _known_provider(provider)
+    state = request.app.state
+    free = "free" in form  # an unticked checkbox isn't sent at all
+    try:
+        if free and provider.endswith("__paid"):
+            raise KeyStoreError("This slot is for a paid key, so it can't be marked Free.")
+        state.settings.keystore.set_billing(
+            provider,
+            changed_at=form.get("changed_at", ""),
+            free=free,
+            limit_usd=None if free else clean_limit(form.get("limit", "")),
+            routes=free_routes(provider, state.gateway.catalog),
+        )
+    except (KeyStoreError, OSError) as exc:
+        failed = isinstance(exc, OSError)
+        await audit(request, "key_billing", "write_failed" if failed else "invalid", provider)
+        if failed:
+            log.error("Billing settings for %s not saved: %s", provider, type(exc).__name__)
+        return await keys_page(
+            request,
+            session,
+            error="Couldn't write the change to disk. Nothing changed." if failed else str(exc),
+            error_provider=provider,
+            status=500 if failed else 400,
+        )
+    await audit(request, "key_free" if free else "key_billing", "ok", provider)
+    log.info("Billing settings for %s changed from the dashboard", provider)
+    done = "free" if free else "billing"
     return RedirectResponse(f"/admin/keys?done={done}&provider={provider}", status_code=303)
 
 
@@ -858,7 +930,7 @@ async def remove_key(
             status=500,
         )
     request.app.state.balances.forget(provider)
-    request.app.state.gateway.cooldowns.clear_provider(secret_provider(provider))
+    request.app.state.gateway.cooldowns.clear_provider(provider)
     await audit(request, "key_remove", "ok" if removed else "not_set", provider)
     if removed:
         log.info("Key for %s removed from the dashboard", provider)

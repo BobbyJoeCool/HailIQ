@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS paid_reservations (
   attempt_id TEXT PRIMARY KEY,
   period TEXT NOT NULL,
   amount_microusd INTEGER NOT NULL,
-  settled INTEGER NOT NULL DEFAULT 0
+  settled INTEGER NOT NULL DEFAULT 0,
+  slot TEXT  -- provider key slot the call used, for that key's own limit
 );
 CREATE INDEX IF NOT EXISTS idx_paid_period ON paid_reservations(period);
 CREATE TABLE IF NOT EXISTS paid_restore_blocks (period TEXT PRIMARY KEY);
@@ -136,6 +137,28 @@ def microusd(amount: float, *, cap: bool = False) -> int:
         (Decimal(str(amount)) * MICRODOLLARS).to_integral_value(
             rounding=ROUND_FLOOR if cap else ROUND_CEILING
         )
+    )
+
+
+def _slot_used(conn: sqlite3.Connection, period: str) -> dict[str, int]:
+    """Total the committed and pending spend of each provider key.
+
+    Args:
+        conn: Open ledger connection.
+        period: UTC start of the month.
+
+    Returns:
+        Microdollars by key slot.
+
+    Raises:
+        sqlite3.Error: The reservations cannot be read.
+    """
+    return dict(
+        conn.execute(
+            "SELECT slot, SUM(amount_microusd) FROM paid_reservations"
+            " WHERE period = ? AND slot IS NOT NULL GROUP BY slot",
+            (period,),
+        ).fetchall()
     )
 
 
@@ -236,6 +259,10 @@ class Ledger:
             if "billing_id" not in have:
                 conn.execute("ALTER TABLE requests ADD COLUMN billing_id TEXT")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_id ON requests(billing_id)")
+            # Logs from before per-key limits: older reservations don't say which key they used.
+            have = {row[1] for row in conn.execute("PRAGMA table_info(paid_reservations)")}
+            if "slot" not in have:
+                conn.execute("ALTER TABLE paid_reservations ADD COLUMN slot TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         """Open a database connection with a bounded lock wait.
@@ -350,13 +377,17 @@ class Ledger:
         ).fetchone()[0]
         return attempts + unreserved
 
-    def _reserve_paid(self, attempt_id: str, amount: int, cap: int) -> bool:
+    def _reserve_paid(
+        self, attempt_id: str, amount: int, cap: int, slot: str | None, slot_cap: int | None
+    ) -> bool:
         """Admit a single attempt under the same database write lock as settlement.
 
         Args:
             attempt_id: Unique identity of the intended dispatch.
             amount: Worst-case microdollar charge.
             cap: Maximum microdollars for the current UTC month.
+            slot: Provider key slot the call will use.
+            slot_cap: That key's own maximum microdollars for the month, if it has one.
 
         Returns:
             Whether the caller can dispatch this attempt.
@@ -370,22 +401,35 @@ class Ledger:
             used = self._budget_used(conn, period)
             if used is None or used >= cap or used + amount > cap:
                 return False
+            if slot_cap is not None:
+                spent = _slot_used(conn, period).get(slot, 0)
+                if spent >= slot_cap or spent + amount > slot_cap:
+                    return False
             return (
                 conn.execute(
-                    "INSERT OR IGNORE INTO paid_reservations (attempt_id, period, amount_microusd)"
-                    " VALUES (?, ?, ?)",
-                    (attempt_id, period, amount),
+                    "INSERT OR IGNORE INTO paid_reservations"
+                    " (attempt_id, period, amount_microusd, slot) VALUES (?, ?, ?, ?)",
+                    (attempt_id, period, amount, slot),
                 ).rowcount
                 == 1
             )
 
-    async def reserve_paid(self, attempt_id: str, amount: float, cap: float) -> bool:
+    async def reserve_paid(
+        self,
+        attempt_id: str,
+        amount: float,
+        cap: float,
+        slot: str | None = None,
+        slot_cap: float | None = None,
+    ) -> bool:
         """Durably reserve the attempt before issuing a provider request.
 
         Args:
             attempt_id: Unique dispatch identity.
             amount: Worst-case cost in dollars.
             cap: Monthly cap in dollars.
+            slot: Provider key slot the call will use.
+            slot_cap: That key's own monthly limit in dollars, if it has one.
 
         Returns:
             Whether a reservation was written.
@@ -397,8 +441,39 @@ class Ledger:
         if not 0 <= amount_micro <= min(cap_micro, 2**63 - 1):
             return False
         return await asyncio.to_thread(
-            self._reserve_paid, attempt_id, amount_micro, min(cap_micro, 2**63 - 1)
+            self._reserve_paid,
+            attempt_id,
+            amount_micro,
+            min(cap_micro, 2**63 - 1),
+            slot,
+            None if slot_cap is None else microusd(slot_cap, cap=True),
         )
+
+    def _slot_spend(self) -> dict[str, float]:
+        """Read this month's spend per key slot, calls in progress included.
+
+        Returns:
+            Dollars by slot.
+
+        Raises:
+            sqlite3.Error: The budget cannot be read.
+        """
+        with closing(self._connect()) as conn:
+            used = _slot_used(conn, month_start_iso())
+        return {slot: amount / MICRODOLLARS for slot, amount in used.items()}
+
+    async def slot_spend(self) -> dict[str, float]:
+        """Read this month's spend per key slot, calls in progress included.
+
+        Spend from before HailIQ recorded the slot isn't included.
+
+        Returns:
+            Dollars by slot, for slots with any reservation this UTC month.
+
+        Raises:
+            sqlite3.Error: The budget cannot be read.
+        """
+        return await asyncio.to_thread(self._slot_spend)
 
     def _refuse_paid(self, attempt_id: str) -> None:
         """Settle an attempt at zero when the provider refused work before billing.

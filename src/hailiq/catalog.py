@@ -74,6 +74,7 @@ class ModelEntry:
         kind: Endpoint served by this entry, either chat or transcription.
         credential: Named profile for billing eligibility and secret lookup.
         transcription_capabilities: Optional speech features this model can honor.
+        price: Dollars per million input and output tokens, or None to use LiteLLM's prices.
     """
 
     model: str  # LiteLLM model name, e.g. groq/openai/gpt-oss-120b
@@ -84,6 +85,7 @@ class ModelEntry:
 
     credential: str | None = None
     transcription_capabilities: frozenset[str] = frozenset()
+    price: tuple[float, float] | None = None
 
     @property
     def provider(self) -> str:
@@ -409,6 +411,40 @@ def parse_catalog(data: dict) -> Catalog:
     )
 
 
+def _parse_price(item: dict, tier: str, kind: str, where: str) -> tuple[float, float] | None:
+    """Read a paid chat model's own price, for models LiteLLM prices wrongly or not at all.
+
+    Args:
+        item: Raw model entry.
+        tier: The entry's billing tier.
+        kind: Endpoint the entry serves.
+        where: Entry description for error messages.
+
+    Returns:
+        Dollars per million input and output tokens, or None when the entry gives no price.
+
+    Raises:
+        CatalogError: The price is malformed, not above zero, or not on a paid chat model.
+    """
+    if "price" not in item:
+        return None
+    if tier != "paid" or kind != "chat":
+        raise CatalogError(f"{where}: price only applies to paid chat models")
+    price = item["price"]
+    if not isinstance(price, dict) or set(price) != {"input", "output"}:
+        raise CatalogError(f"{where}: price needs input and output, in dollars per million tokens")
+    for value in price.values():
+        # Zero would let calls through after the spending cap is reached.
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise CatalogError(f"{where}: price input and output must be numbers above 0")
+    return float(price["input"]), float(price["output"])
+
+
 def _parse_section(
     raw: dict,
     kind: str,
@@ -480,11 +516,20 @@ def _parse_section(
                 or ("num_speakers" in caps and "diarization" not in caps)
             ):
                 raise CatalogError(f"{where}: {model} has invalid transcription capabilities")
-            entry = ModelEntry(model, tier, data_policy, tools, kind, credential, frozenset(caps))
+            entry = ModelEntry(
+                model,
+                tier,
+                data_policy,
+                tools,
+                kind,
+                credential,
+                frozenset(caps),
+                _parse_price(item, tier, kind, f"{where}: {model}"),
+            )
             if model in seen and seen[model] != entry:
                 raise CatalogError(
                     f"{where}: {model} is described differently in another alias (tier, data, "
-                    "tools, credential, capabilities or endpoint); "
+                    "tools, credential, price, capabilities or endpoint); "
                     "a model must be described the same way everywhere"
                 )
             if entry in entries:

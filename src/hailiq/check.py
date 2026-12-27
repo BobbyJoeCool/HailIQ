@@ -21,7 +21,7 @@ from typing import Any
 import anyio
 
 from . import providers, transcribe
-from .billing import route_key
+from .billing import key_slot, route_key
 from .catalog import Catalog, ModelEntry, load_catalog
 from .config import Settings, get_settings
 from .db import Attempt, Ledger, RequestRecord
@@ -130,7 +130,10 @@ async def _check(
     """
     key, refusal = route_key(entry, settings, catalog)
     if key is None:
-        text = "no key set" if refusal == "no_key" else "free billing verification required"
+        text = {
+            "no_key": "no key set",
+            "key_is_free": "its key is marked Free, so paid calls are off",
+        }.get(refusal, "free billing verification required")
         return ProbeResult(text, outcome=refusal)
     messages, params = (TOOL_PROBE, TOOL_PARAMS) if tools else (PROBE, {"max_tokens": 200})
     reservation = None
@@ -145,7 +148,11 @@ async def _check(
             return ProbeResult("paid probe price unavailable", outcome="no_price")
         reservation = uuid.uuid4().hex
         try:
-            admitted = await ledger.reserve_paid(reservation, charge, catalog.monthly_paid_cap_usd)
+            slot = key_slot(entry, catalog)
+            limit = settings.keystore.limit_for(slot) if settings.keystore else None
+            admitted = await ledger.reserve_paid(
+                reservation, charge, catalog.monthly_paid_cap_usd, slot, limit
+            )
         except sqlite3.Error:
             admitted = False
         if not admitted:

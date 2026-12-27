@@ -26,8 +26,8 @@ from . import __version__, admin, providers, router, transcribe
 from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
 from .auth import require_admin, require_app
 from .balances import balances_report
-from .billing import verification_issues
-from .catalog import Catalog, read_catalog, secret_provider
+from .billing import key_slot, verification_issues
+from .catalog import Catalog, read_catalog
 from .config import Settings, get_settings
 from .cooldown import Cooldowns
 from .db import Ledger, parse_since
@@ -94,13 +94,13 @@ def create_app(
         app.state.registry = new_registry
         new_keys = keystore.identities()
         changed = {
-            secret_provider(ref)
+            ref
             for ref in old_keys.keys() | new_keys.keys()
             if old_keys.get(ref) != new_keys.get(ref)
         }
-        for provider in changed:
-            app.state.balances.forget(provider)
-            app.state.gateway.cooldowns.clear_provider(provider)
+        for slot in changed:
+            app.state.balances.forget(slot)
+            app.state.gateway.cooldowns.clear_provider(slot)
         log.info(
             "Config reloaded: %d aliases, %d apps, models.yaml %s",
             len(new_catalog.aliases),
@@ -164,6 +164,8 @@ def create_app(
         active = gw.cooldowns.active()
         usable = set()
         paid_room = None
+        store = gw.settings.keystore
+        slot_spend: dict[str, float] = {}
         apps = [caller for caller in app.state.registry.apps() if caller.enabled]
         for alias, entries in gw.catalog.aliases.items():
             for caller in apps:
@@ -184,7 +186,13 @@ def create_app(
                     if entry.tier == "paid":
                         if paid_room is None:
                             paid_room = await gw.ledger.paid_room(gw.catalog.monthly_paid_cap_usd)
+                            if paid_room:
+                                slot_spend = await gw.ledger.slot_spend()
                         if not paid_room:
+                            continue
+                        slot = key_slot(entry, gw.catalog)
+                        limit = store.limit_for(slot) if store else None
+                        if limit is not None and slot_spend.get(slot, 0.0) >= limit:
                             continue
                         try:
                             providers.estimate_max_cost(entry, [], {"max_tokens": 1})

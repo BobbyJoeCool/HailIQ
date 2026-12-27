@@ -4,8 +4,10 @@
 {% block main %}
 <h1>Provider keys</h1>
 <p class="muted">Stored on Voyager in <code>data/provider-keys.json</code>. A key is never shown
-again after it's saved, apart from its last 4 characters. Free routes need a current billing
-verification after a key is replaced. A <code>__paid</code> key is a second key for paid use, so
+again after it's saved, apart from its last 4 characters. Tick Free only after checking in the
+provider's console that the key can't be charged: its free models work for 30 days, and paid calls
+with it are refused. Replacing a key clears the tick. A monthly limit counts what HailIQ spends
+with that key; the ${{ "%.2f"|format(cap) }} cap on all paid use still applies. A <code>__paid</code> key is a second key for paid use, so
 the main one can stay free.</p>
 {% if notice %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
 {% if error %}<p class="error" role="alert">{{ error_provider }}: {{ error }}</p>{% endif %}
@@ -51,6 +53,23 @@ the main one can stay free.</p>
       </div>
     </form>
     {% if row.is_set %}
+    <form method="post" action="/admin/keys/{{ row.provider }}/billing">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="changed_at" value="{{ row.changed_at or '' }}">
+      {% if row.can_be_free %}
+      <label class="check"><input type="checkbox" name="free" value="1"{% if row.free %} checked{% endif %}>
+        Free: I checked that this key can't be charged</label>
+      {% if row.free and row.free_until %}<p class="muted small">Until {{ row.free_until[:10] }}. Save again to renew.</p>{% endif %}
+      {% endif %}
+      <label for="limit-{{ row.provider }}">Monthly limit in dollars{% if row.can_be_free %}, if not free{% endif %}</label>
+      <div class="row">
+        <input id="limit-{{ row.provider }}" name="limit" type="text" inputmode="decimal"
+               autocomplete="off" maxlength="12" placeholder="No limit"
+               value="{% if row.limit is not none %}{{ '%.2f'|format(row.limit) }}{% endif %}">
+        <button type="submit">Save</button>
+      </div>
+      {% if not row.free %}<p class="muted small">${{ "%.4f"|format(row.spent) }} spent this month.</p>{% endif %}
+    </form>
     <details>
       <summary>Remove key</summary>
       <form method="post" action="/admin/keys/{{ row.provider }}/remove">
