@@ -5,7 +5,7 @@
 <h1>Balances</h1>
 <p class="muted">What's left at each provider HailIQ has a key for. ElevenLabs,
 OpenRouter, Venice, Deepgram, Speechify and DeepInfra report a balance; for the others only
-HailIQ's own logged spend is shown. An OpenRouter key kept free shows its free requests left today
+HailIQ's own logged spend is shown. An OpenRouter key marked Free shows its free requests left today
 instead of the account's dollars. Set a key's monthly limit on the Provider keys page. Readings are kept for 5 minutes.</p>
 <form method="post" action="/admin/balances/refresh" class="filters">
   <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -32,7 +32,7 @@ instead of the account's dollars. Set a key's monthly limit on the Provider keys
       <td class="num muted" colspan="3">Not reported by the provider</td>
       {% else %}
       <td class="num" colspan="3"><span class="error">{% if row.status == "auth_failed" %}The provider rejected the key{% else %}Couldn't read the balance{% endif %}{% if row.http_status %} (HTTP {{ row.http_status }}){% endif %}.</span>
-        {% if row.http_status == 403 %}<br><span class="muted small">{% if row.provider.startswith("openrouter") %}An organization account needs a management key for this.{% else %}This key isn't allowed to read billing.{% endif %}</span>{% endif %}</td>
+        {% if row.http_status == 403 %}<br><span class="muted small">{% if row.provider.startswith("openrouter") and row.free %}OpenRouter didn't let this key read its free requests.{% elif row.provider.startswith("openrouter") %}An organization account needs a management key for this.{% else %}This key isn't allowed to read billing.{% endif %}</span>{% endif %}</td>
       {% endif %}
       <td>{{ row.checked_at or "–" }}</td>
       <td class="num">${{ "%.4f"|format(row.month_spend_usd) }}</td>

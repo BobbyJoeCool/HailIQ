@@ -194,7 +194,11 @@ async def read_openrouter_free(client: httpx.AsyncClient, key: str, now: float) 
         raise creditlib.CheckFailed("credit_check_failed", 200) from None
     midnight = (now // 86_400 + 1) * 86_400  # the count starts over at 00:00 UTC
     # A read under way at midnight can be a day off; the cache drops it on the next page load.
-    note = "Free-model requests today (UTC), shared by every key on the OpenRouter account."
+    # Not a hard stop for everyone: OpenRouter exempts some accounts and models from the limit.
+    note = (
+        "Free-model requests today (UTC), shared by every key on the OpenRouter account. "
+        "Some accounts and models are exempt from this limit."
+    )
     return Reading("requests", max(0.0, left), limit, used, _iso(midnight), note)
 
 
@@ -373,26 +377,6 @@ READERS: dict[str, Reader] = {
 FREE_READERS: dict[str, Reader] = {"openrouter": read_openrouter_free}
 
 
-def _kept_free(slot: str, credentials: dict[str, str | None], store, catalog) -> bool:
-    """Tell whether a key is only for free models.
-
-    Args:
-        slot: Key slot to look at.
-        credentials: Current key of every slot, None where there is none.
-        store: Key store with the Free marks, or None when there isn't one.
-        catalog: Models and the key slot each one uses.
-
-    Returns:
-        Whether the key is marked Free, or its provider has a separate paid key and no paid
-        model uses this one.
-    """
-    if store and store.is_free(slot):
-        return True
-    if not credentials.get(f"{slot}__paid"):
-        return False
-    return not any(e.tier == "paid" and key_slot(e, catalog) == slot for e in catalog.models())
-
-
 def _iso(unix: float) -> str:
     """Format a Unix timestamp as an ISO UTC timestamp.
 
@@ -563,12 +547,10 @@ async def balances_report(gw, settings, book: BalanceBook, client: httpx.AsyncCl
     """
     credentials = {slot: settings.key_for(slot) for slot in KEY_SLOTS}
     store = settings.keystore
+    # Only the Free mark counts. Guessing from which keys or models exist could hide real dollars.
+    free = {slot: bool(store and store.is_free(slot)) for slot in credentials}
     readings = await asyncio.gather(
-        *(
-            book.read(slot, key, client, free=_kept_free(slot, credentials, store, gw.catalog))
-            for slot, key in credentials.items()
-            if key
-        )
+        *(book.read(slot, key, client, free=free[slot]) for slot, key in credentials.items() if key)
     )
     by_model, untraced = await gw.ledger.month_spend_by_model()
     # A model is described the same way in every alias, so it has one key slot. A model that has
@@ -584,6 +566,7 @@ async def balances_report(gw, settings, book: BalanceBook, client: httpx.AsyncCl
     rows = []
     for balance in readings:
         row = balance.as_dict()
+        row["free"] = free[balance.provider]  # marked Free on the Provider keys page
         row["month_spend_usd"] = round(spend.get(balance.provider, 0.0), 6)
         # What the key's own limit counts, calls in progress included.
         row["limit_usd"] = store.limit_for(balance.provider) if store else None

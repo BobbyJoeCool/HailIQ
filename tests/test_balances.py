@@ -13,7 +13,6 @@ from pydantic import SecretStr
 
 from hailiq import admin, balances
 from hailiq.balances import BalanceBook
-from hailiq.catalog import Catalog, ModelEntry
 from hailiq.db import Attempt
 from hailiq.main import create_app
 from tests.conftest import CATALOG, GOOD_KEY, auth
@@ -1110,6 +1109,7 @@ def test_free_openrouter_key_reports_requests_not_dollars(fake, clock):
     ("reply", "status"),
     [
         ((401, {"error": ERROR_TEXT}), "auth_failed"),
+        ((403, {"error": ERROR_TEXT}), "check_failed"),
         ((500, {"error": ERROR_TEXT}), "check_failed"),
         ((200, {"data": {}}), "check_failed"),
         ((200, {"data": {"free_model_daily_requests": None}}), "check_failed"),
@@ -1132,56 +1132,47 @@ def test_free_openrouter_key_never_guesses(fake, clock, caplog, reply, status):
     assert ERROR_TEXT not in caplog.text
 
 
-@pytest.mark.parametrize("how", ["paid key set", "marked free"])
-def test_free_openrouter_row_has_no_dollar_balance(api, dash, settings, fake, how):
-    """Show free requests for the free key, and dollars only for the paid one.
+def test_only_the_free_mark_hides_dollars(api, dash, settings, fake):
+    """Show free requests for a key marked Free, and dollars for every other OpenRouter key.
 
     Args:
         api: API client.
         dash: Signed-in dashboard client.
         settings: Isolated gateway settings and temporary data paths.
         fake: Stub provider with configurable responses and captured requests.
-        how: What makes the main key a free one.
     """
     unmark_free(settings)
-    rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
-    assert rows["openrouter"]["unit"] == "USD"  # one key for everything: it can spend them
     store = settings.keystore
-    if how == "paid key set":
-        store.set("openrouter__paid", "sk-or-paid-1234567890")
-    else:
-        identity = store.identities()["openrouter"]
-        store.set_billing("openrouter", identity=identity, free=True, limit_usd=None, routes={})
+    store.set("openrouter__paid", "sk-or-paid-1234567890")
     rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
-    assert (rows["openrouter"]["unit"], rows["openrouter"]["remaining"]) == ("requests", 38)
+    # A separate paid key proves nothing about this one, which may hold another account's money.
+    assert (rows["openrouter"]["unit"], rows["openrouter"]["free"]) == ("USD", False)
+
+    identity = store.identities()["openrouter"]
+    store.set_billing("openrouter", identity=identity, free=True, limit_usd=None, routes={})
+    rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
+    main, paid = rows["openrouter"], rows["openrouter__paid"]
+    assert (main["unit"], main["remaining"], main["free"]) == ("requests", 38, True)
+    assert (paid["unit"], paid["remaining"], paid["free"]) == ("USD", 7.5, False)
+    assert "shared by every key" in main["note"] and "exempt" in main["note"]
     page = dash.get("/admin/balances").text
     assert "38 requests" in page and "12 requests of 50 requests" in page
-    assert "shared by every key" in page and "shared by every key" in rows["openrouter"]["note"]
-    if how == "paid key set":
-        assert (rows["openrouter__paid"]["unit"], rows["openrouter__paid"]["remaining"]) == (
-            "USD",
-            7.5,
-        )
-        assert page.count("$7.50") == 1
-    else:
-        assert "$7.50" not in page
+    assert main["note"] in page
+    assert page.count("$7.50") == 1  # the paid row only
 
 
-def test_main_key_with_a_paid_model_keeps_its_dollars(api, app, settings, fake):
-    """Keep showing dollars for a main key that paid models can still spend from.
+def test_refused_free_check_does_not_suggest_a_management_key(dash, fake):
+    """Keep the management-key advice for the dollar check, the only one it helps.
 
     Args:
-        api: API client.
-        app: Gateway application.
-        settings: Isolated gateway settings and temporary data paths.
+        dash: Signed-in dashboard client.
         fake: Stub provider with configurable responses and captured requests.
     """
-    unmark_free(settings)
-    settings.keystore.set("openrouter__paid", "sk-or-paid-1234567890")
-    paid = ModelEntry("openrouter/example/paid", "paid", "no-train")
-    app.state.gateway.catalog = Catalog(aliases={"p": (paid,)}, monthly_paid_cap_usd=1)
-    rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
-    assert (rows["openrouter"]["unit"], rows["openrouter"]["remaining"]) == ("USD", 7.5)
+    fake.openrouter_key = (403, {"error": ERROR_TEXT})
+    page = dash.get("/admin/balances").text
+    assert "Couldn't read the balance (HTTP 403)" in page
+    assert "let this key read its free requests" in page
+    assert "management key" not in page and ERROR_TEXT not in page
 
 
 def test_free_requests_are_read_again_after_midnight(fake, clock):
