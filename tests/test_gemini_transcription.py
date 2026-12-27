@@ -298,6 +298,28 @@ def test_unknown_length_is_a_number_for_the_sdk(gemini_alias, gemini, ledger):
         assert conn.execute("SELECT audio_seconds FROM requests").fetchall() == [(None,)]
 
 
+@pytest.mark.parametrize("name", ["blob", "recording.weba", "audio.wav"])
+def test_browser_recording_is_labelled_webm(gemini_alias, gemini, name):
+    """Tell Gemini a browser recording is WebM, not WAV, whatever the app called it.
+
+    Args:
+        gemini_alias: Client with a Gemini alias.
+        gemini: Fake Gemini server.
+        name: Filename the app sent.
+    """
+    content = b"\x1aE\xdf\xa3 the rest of a WebM file"
+    response = gemini_alias.post(
+        URL,
+        headers=auth(GOOD_KEY),
+        data={"model": "gemini-transcribe", "privacy": "open"},
+        files={"file": (name, content, "audio/webm;codecs=opus")},
+    )
+    assert response.status_code == 200, response.text
+    [part] = json.loads(gemini["requests"][0].content)["input"]
+    assert part["mime_type"] == "audio/webm"
+    assert base64.b64decode(part["data"]) == content
+
+
 def test_duration_reaches_the_last_word(gemini):
     """Correct a length estimated too short.
 
