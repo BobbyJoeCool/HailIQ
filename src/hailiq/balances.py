@@ -1,13 +1,15 @@
 """Provider balances: what's left at each provider HailIQ has a key for (#38).
 
-Two providers report a balance a normal key can read:
+Four providers report a balance through their API:
 - ElevenLabs: the plan's monthly credits, used and left, and the reset date. Read the same
   way as the transcription credit check (credits.elevenlabs_usage).
 - OpenRouter: credits bought and used on the account (GET /api/v1/credits). Not the key's
   own `limit_remaining` from /api/v1/key: a key with a $0 limit would always show nothing.
+- Venice: the account's dollar credit, from the key's rate-limits endpoint.
+- Deepgram: the project's dollar credit. The key needs permission to read billing.
 
-The others (Groq, Gemini, Cerebras, NVIDIA, OpenAI) have no balance a normal key can read, so
-they show "not reported" and HailIQ's own logged spend this month instead.
+The others have no balance HailIQ knows how to read, so they show "not reported" and HailIQ's
+own logged spend this month instead. Each key slot has its own row, with its spend limit.
 
 Readings are cached (BalanceBook) so a page load doesn't call every provider. Only numbers,
 outcomes and HTTP statuses are kept or logged: never a key or a provider's error text.
@@ -19,6 +21,7 @@ import asyncio
 import hashlib
 import logging
 import math
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
@@ -28,10 +31,14 @@ import anyio
 import httpx
 
 from . import credits as creditlib
-from .config import PROVIDER_KEY_FIELDS
+from .billing import key_slot
+from .catalog import secret_provider
+from .config import KEY_SLOTS, PROVIDER_KEY_CHECKS
 
 log = logging.getLogger("hailiq.balances")
 
+VENICE_LIMITS = PROVIDER_KEY_CHECKS["venice"]
+DEEPGRAM_PROJECTS = PROVIDER_KEY_CHECKS["deepgram"]
 OPENROUTER_CREDITS = "https://openrouter.ai/api/v1/credits"
 CACHE_SECONDS = 300  # a good reading is reused this long
 RETRY_SECONDS = 60  # a failed check is retried no sooner than this
@@ -45,16 +52,16 @@ class Reading:
     Attributes:
         unit: Measurement unit, such as USD or credits.
         remaining: Balance the provider reports as available.
-        total: Credits purchased or monthly plan limit, as applicable.
-        used: Consumption measured by the provider.
+        total: Credits purchased or monthly plan limit, if the provider says.
+        used: Consumption measured by the provider, if it says.
         resets: Next credit reset date when available.
         note: Optional supplemental detail about the balance.
     """
 
     unit: str  # USD | credits
     remaining: float
-    total: float
-    used: float
+    total: float | None = None
+    used: float | None = None
     resets: str | None = None  # ISO date of the next reset, if the provider says
     note: str | None = None
 
@@ -171,8 +178,100 @@ async def read_elevenlabs(client: httpx.AsyncClient, key: str, now: float) -> Re
     return Reading("credits", usage.remaining, usage.limit, usage.used, usage.resets)
 
 
+async def _get_json(client: httpx.AsyncClient, url: str, headers: dict[str, str]):
+    """Fetch one provider reply, with failures reduced to an outcome and a status.
+
+    Args:
+        client: HTTP client used for the operation.
+        url: Address to read.
+        headers: Credential headers.
+
+    Returns:
+        The decoded JSON.
+
+    Raises:
+        CheckFailed: The request failed or the reply isn't JSON.
+    """
+    try:
+        r = await client.get(url, headers=headers, timeout=creditlib.TIMEOUT_SECONDS)
+    except httpx.HTTPError:
+        raise creditlib.CheckFailed("credit_check_failed") from None
+    if r.status_code != 200:
+        outcome = "auth_failed" if r.status_code == 401 else "credit_check_failed"
+        raise creditlib.CheckFailed(outcome, r.status_code)
+    try:
+        return r.json()
+    except ValueError:
+        raise creditlib.CheckFailed("credit_check_failed", 200) from None
+
+
+async def read_venice(client: httpx.AsyncClient, key: str, now: float) -> Reading:
+    """Read the dollar credit left on a Venice account.
+
+    Args:
+        client: HTTP client used for the operation.
+        key: Provider credential for the request.
+        now: Current Unix time; unused.
+
+    Returns:
+        The credit left, with a note when Venice won't accept requests from the key.
+
+    Raises:
+        CheckFailed: Venice refuses the request or its reply isn't understood.
+    """
+    body = await _get_json(client, VENICE_LIMITS, {"Authorization": f"Bearer {key}"})
+    try:
+        data = body["data"]
+        left = _number(data["balances"]["USD"])
+        blocked = data.get("accessPermitted") is False
+    except (AttributeError, KeyError, TypeError):
+        raise creditlib.CheckFailed("credit_check_failed", 200) from None
+    note = "Venice says this key can't be used right now." if blocked else None
+    return Reading("USD", max(0.0, left), note=note)
+
+
+async def read_deepgram(client: httpx.AsyncClient, key: str, now: float) -> Reading:
+    """Read the dollar credit left on the Deepgram project a key belongs to.
+
+    Args:
+        client: HTTP client used for the operation.
+        key: Provider credential for the request.
+        now: Current Unix time; unused.
+
+    Returns:
+        The project's credit, all its dollar balances added up.
+
+    Raises:
+        CheckFailed: Deepgram refuses the request, the key can't read billing (403), or the
+            reply isn't understood.
+    """
+    headers = {"Authorization": f"Token {key}"}
+    projects = await _get_json(client, DEEPGRAM_PROJECTS, headers)
+    try:
+        project = projects["projects"][0]["project_id"]
+        # It goes into a URL.
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", project):
+            raise TypeError("not a project ID")
+    except (IndexError, KeyError, TypeError):
+        raise creditlib.CheckFailed("credit_check_failed", 200) from None
+    body = await _get_json(client, f"{DEEPGRAM_PROJECTS}/{project}/balances", headers)
+    try:
+        amounts = [_number(b["amount"]) for b in body["balances"] if b["units"].lower() == "usd"]
+        # A balance in other units (hours) can't be shown as dollars, and isn't nothing either.
+        if body["balances"] and not amounts:
+            raise TypeError("no dollar balance")
+    except (AttributeError, KeyError, TypeError):
+        raise creditlib.CheckFailed("credit_check_failed", 200) from None
+    return Reading("USD", sum(amounts))
+
+
 Reader = Callable[[httpx.AsyncClient, str, float], Awaitable[Reading]]
-READERS: dict[str, Reader] = {"elevenlabs": read_elevenlabs, "openrouter": read_openrouter}
+READERS: dict[str, Reader] = {
+    "deepgram": read_deepgram,
+    "elevenlabs": read_elevenlabs,
+    "openrouter": read_openrouter,
+    "venice": read_venice,
+}
 
 
 def _iso(unix: float) -> str:
@@ -260,14 +359,14 @@ class BalanceBook:
         """Read a provider balance, caching only results from the current generation.
 
         Args:
-            provider: Provider to query.
+            provider: Key slot to query; `openrouter__paid` is read like `openrouter`.
             key: Credential for the request.
             client: HTTP client for the bounded read.
 
         Returns:
             The balance or a safe status describing why it is unavailable.
         """
-        reader = READERS.get(provider)
+        reader = READERS.get(secret_provider(provider))
         if reader is None:
             return Balance(provider, "not_reported")
         started = self._gen(provider)
@@ -328,18 +427,29 @@ async def balances_report(gw, settings, book: BalanceBook, client: httpx.AsyncCl
     Raises:
         sqlite3.Error: The spend snapshot cannot be read.
     """
-    credentials = {p: settings.key_for(p) for p in PROVIDER_KEY_FIELDS}
+    credentials = {slot: settings.key_for(slot) for slot in KEY_SLOTS}
     readings = await asyncio.gather(
         *(book.read(provider, key, client) for provider, key in credentials.items() if key)
     )
     by_model, untraced = await gw.ledger.month_spend_by_model()
+    # A model is described the same way in every alias, so it has one key slot. A model that has
+    # left the catalog, or a slot without a row here, counts under the provider's main key.
+    slots = {e.model: key_slot(e, gw.catalog) for e in gw.catalog.models()}
     spend: dict[str, float] = {}
     for model, cost in by_model.items():
-        spend[_provider_of(model)] = spend.get(_provider_of(model), 0.0) + cost
+        slot = slots.get(model)
+        if not credentials.get(slot):
+            slot = _provider_of(model)
+        spend[slot] = spend.get(slot, 0.0) + cost
+    reserved = await gw.ledger.slot_spend()
+    store = settings.keystore
     rows = []
     for balance in readings:
         row = balance.as_dict()
         row["month_spend_usd"] = round(spend.get(balance.provider, 0.0), 6)
+        # What the key's own limit counts, calls in progress included.
+        row["limit_usd"] = store.limit_for(balance.provider) if store else None
+        row["limit_used_usd"] = round(reserved.get(balance.provider, 0.0), 6)
         plan = gw.catalog.credit_plans.get(balance.provider)
         if plan and balance.status == "ok" and plan.credits_per_minute > 0:
             held = gw.credits.held.get(balance.provider, 0)

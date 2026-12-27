@@ -3,9 +3,9 @@
 {% block title %}Balances{% endblock %}
 {% block main %}
 <h1>Balances</h1>
-<p class="muted">What's left at each provider HailIQ has a key for. ElevenLabs and OpenRouter
-report a balance; the others have none a normal key can read, so only HailIQ's own logged spend
-is shown. Readings are kept for 5 minutes.</p>
+<p class="muted">What's left at each provider HailIQ has a key for. ElevenLabs,
+OpenRouter, Venice and Deepgram report a balance; for the others only HailIQ's own logged spend is
+shown. Set a key's monthly limit on the Provider keys page. Readings are kept for 5 minutes.</p>
 <form method="post" action="/admin/balances/refresh" class="filters">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <button type="submit">Check again now</button>
@@ -17,7 +17,7 @@ is shown. Readings are kept for 5 minutes.</p>
 
 {% if rows %}
 <table>
-  <thead><tr><th>Provider</th><th class="num">Left</th><th class="num">Used of total</th><th>Resets</th><th>Checked (UTC)</th><th class="num">HailIQ spend this month</th></tr></thead>
+  <thead><tr><th>Provider</th><th class="num">Left</th><th class="num">Used of total</th><th>Resets</th><th>Checked (UTC)</th><th class="num">HailIQ spend this month</th><th class="num">Monthly limit</th></tr></thead>
   <tbody>{% for row in rows %}
     <tr>
       <td>{{ row.provider }}</td>
@@ -25,16 +25,17 @@ is shown. Readings are kept for 5 minutes.</p>
       <td class="num"><strong>{{ amount(row.unit, row.remaining) }}</strong>
         {% if row.audio_minutes_left is defined %}<br><span class="muted small">about {{ "{:,}".format(row.audio_minutes_left) }} min of transcription after the reserve</span>{% endif %}
         {% if row.note %}<br><span class="muted small">{{ row.note }}</span>{% endif %}</td>
-      <td class="num">{{ amount(row.unit, row.used) }} of {{ amount(row.unit, row.total) }}</td>
+      <td class="num">{% if row.total is not none %}{{ amount(row.unit, row.used) }} of {{ amount(row.unit, row.total) }}{% else %}–{% endif %}</td>
       <td>{{ row.resets or "–" }}</td>
       {% elif row.status == "not_reported" %}
       <td class="num muted" colspan="3">Not reported by the provider</td>
       {% else %}
       <td class="num" colspan="3"><span class="error">{% if row.status == "auth_failed" %}The provider rejected the key{% else %}Couldn't read the balance{% endif %}{% if row.http_status %} (HTTP {{ row.http_status }}){% endif %}.</span>
-        {% if row.http_status == 403 %}<br><span class="muted small">An organization account needs a management key for this.</span>{% endif %}</td>
+        {% if row.http_status == 403 %}<br><span class="muted small">{% if row.provider.startswith("openrouter") %}An organization account needs a management key for this.{% else %}This key isn't allowed to read billing.{% endif %}</span>{% endif %}</td>
       {% endif %}
       <td>{{ row.checked_at or "–" }}</td>
       <td class="num">${{ "%.4f"|format(row.month_spend_usd) }}</td>
+      <td class="num">{% if row.limit_usd is not none %}${{ "%.2f"|format(row.limit_usd) }}<br><span class="muted small">${{ "%.4f"|format(row.limit_used_usd) }} used</span>{% else %}–{% endif %}</td>
     </tr>
   {% endfor %}</tbody>
 </table>

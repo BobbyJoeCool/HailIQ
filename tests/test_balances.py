@@ -33,6 +33,8 @@ class Providers:
         self.openrouter_body: object = {"data": {"total_credits": 10.0, "total_usage": 2.5}}
         self.error: Exception | None = None
         self.calls: list[httpx.Request] = []
+        # Host -> path -> (status, JSON) for the providers that need no more than that.
+        self.others: dict[str, dict[str, tuple[int, object]]] = {}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         """Record a balance request and return the fixture payload for that provider.
@@ -57,6 +59,9 @@ class Providers:
             return httpx.Response(200, json=self.openrouter_body)
         if request.url.host == "api.elevenlabs.io":
             return self.eleven(request)
+        if request.url.host in self.others:
+            status, body = self.others[request.url.host][request.url.path]
+            return httpx.Response(status, json=body)
         raise AssertionError(f"unexpected call to {request.url.host}")
 
     def hosts(self) -> list[str]:
@@ -591,9 +596,9 @@ def test_replacing_a_key_forgets_its_balance(dash, app, fake, monkeypatch):
 
 def test_every_reader_is_for_a_known_provider():
     """Check that every configured balance reader belongs to a supported provider."""
-    from hailiq.config import PROVIDER_KEY_FIELDS
+    from hailiq.config import KEY_SLOTS
 
-    assert set(balances.READERS) <= set(PROVIDER_KEY_FIELDS)
+    assert set(balances.READERS) <= set(KEY_SLOTS)
 
 
 # --- spend per provider ------------------------------------------------------------------------
@@ -744,3 +749,120 @@ def test_reload_clears_rotated_provider_balance_and_cooldowns(dash, app, fake, s
         call.headers.get("authorization") == "Bearer fixture-rotated-balance-key"
         for call in fake.calls
     )
+
+
+PROJECTS = (200, {"projects": [{"project_id": "p-1", "name": "Private name"}]})
+USD_AND_HOURS = [{"amount": 150.5, "units": "usd"}, {"amount": 49.5, "units": "USD"}]
+
+
+@pytest.mark.parametrize(
+    ("host", "slot", "replies", "status", "remaining"),
+    [
+        (
+            "api.venice.ai",
+            "venice",
+            {
+                "/api/v1/api_keys/rate_limits": (
+                    200,
+                    {"data": {"accessPermitted": True, "balances": {"USD": 4.25, "DIEM": 0}}},
+                )
+            },
+            "ok",
+            4.25,
+        ),
+        (
+            "api.deepgram.com",
+            "deepgram",
+            {
+                "/v1/projects": PROJECTS,
+                "/v1/projects/p-1/balances": (200, {"balances": USD_AND_HOURS}),
+            },
+            "ok",
+            200.0,
+        ),
+        (
+            "api.deepgram.com",
+            "deepgram",
+            {"/v1/projects": PROJECTS, "/v1/projects/p-1/balances": (403, {"err": ERROR_TEXT})},
+            "check_failed",
+            None,
+        ),
+        (
+            "api.deepgram.com",
+            "deepgram",
+            {
+                "/v1/projects": PROJECTS,
+                "/v1/projects/p-1/balances": (
+                    200,
+                    {"balances": [{"amount": 9, "units": "hour"}]},
+                ),
+            },
+            "check_failed",
+            None,
+        ),
+        (
+            "api.deepgram.com",
+            "deepgram",
+            {"/v1/projects": (200, {"projects": [{"project_id": "../../x"}]})},
+            "check_failed",
+            None,
+        ),
+        (
+            "api.venice.ai",
+            "venice",
+            {"/api/v1/api_keys/rate_limits": (401, {"error": ERROR_TEXT})},
+            "auth_failed",
+            None,
+        ),
+        (
+            "api.venice.ai",
+            "venice",
+            {"/api/v1/api_keys/rate_limits": (200, {"data": {"balances": []}})},
+            "check_failed",
+            None,
+        ),
+    ],
+)
+def test_venice_and_deepgram_credit(fake, clock, host, slot, replies, status, remaining):
+    """Read the dollars left, and never guess when the reply is refused or odd.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        host: Provider host.
+        slot: Key slot to read.
+        replies: Scripted replies by path.
+        status: Expected outcome.
+        remaining: Expected dollars left.
+    """
+    fake.others[host] = replies
+    balance = read(BalanceBook(clock), slot, fake)
+    assert (balance.status, balance.remaining) == (status, remaining)
+
+
+def test_each_key_has_its_own_row_with_its_limit(api, dash, app, settings, ledger, fake):
+    """Show a provider's paid key beside its free one, with that key's limit and spend.
+
+    Args:
+        api: API client.
+        dash: Signed-in dashboard client.
+        app: Gateway application.
+        settings: Isolated gateway settings and temporary data paths.
+        ledger: Isolated SQLite ledger used for the test records.
+        fake: Stub provider with configurable responses and captured requests.
+    """
+    store = settings.keystore
+    store.set("openrouter__paid", "sk-or-paid-1234567890")
+    store.set("venice", "venice-key-1234567890")
+    blocked = {"data": {"accessPermitted": False, "balances": {"USD": 0}}}
+    fake.others["api.venice.ai"] = {"/api/v1/api_keys/rate_limits": (200, blocked)}
+    identity = store.identities()["openrouter__paid"]
+    store.set_billing("openrouter__paid", identity=identity, free=False, limit_usd=5.0, routes={})
+    asyncio.run(ledger.reserve_paid("x", 0.25, 10, "openrouter__paid", 5.0))
+    rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
+    assert rows["openrouter__paid"]["limit_usd"] == 5.0
+    assert rows["openrouter__paid"]["limit_used_usd"] == 0.25
+    assert rows["openrouter"]["limit_usd"] is None and rows["openrouter"]["limit_used_usd"] == 0
+    page = dash.get("/admin/balances").text
+    assert "$5.00" in page and "$0.2500 used" in page
+    assert "used right now" in page  # Venice's own word on the key

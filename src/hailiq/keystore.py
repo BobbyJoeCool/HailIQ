@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .catalog import secret_provider
-from .config import KEY_DETAILS, KEY_SLOTS, PROVIDER_KEY_FIELDS
+from .config import KEY_DETAILS, KEY_SLOTS, MAX_KEY_LIMIT_USD, PROVIDER_KEY_FIELDS
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -51,6 +51,9 @@ class KeyStatus:
         last4: Safe display suffix for a sufficiently long credential.
         changed_at: UTC time of the last recorded key replacement.
         detail: The extra value stored with the key (KEY_DETAILS), if the provider needs one.
+        free: Whether the operator confirmed the key can't be charged.
+        free_until: When that confirmation runs out, for a key that free models use.
+        limit_usd: Monthly spend limit HailIQ keeps for the key, if one is set.
     """
 
     provider: str
@@ -58,6 +61,9 @@ class KeyStatus:
     last4: str | None = None
     changed_at: str | None = None
     detail: str | None = None
+    free: bool = False
+    free_until: str | None = None
+    limit_usd: float | None = None
 
 
 def _now() -> str:
@@ -114,6 +120,30 @@ def clean_detail(provider: str, value: str) -> str | None:
     if not re.fullmatch(spec.pattern, value):
         raise KeyStoreError(f"The {spec.label} is missing or isn't in the expected form.")
     return value
+
+
+def clean_limit(value: str) -> float | None:
+    """Read a monthly spend limit typed on the dashboard.
+
+    Args:
+        value: Raw input in dollars, such as "5", "$5.00" or blank.
+
+    Returns:
+        The limit rounded down to a cent, or None for a blank value (no limit).
+
+    Raises:
+        KeyStoreError: The value isn't an amount from 0 to MAX_KEY_LIMIT_USD.
+    """
+    value = value.strip()
+    if not value:
+        return None
+    value = value.removeprefix("$").strip()
+    # Digits only: float() would also take "nan", "1e9" and "1_000".
+    if not re.fullmatch(r"[0-9]{1,6}(\.[0-9]{1,2})?", value) or float(value) > MAX_KEY_LIMIT_USD:
+        raise KeyStoreError(
+            f"The limit must be a dollar amount from 0 to {MAX_KEY_LIMIT_USD:,}, such as 5 or 7.50."
+        )
+    return float(value)
 
 
 class KeyStore:
@@ -200,6 +230,87 @@ class KeyStore:
             The stored value, or None if there is none.
         """
         return self._entries.get(provider, {}).get("detail")
+
+    def is_free(self, slot: str) -> bool:
+        """Tell whether the operator confirmed this key can't be charged.
+
+        Stays true after the confirmation runs out: free models then stop, and paid ones still
+        may not use the key.
+
+        Args:
+            slot: Provider or named credential slot.
+
+        Returns:
+            Whether paid calls must not use the key.
+        """
+        return self._entries.get(slot, {}).get("free", False)
+
+    def limit_for(self, slot: str) -> float | None:
+        """Look up a key's own monthly spend limit.
+
+        Args:
+            slot: Provider or named credential slot.
+
+        Returns:
+            Dollars per UTC month, or None when only the overall cap applies.
+        """
+        return self._entries.get(slot, {}).get("limit_usd")
+
+    def billing_state(self, slot: str) -> str:
+        """Describe a key's billing settings, to notice that they changed.
+
+        Args:
+            slot: Provider or named credential slot.
+
+        Returns:
+            Text that differs whenever Free, its confirmations or the limit differ.
+        """
+        entry = self._entries.get(slot, {})
+        state = [entry.get("free", False), entry.get("limit_usd"), entry.get("verified_free", {})]
+        return json.dumps(state, sort_keys=True)
+
+    def set_billing(
+        self,
+        slot: str,
+        *,
+        identity: bytes | None,
+        free: bool,
+        limit_usd: float | None,
+        routes: dict[str, list[str]],
+    ) -> None:
+        """Save whether a key is free or has a monthly spend limit.
+
+        Marking it free confirms zero overage for the given models, as
+        `hailiq-check-models --confirm-zero-overage` does. Unmarking it withdraws every
+        confirmation, so the free models that use the key stop.
+
+        Args:
+            slot: Credential slot to change.
+            identity: Digest (see `identities`) of the key the operator was looking at, so a
+                confirmation can't land on a key that replaced it meanwhile.
+            free: Whether the operator confirmed the key can't be charged.
+            limit_usd: Monthly limit for a key that can be charged; dropped for a free key.
+            routes: Free models that use the key, by credential profile.
+
+        Raises:
+            KeyStoreError: The slot has no key, or its key changed.
+            OSError: The change could not be written.
+        """
+        with self._write_lock, _locked(self.path.with_name(self.path.name + ".lock")):
+            entries = _parse(self.path)
+            entry = entries.get(slot)
+            if entry is None:
+                raise KeyStoreError("Set a key first.")
+            if hashlib.sha256(entry["key"].encode()).digest() != identity:
+                raise KeyStoreError("The key changed meanwhile. Check it and try again.")
+            proofs = {name: _proof(entry["key"], models) for name, models in routes.items()}
+            entry = {**entry, "free": free, "verified_free": proofs if free else {}}
+            entry.pop("limit_usd", None)
+            if limit_usd is not None and not free:
+                entry["limit_usd"] = limit_usd
+            entries[slot] = entry
+            self._write(entries)
+            self._entries = entries
 
     def refuse_duplicate(self, slot: str, value: str, entries: dict | None = None) -> None:
         """Refuse a key that another slot of the same provider already holds.
@@ -302,14 +413,9 @@ class KeyStore:
                 if entry is None or self.get(ref) != entry.get("key") or not models:
                     raise KeyStoreError("The credential has changed or the profile has no routes.")
                 proof = dict(entry.get("verified_free", {}))
-                proof[profile] = {
-                    "expires_at": (
-                        datetime.now(UTC) + timedelta(days=FREE_VERIFICATION_DAYS)
-                    ).isoformat(),
-                    "models": sorted(set(models)),
-                    "credential_identity": hashlib.sha256(entry["key"].encode()).hexdigest(),
-                }
-                entries[ref] = {**entry, "verified_free": proof}
+                proof[profile] = _proof(entry["key"], models)
+                entries[ref] = {**entry, "verified_free": proof, "free": True}
+                entries[ref].pop("limit_usd", None)  # a free key spends nothing
                 self._write(entries)
                 self._entries = entries
 
@@ -331,6 +437,12 @@ class KeyStore:
                         key[-4:] if len(key) >= 12 else None,
                         entry.get("changed_at"),
                         entry.get("detail"),
+                        entry.get("free", False),
+                        min(
+                            (p["expires_at"] for p in entry.get("verified_free", {}).values()),
+                            default=None,
+                        ),
+                        entry.get("limit_usd"),
                     )
                 )
             else:
@@ -341,6 +453,8 @@ class KeyStore:
 
     def set(self, provider: str, value: str, detail: str = "") -> None:
         """Replace a credential and clear its earlier billing verification.
+
+        The slot's spend limit stays: it is about the slot, and this month's spend counts on.
 
         Args:
             provider: Provider credential slot to replace.
@@ -358,7 +472,10 @@ class KeyStore:
             entries = _parse(self.path)
             # Checked again here, on what is on disk now: two saves can overlap.
             self.refuse_duplicate(provider, value, entries)
+            limit = entries.get(provider, {}).get("limit_usd")
             entries[provider] = {"key": value, "changed_at": _now()}
+            if limit is not None:
+                entries[provider]["limit_usd"] = limit
             if extra is not None:
                 entries[provider]["detail"] = extra
             self._write(entries)
@@ -508,7 +625,40 @@ def _parse(path: Path) -> dict[str, dict]:
         }
         if detail is not None:
             entries[provider]["detail"] = detail
+        # Files from before the Free checkbox: a confirmed key was already free.
+        entries[provider]["free"] = entry.get("free") is True or (
+            "free" not in entry and bool(entries[provider]["verified_free"])
+        )
+        if "limit_usd" in entry:
+            limit = entry["limit_usd"]
+            # Refuse the file instead of dropping a limit that was meant to hold spending back.
+            if (
+                isinstance(limit, bool)
+                or not isinstance(limit, int | float)
+                or not 0 <= limit <= MAX_KEY_LIMIT_USD
+            ):
+                raise KeyStoreError(
+                    f"{path.name}: '{provider}': limit_usd must be from 0 to {MAX_KEY_LIMIT_USD}."
+                )
+            entries[provider]["limit_usd"] = float(limit)
     return entries
+
+
+def _proof(key: str, models: list[str]) -> dict:
+    """Build a time-limited zero-overage confirmation for one key and its exact models.
+
+    Args:
+        key: Credential the operator checked.
+        models: Exact free models it covers.
+
+    Returns:
+        The record stored under `verified_free`.
+    """
+    return {
+        "expires_at": (datetime.now(UTC) + timedelta(days=FREE_VERIFICATION_DAYS)).isoformat(),
+        "models": sorted(set(models)),
+        "credential_identity": hashlib.sha256(key.encode()).hexdigest(),
+    }
 
 
 def _parse_verifications(raw: object) -> dict:

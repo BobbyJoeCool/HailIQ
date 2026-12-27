@@ -19,7 +19,7 @@ from starlette.types import Receive, Scope, Send
 from . import credits as creditlib
 from . import providers, transcribe
 from .apps import App
-from .billing import route_key
+from .billing import key_slot, route_key
 from .catalog import Catalog, ModelEntry
 from .config import Settings
 from .cooldown import Cooldowns, model_key, provider_key
@@ -33,6 +33,9 @@ _NOT_CALLED = (
     "no_key",
     "billing_unverified",
     "cap_reached",
+    "key_limit_reached",
+    "key_is_free",
+    "key_changed",
     "no_price",
     "deadline",
 )
@@ -287,7 +290,7 @@ def operational_key(gw: Gateway, entry: ModelEntry) -> tuple[str | None, str]:
         The credential or an outcome explaining why it cannot be used.
     """
     if gw.cooldowns.blocked(model_key(entry.model)) or gw.cooldowns.blocked(
-        provider_key(entry.provider)
+        provider_key(key_slot(entry, gw.catalog))
     ):
         return None, "skipped_cooldown"
     return route_key(entry, gw.settings, gw.catalog)
@@ -573,7 +576,9 @@ async def _hold_credits(gw, job, entry, api_key, attempts, record, carry, deadli
             log.error(
                 "Gateway key for %s was rejected: replace it on the dashboard", entry.provider
             )
-            gw.cooldowns.block(provider_key(entry.provider), gw.catalog.cooldown_seconds)
+            gw.cooldowns.block(
+                provider_key(key_slot(entry, gw.catalog)), gw.catalog.cooldown_seconds
+            )
     return None
 
 
@@ -597,6 +602,8 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
         GatewayError: The request could not be completed.
     """
     for entry in chosen:
+        # Fixed for this attempt: a reload can move the model to another key while it runs.
+        slot = key_slot(entry, gw.catalog)
         api_key, refusal = operational_key(gw, entry)
         if not api_key:
             attempts.append(Attempt(entry.model, refusal))
@@ -620,15 +627,30 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 attempts.append(Attempt(entry.model, "no_price"))
                 continue
             reservation_id = uuid.uuid4().hex
+            store = gw.settings.keystore
+            limit = store.limit_for(slot) if store else None
+            refused = "cap_reached"
             try:
                 admitted = await gw.ledger.reserve_paid(
-                    reservation_id, estimate, gw.catalog.monthly_paid_cap_usd
+                    reservation_id, estimate, gw.catalog.monthly_paid_cap_usd, slot, limit
                 )
+                # Only to name the reason: the reservation itself checked both limits.
+                if not admitted and limit is not None:
+                    spent = (await gw.ledger.slot_spend()).get(slot, 0.0)
+                    if spent + estimate > limit:
+                        refused = "key_limit_reached"
             except sqlite3.Error:
                 log.error("Spend log unreadable: paid calls are refused until it works")
                 admitted = False
+            # The dashboard may have changed the key, its limit or Free during that wait.
+            if admitted and (
+                operational_key(gw, entry)[0] != api_key
+                or (store.limit_for(slot) if store else None) != limit
+            ):
+                await _release(gw, reservation_id)
+                admitted, refused = False, "key_changed"
             if not admitted:
-                attempts.append(Attempt(entry.model, "cap_reached"))
+                attempts.append(Attempt(entry.model, refused))
                 continue
             reserved = estimate
             remaining = deadline - time.monotonic()
@@ -730,10 +752,7 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
             )
             if reservation_id:
                 if failure.outcome in providers.REFUSED_BEFORE_WORK:
-                    try:
-                        await gw.ledger.refuse_paid(reservation_id)
-                    except sqlite3.Error:
-                        log.error("Could not release refused paid reservation")
+                    await _release(gw, reservation_id)
                 else:
                     carry.cost += reserved
                     attempts[-1].cost_usd = reserved
@@ -747,7 +766,7 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                     headers=_headers(job, entry, attempts),
                     extra={"attempts": _summary(attempts)},
                 ) from None
-            _cool_down(gw, entry, failure)
+            _cool_down(gw, entry, failure, slot)
             continue
 
         attempts.append(Attempt(entry.model, "ok", 200, _ms(t0), reservation_id=reservation_id))
@@ -766,6 +785,7 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 reserved,
                 deadline,
                 release_slot,
+                slot,
             )
 
         if job.kind == "transcription":
@@ -817,6 +837,9 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
     elif "cap_reached" in outcomes:
         status, code = 402, "paid_cap_reached"
         message = "The monthly paid spending cap leaves no room for this request."
+    elif "key_limit_reached" in outcomes:
+        status, code = 402, "key_limit_reached"
+        message = "The provider key's monthly spend limit leaves no room for this request."
     else:
         tried = ", ".join(f"{a.model} ({a.outcome})" for a in attempts)
         status, code = 503, "all_models_failed"
@@ -832,18 +855,32 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
     )
 
 
-def _cool_down(gw: Gateway, entry: ModelEntry, failure: providers.Failure) -> None:
+async def _release(gw: Gateway, reservation_id: str) -> None:
+    """Give back a reservation whose call cost nothing.
+
+    Args:
+        gw: Active gateway state.
+        reservation_id: Reservation to settle at zero. If that fails it stays booked.
+    """
+    try:
+        await gw.ledger.refuse_paid(reservation_id)
+    except sqlite3.Error:
+        log.error("Could not release refused paid reservation")
+
+
+def _cool_down(gw: Gateway, entry: ModelEntry, failure: providers.Failure, slot: str) -> None:
     """Apply the model or provider cooldown requested by the failure classification.
 
     Args:
         gw: Active gateway state.
         entry: Attempted model
         failure: Classified error indicating the scope to block.
+        slot: Key slot the attempt used.
     """
     if failure.cooldown == "model":
         gw.cooldowns.block(model_key(entry.model), gw.catalog.cooldown_seconds)
     elif failure.cooldown == "provider":
-        gw.cooldowns.block(provider_key(entry.provider), gw.catalog.cooldown_seconds)
+        gw.cooldowns.block(provider_key(slot), gw.catalog.cooldown_seconds)
 
 
 async def _next_chunk(iterator, entry: ModelEntry, deadline: float) -> dict[str, Any]:
@@ -921,7 +958,18 @@ class GatewayStream(StreamingResponse):
 
 
 def _stream_response(
-    gw, job, entry, upstream, iterator, buffered, record, attempts, reserved, deadline, release_slot
+    gw,
+    job,
+    entry,
+    upstream,
+    iterator,
+    buffered,
+    record,
+    attempts,
+    reserved,
+    deadline,
+    release_slot,
+    slot,
 ) -> GatewayStream:
     """Build the SSE iterator and attach its lifetime to the HTTP response.
 
@@ -937,6 +985,7 @@ def _stream_response(
         reserved: Worst-case dollars for this attempt.
         deadline: Absolute monotonic request deadline.
         release_slot: Idempotent release for the app's slot.
+        slot: Provider key slot the call uses.
 
     Returns:
         Streaming response owning upstream, slot and reservation cleanup.
@@ -998,7 +1047,7 @@ def _stream_response(
                 exc = litellm.Timeout("gateway stream deadline", entry.model, entry.provider)
             failure = providers.classify(exc, entry)
             status, error = "error", f"stream_{failure.outcome}"
-            _cool_down(gw, entry, failure)
+            _cool_down(gw, entry, failure, slot)
             log.warning(
                 "request=%s app=%s model=%s stream broke: outcome=%s",
                 job.request_id,

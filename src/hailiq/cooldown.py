@@ -54,14 +54,14 @@ class Cooldowns:
         """
         self._until.pop(key, None)
 
-    def clear_provider(self, provider: str) -> None:
-        """Clear model and provider cooldowns after a credential change.
+    def clear_provider(self, slot: str) -> None:
+        """Clear a key's cooldown, and its provider's model cooldowns, after the key changes.
 
         Args:
-            provider: Provider whose credential changed.
+            slot: Key slot that changed, such as `openrouter` or `openrouter__paid`.
         """
-        self.clear(provider_key(provider))
-        prefix = model_key(f"{provider}/")
+        self.clear(provider_key(slot))
+        prefix = model_key(f"{slot.partition('__')[0]}/")
         for key in tuple(self._until):
             if key.startswith(prefix):
                 self.clear(key)
@@ -88,13 +88,16 @@ def model_key(model: str) -> str:
     return f"model:{model}"
 
 
-def provider_key(provider: str) -> str:
-    """Build the cooldown key for all models at a provider.
+def provider_key(slot: str) -> str:
+    """Build the cooldown key for all models that use one provider key.
+
+    A provider's free and paid keys cool down separately, so a bad paid key doesn't stop the
+    free models.
 
     Args:
-        provider: Provider identifier.
+        slot: Key slot, such as `openrouter` or `openrouter__paid`.
 
     Returns:
         A string in the provider cooldown namespace.
     """
-    return f"provider:{provider}"
+    return f"provider:{slot}"

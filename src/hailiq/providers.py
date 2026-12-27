@@ -22,6 +22,7 @@ REFUSED_BEFORE_WORK = frozenset(
         "rate_limited",
         "auth_failed",
         "not_permitted",
+        "no_credit",
         "not_found",
         "bad_request",
         "context_too_long",
@@ -158,6 +159,19 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
         return fail(
             "provider_error", True, "model", 502, "provider_error", f"{who} returned an error."
         )
+    # The key's credit or spending limit at the provider is used up. Other keys still work.
+    if http == 402:
+        log.error("The gateway's %s key for %s is out of credit", who, entry.model)
+        return fail(
+            "no_credit",
+            True,
+            # No cooldown: OpenRouter also says 402 when one request's output limit costs more
+            # than what's left, and a smaller request may still fit.
+            None,
+            502,
+            "provider_no_credit",
+            f"The gateway's {who} key is out of credit.",
+        )
     if isinstance(exc, litellm.BadRequestError | litellm.UnprocessableEntityError):
         return bad_request()
 
@@ -227,6 +241,23 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
     return fail("unexpected", True, None, 502, "provider_error", f"Calling {who} failed.")
 
 
+def _has_images(messages: list[dict[str, Any]]) -> bool:
+    """Tell whether a conversation carries any image.
+
+    Args:
+        messages: OpenAI-compatible conversation.
+
+    Returns:
+        Whether some message has an image part.
+    """
+    return any(
+        isinstance(part, dict) and part.get("type") == "image_url"
+        for message in messages
+        if isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+
+
 async def complete(
     entry: ModelEntry,
     messages: list[dict[str, Any]],
@@ -259,6 +290,15 @@ async def complete(
         "num_retries": 0,
         **params,
     }
+    if entry.provider == "openrouter" and entry.price:
+        # OpenRouter picks among many hosts with different prices. Refuse any that charge more
+        # than models.yaml says, because the spending cap reserves money at that price.
+        prompt, completion = entry.price
+        # request: 0 refuses hosts that add a fixed fee per call, which isn't reserved.
+        ceiling = {"prompt": prompt, "completion": completion, "request": 0}
+        if _has_images(messages):
+            ceiling["image"] = 0  # the same, for a separate fee per image
+        kwargs["extra_body"] = {"provider": {"max_price": ceiling}}
     if stream:
         kwargs["stream"] = True
         kwargs["stream_options"] = {"include_usage": True}
@@ -307,16 +347,49 @@ def cost_usd(entry: ModelEntry, usage: dict[str, Any] | None) -> float | None:
     if any(type(tokens) is not int or tokens < 0 for tokens in counts):
         return None
     try:
-        prompt, completion = litellm.cost_per_token(
-            model=entry.model,
-            prompt_tokens=counts[0],
-            completion_tokens=counts[1],
-        )
-        total = float(prompt + completion)
-        return total if 0 <= total < math.inf else None
-    except Exception:  # noqa: BLE001 - unknown price must not break the reply
+        return _token_cost(entry, *counts)
+    except ValueError:  # an unknown price must not break the reply
         log.error("No price known for paid model %s: booking its reservation", entry.model)
         return None
+
+
+def _token_cost(entry: ModelEntry, prompt_tokens: int, completion_tokens: int) -> float:
+    """Price a token count from models.yaml, or from LiteLLM's list when that has no price.
+
+    Args:
+        entry: Paid catalog model.
+        prompt_tokens: Input tokens.
+        completion_tokens: Output tokens.
+
+    Returns:
+        Dollars, before any margin.
+
+    Raises:
+        ValueError: No usable price is known. LiteLLM lists some OpenRouter models at $0; taking
+            that at face value would let calls through after the spending cap is reached.
+    """
+    if entry.provider == "openrouter" and not entry.price:
+        # Its hosts charge different prices. Without a ceiling to send along, a call could cost
+        # more than was reserved.
+        raise ValueError(f"{entry.model} needs a price in models.yaml")
+    if entry.price:
+        amount = (prompt_tokens * entry.price[0] + completion_tokens * entry.price[1]) / 1e6
+    else:
+        try:
+            amount = float(
+                sum(
+                    litellm.cost_per_token(
+                        model=entry.model,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                    )
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"no price known for {entry.model}") from exc
+    if not math.isfinite(amount) or amount < 0 or (amount == 0 and prompt_tokens):
+        raise ValueError(f"no price known for {entry.model}")
+    return amount
 
 
 ESTIMATE_MARGIN = 1.1  # prices can round; reserve a little more
@@ -360,16 +433,7 @@ def estimate_max_cost(entry: ModelEntry, messages: list[dict[str, Any]], params:
     if max_out is None:
         raise ValueError("no output limit")
     n = params.get("n") or 1
-    try:
-        prompt, completion = litellm.cost_per_token(
-            model=entry.model, prompt_tokens=prompt_tokens, completion_tokens=max_out * n
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f"no price known for {entry.model}") from exc
-    amount = float(prompt + completion) * ESTIMATE_MARGIN
-    if not math.isfinite(amount) or amount < 0:
-        raise ValueError("invalid paid price")
-    return amount
+    return _token_cost(entry, prompt_tokens, max_out * n) * ESTIMATE_MARGIN
 
 
 _DROP_IF_NONE = (

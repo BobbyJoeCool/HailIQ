@@ -98,10 +98,10 @@ of the host's intake slots before parsing (`HAILIQ_MAX_AUDIO_INFLIGHT`, 4 by def
 
 | Page | What it does |
 | --- | --- |
-| Provider keys | Shows each provider HailIQ knows as set (last 4 characters, when it changed) or not set, and which aliases use it. HailIQ checks new keys with an unmetered provider endpoint where available. NVIDIA keys can be saved without an inference test. Replacing a key requires a fresh billing verification for its free routes. OpenRouter and Gemini have a second slot for a paid key. Azure Speech, Cloudflare, Deepgram, DeepInfra, Speechify and Venice keys can be stored, but HailIQ can't send requests to those providers yet. |
+| Provider keys | Shows each provider HailIQ knows as set (last 4 characters, when it changed) or not set, and which aliases use it. HailIQ checks new keys with an unmetered provider endpoint where available. NVIDIA keys can be saved without an inference test. Replacing a key requires a fresh billing verification for its free routes. OpenRouter and Gemini have a second slot for a paid key. Each key can be marked Free (you checked it can't be charged, which turns its free models on for 30 days and blocks paid calls with it) or given a monthly spend limit. Azure Speech, Cloudflare, Deepgram, DeepInfra, Speechify and Venice keys can be stored, but HailIQ can't send requests to those providers yet. |
 | Apps | Add an app (its key is shown once), make a new key for one (the old key stops working at once), turn it on or off, and change its default mode, default and minimum privacy, and paid use. Changes apply without a restart. |
 | Usage | The `/usage` report for this month, the last 7 days, 24 hours or today: spend against the cap, success rate, the share answered by free models, and requests, tokens, cost and latency per app and model, free tiers running out, and errors. |
-| Balances | What's left at each provider with a key: ElevenLabs' monthly plan credits (with the reset date and about how many minutes of transcription that is) and OpenRouter's prepaid credit. Groq, Gemini, Cerebras, NVIDIA and OpenAI have no balance a normal key can read, so they show "not reported". Every row also shows HailIQ's own logged spend there this month. Readings are kept for 5 minutes; "Check again now" asks the providers again. |
+| Balances | What's left at each provider with a key: ElevenLabs' monthly plan credits (with the reset date and about how many minutes of transcription that is) and OpenRouter's prepaid credit. Groq, Gemini, Cerebras, NVIDIA and OpenAI have no balance a normal key can read, so they show "not reported". Venice and Deepgram (with a key that may read billing) report their credit too. Every row also shows HailIQ's own logged spend there this month and the key's monthly limit. Readings are kept for 5 minutes; "Check again now" asks the providers again. |
 | Models | The newest weekly model report in full: which free models are down and why, which were only busy or slow when checked, which are gone at their provider, new models, and any suggested `models.yaml` change. "Run model check now" runs the weekly check on the spot. |
 | Overview | App and key counts, the outcome of the newest model check, and the audit log: every sign-in and change, with what was changed but never a key. |
 
@@ -208,7 +208,7 @@ Backups, alerts, the weekly model report and restoring are in [deploy/OPERATIONS
 - Each app gets its own key; HailIQ stores only its SHA-256 hash.
 - The service is reachable only over Tailscale and, for app containers on the same host, its own private Docker network. It has no public port, and no tunnel or proxy is attached to that network.
 - `/usage` and the dashboard need the admin key from `.env`; an app key gets 403 at `/usage` and can't sign in. The dashboard's audit log records who changed what, never a key. Alerts and reports carry metadata only, and key-shaped strings in provider errors are redacted before they are logged.
-- Paid use needs per-app permission and stays under a monthly cap, and each provider's own dashboard has a spending limit as a second safety net.
+- Paid use needs per-app permission and stays under a monthly cap and each key's own limit, and each provider's own dashboard has a spending limit as a second safety net.
 
 ## License
 

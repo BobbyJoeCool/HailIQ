@@ -11,8 +11,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import secrets
+import sqlite3
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -33,13 +35,13 @@ from . import __version__
 from . import keys as appkeys
 from .apps import MODES, PRIVACY_LEVELS, AppRegistry
 from .balances import BalanceBook, balances_report
-from .billing import verification_issues
+from .billing import free_routes, verification_issues
 from .catalog import secret_provider
 from .config import KEY_DETAILS, KEY_ONLY_PROVIDERS, KEY_SLOTS
 from .cooldown import provider_key
 from .db import now_iso
 from .keycheck import check_key
-from .keystore import KeyStoreError, clean_detail, clean_key
+from .keystore import KeyStoreError, clean_detail, clean_key, clean_limit
 from .modelcheck import ModelCheck
 from .reports import latest
 from .usage import usage_report
@@ -620,10 +622,13 @@ async def run_model_check(
 # --- provider keys -------------------------------------------------------------
 
 KEY_NOTICES = {
-    "saved": "The provider accepted the new {provider} key. Free routes need billing verification.",
+    "saved": "The provider accepted the new {provider} key. If it can't be charged, "
+    "tick Free on its card.",
     "stored": "The provider accepted the new {provider} key. It is stored for later: HailIQ can't "
     "send requests to {provider} yet.",
     "unchecked": "The {provider} key is saved. Verify it in the provider console before use.",
+    "free": "The {provider} key is marked Free. HailIQ won't make paid calls with it.",
+    "billing": "The billing settings for {provider} are saved.",
     "removed": "The {provider} key is removed. Models from {provider} are skipped until a key "
     "is set again.",
 }
@@ -644,6 +649,25 @@ def _known_provider(provider: str) -> str:
     if provider not in KEY_SLOTS:
         raise FormError(404, "HailIQ doesn't know that provider.")
     return provider
+
+
+def _review_token(session: Session, slot: str, identity: bytes, routes: dict, billing: str) -> str:
+    """Fingerprint what a billing form shows: the key, the models it covers and its settings.
+
+    Args:
+        session: Admin session; its CSRF token keys the hash, so the page gives away nothing
+            about the provider key.
+        slot: Key slot.
+        identity: Digest of the key in the slot.
+        routes: Free models that use the key, by credential profile.
+        billing: The key's current billing settings, so a form left open in another tab can't
+            bring back a Free tick that was withdrawn.
+
+    Returns:
+        A hex token to send with the form and compare on save.
+    """
+    shown = json.dumps([slot, identity.hex(), routes, billing], sort_keys=True).encode()
+    return hmac.new(session.csrf.encode(), shown, hashlib.sha256).hexdigest()
 
 
 async def keys_page(
@@ -682,6 +706,18 @@ async def keys_page(
         shown = (slot if slot in KEY_SLOTS else secret_provider(slot) for slot in slots)
         for slot in dict.fromkeys(shown):
             used_by.setdefault(slot, []).append(alias)
+    issues = verification_issues(gw.catalog, state.settings)
+    # Keys whose confirmation is missing, incomplete or over: shown unticked, to be ticked again.
+    unconfirmed = {
+        gw.catalog.credentials[i.profile].secret_ref for i in issues if i.state != "expiring"
+    }
+    identities = state.settings.keystore.identities()
+    routes = {slot: free_routes(slot, gw.catalog) for slot in KEY_SLOTS}
+    try:
+        spent = await gw.ledger.slot_spend()
+    except sqlite3.Error:  # the page must still open: it is where keys get replaced
+        log.error("Spend log unreadable: spend per key is missing from the keys page")
+        spent = {}
     rows = [
         {
             "provider": k.provider,
@@ -689,7 +725,24 @@ async def keys_page(
             "last4": k.last4,
             "changed_at": k.changed_at,
             "aliases": used_by.get(k.provider, []),
-            "cooling": active.get(provider_key(secret_provider(k.provider))),
+            "cooling": active.get(provider_key(k.provider)),
+            # A slot made for paid use can't be marked free.
+            "can_be_free": not k.provider.endswith("__paid"),
+            "free": k.free and k.provider not in unconfirmed,
+            "free_lapsed": k.free and k.provider in unconfirmed,
+            "free_until": k.free_until,
+            "free_models": sorted({m for models in routes[k.provider].values() for m in models}),
+            "review": _review_token(
+                session,
+                k.provider,
+                identities[k.provider],
+                routes[k.provider],
+                state.settings.keystore.billing_state(k.provider),
+            )
+            if k.provider in identities
+            else "",
+            "limit": k.limit_usd,
+            "spent": spent.get(k.provider, 0.0),
             "detail": k.detail,
             "detail_label": KEY_DETAILS[k.provider].label if k.provider in KEY_DETAILS else None,
             "key_only": k.provider in KEY_ONLY_PROVIDERS,
@@ -706,9 +759,8 @@ async def keys_page(
             "notice": notice,
             "error": error,
             "error_provider": error_provider,
-            "approvals": [
-                issue.message() for issue in verification_issues(gw.catalog, state.settings)
-            ],
+            "approvals": [issue.message() for issue in issues],
+            "cap": gw.catalog.monthly_paid_cap_usd,
         },
         status=status,
     )
@@ -801,7 +853,7 @@ async def set_key(
             error_provider=provider,
             status=500,
         )
-    gw.cooldowns.clear_provider(base)
+    gw.cooldowns.clear_provider(provider)
     request.app.state.balances.forget(provider)  # the balance belonged to the old key
     await audit(
         request, "key_set", result.outcome if result.outcome == "unchecked" else "ok", provider
@@ -811,6 +863,82 @@ async def set_key(
         done = "unchecked"
     else:
         done = "stored" if provider in KEY_ONLY_PROVIDERS else "saved"
+    return RedirectResponse(f"/admin/keys?done={done}&provider={provider}", status_code=303)
+
+
+@router.post("/keys/{provider}/billing")
+async def set_billing(
+    request: Request,
+    provider: str,
+    session: Annotated[Session, Depends(current_session)],
+    form: Annotated[dict, Depends(checked_form)],
+):
+    """Mark a key as free, or set its monthly spend limit. Takes effect at once.
+
+    Args:
+        request: Incoming ASGI request.
+        provider: Key slot.
+        session: Authenticated admin session.
+        form: Validated dashboard form fields: `free`, `not_free`, `limit` and
+            `review`.
+
+    Returns:
+        A redirect after saving or a page explaining why nothing changed.
+
+    Raises:
+        FormError: The slot is unknown.
+        sqlite3.Error: The action cannot be audited.
+    """
+    provider = _known_provider(provider)
+    state = request.app.state
+    free = "free" in form  # an unticked checkbox isn't sent at all
+    identity = state.settings.keystore.identities().get(provider)
+    routes = free_routes(provider, state.gateway.catalog)
+    try:
+        if identity is None:
+            raise KeyStoreError("Set a key first.")
+        # A tick only counts for the key, the models and the settings that were on the page.
+        billing = state.settings.keystore.billing_state(provider)
+        expected = _review_token(session, provider, identity, routes, billing)
+        if not hmac.compare_digest(form.get("review", "").encode(), expected.encode()):
+            raise KeyStoreError(
+                "The key, its models or its settings changed meanwhile. Check and try again."
+            )
+        # The box shows unticked once a confirmation has run out. Saving it that way must not
+        # quietly let paid calls use a key that was marked Free.
+        lapsed = any(
+            i.state != "expiring" and i.profile in routes
+            for i in verification_issues(state.gateway.catalog, state.settings)
+        )
+        still_free = state.settings.keystore.is_free(provider) and lapsed
+        if still_free and not free and "not_free" not in form:
+            raise KeyStoreError("Tick Free to confirm it again, or tick that it can be charged.")
+        if free and "not_free" in form:
+            raise KeyStoreError("Tick one of the two, not both.")
+        if free and provider.endswith("__paid"):
+            raise KeyStoreError("This slot is for a paid key, so it can't be marked Free.")
+        state.settings.keystore.set_billing(
+            provider,
+            identity=identity,
+            free=free,
+            limit_usd=None if free else clean_limit(form.get("limit", "")),
+            routes=routes,
+        )
+    except (KeyStoreError, OSError) as exc:
+        failed = isinstance(exc, OSError)
+        await audit(request, "key_billing", "write_failed" if failed else "invalid", provider)
+        if failed:
+            log.error("Billing settings for %s not saved: %s", provider, type(exc).__name__)
+        return await keys_page(
+            request,
+            session,
+            error="Couldn't write the change to disk. Nothing changed." if failed else str(exc),
+            error_provider=provider,
+            status=500 if failed else 400,
+        )
+    await audit(request, "key_free" if free else "key_billing", "ok", provider)
+    log.info("Billing settings for %s changed from the dashboard", provider)
+    done = "free" if free else "billing"
     return RedirectResponse(f"/admin/keys?done={done}&provider={provider}", status_code=303)
 
 
@@ -858,7 +986,7 @@ async def remove_key(
             status=500,
         )
     request.app.state.balances.forget(provider)
-    request.app.state.gateway.cooldowns.clear_provider(secret_provider(provider))
+    request.app.state.gateway.cooldowns.clear_provider(provider)
     await audit(request, "key_remove", "ok" if removed else "not_set", provider)
     if removed:
         log.info("Key for %s removed from the dashboard", provider)

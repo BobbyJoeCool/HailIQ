@@ -36,7 +36,10 @@ class VerificationIssue:
         Returns:
             A sentence naming the profile, what is wrong and the command that fixes it.
         """
-        fix = f"run hailiq-check-models --confirm-zero-overage {self.profile}"
+        fix = (
+            "tick Free on its card on the Provider keys page, or run "
+            f"hailiq-check-models --confirm-zero-overage {self.profile}"
+        )
         when = self.expires_at.strftime("%Y-%m-%d") if self.expires_at else ""
         if self.state == "expiring":
             return f"{self.profile}: free-route approval expires {when}; {fix}."
@@ -108,6 +111,41 @@ def verification_issues(
     return issues
 
 
+def key_slot(entry: ModelEntry, catalog: Catalog) -> str:
+    """Name the key slot a model's calls use.
+
+    Args:
+        entry: Catalog model.
+        catalog: Catalog declaring the entry's credential profile.
+
+    Returns:
+        The profile's slot, or the provider's main slot without a profile.
+    """
+    profile = catalog.credentials.get(entry.credential) if entry.credential else None
+    return profile.secret_ref if profile else entry.provider
+
+
+def free_routes(slot: str, catalog: Catalog) -> dict[str, list[str]]:
+    """List the free models a confirmation for one key has to cover.
+
+    Args:
+        slot: Key slot being confirmed as free.
+        catalog: Active catalog.
+
+    Returns:
+        Exact free model IDs by credential profile; empty when no free model uses the key.
+    """
+    routes: dict[str, set[str]] = {}
+    for entries in catalog.all_aliases().values():
+        for entry in entries:
+            if entry.tier != "free" or not entry.credential:
+                continue
+            profile = catalog.credentials[entry.credential]
+            if profile.secret_ref == slot and profile.require_hard_zero_overage:
+                routes.setdefault(entry.credential, set()).add(entry.model)
+    return {name: sorted(models) for name, models in routes.items()}
+
+
 def route_key(entry: ModelEntry, settings: Settings, catalog: Catalog) -> tuple[str | None, str]:
     """Resolve a route's credential and enforce its free billing eligibility.
 
@@ -129,7 +167,10 @@ def route_key(entry: ModelEntry, settings: Settings, catalog: Catalog) -> tuple[
     if entry.tier == "free":
         if not profile or not profile.require_hard_zero_overage or settings.keystore is None:
             return None, "billing_unverified"
+        # Only this exact model, on this exact key, for as long as the confirmation lasts.
         verified = settings.keystore.verified_free_key(ref, entry.credential, entry.model)
         if verified != key:
             return None, "billing_unverified"
+    elif settings.keystore is not None and settings.keystore.is_free(ref):
+        return None, "key_is_free"  # the operator said this key must never be charged
     return key, ""
