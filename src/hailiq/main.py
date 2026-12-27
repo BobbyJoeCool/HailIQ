@@ -28,12 +28,12 @@ from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
 from .auth import require_admin, require_app
 from .balances import balances_report
 from .billing import key_slot, verification_issues
-from .catalog import Catalog, read_catalog
+from .catalog import KINDS, Catalog, read_catalog
 from .config import Settings, get_settings
 from .cooldown import Cooldowns
 from .db import Ledger, parse_since
 from .errors import BodyLimit, BodyLimitError, GatewayError, SafeHTTP, install_handlers
-from .schemas import ChatCompletionRequest
+from .schemas import ChatCompletionRequest, ImageRequest, SpeechRequest
 from .usage import usage_report
 
 log = logging.getLogger("hailiq")
@@ -267,7 +267,7 @@ def create_app(
 
     @app.get("/v1/models")
     async def list_models(_: Annotated[App, Depends(require_app)]):
-        """List chat and transcription aliases and their catalog metadata.
+        """List the aliases of every kind and their catalog metadata.
 
         Args:
             _: Authenticated app authorized to view the model list.
@@ -289,8 +289,14 @@ def create_app(
                         for e in entries
                     ],
                     "kind": kind,
+                    # Speech only: every voice some model behind the alias has.
+                    **(
+                        {"voices": list(dict.fromkeys(v for e in entries for v, _ in e.voices))}
+                        if kind == "speech"
+                        else {}
+                    ),
                 }
-                for kind in ("chat", "transcription")
+                for kind in KINDS
                 for alias, entries in gw.catalog.section(kind).items()
             ],
         }
@@ -324,6 +330,74 @@ def create_app(
             wants_usage=body.wants_usage,
         )
         return await router.run(app.state.gateway, job)
+
+    async def run_media(
+        body: SpeechRequest | ImageRequest, request: Request, caller: App, kind: str
+    ):
+        """Resolve request policy and dispatch a speech or image job through the gateway.
+
+        Args:
+            body: Validated request.
+            request: Incoming request with optional HailIQ headers.
+            caller: Authenticated app whose defaults and permissions apply.
+            kind: Endpoint kind, `speech` or `image`.
+
+        Returns:
+            The audio or the image reply.
+
+        Raises:
+            GatewayError: Policy validation or provider routing fails.
+        """
+        job = router.Job(
+            app=caller,
+            alias=body.model,
+            mode=body.mode or _header(request, "x-hailiq-mode", MODES) or caller.default_mode,
+            privacy=_privacy(caller, request, body.privacy),
+            messages=[],
+            params={},
+            stream=False,
+            kind=kind,
+            item=body.item(),
+        )
+        return await router.run(app.state.gateway, job)
+
+    @app.post("/v1/audio/speech")
+    async def audio_speech(
+        body: SpeechRequest, request: Request, caller: Annotated[App, Depends(require_app)]
+    ):
+        """Read a text out loud.
+
+        Args:
+            body: Validated OpenAI speech request.
+            request: Incoming request with optional HailIQ headers.
+            caller: Authenticated app whose defaults and permissions apply.
+
+        Returns:
+            The audio file.
+
+        Raises:
+            GatewayError: Policy validation or provider routing fails.
+        """
+        return await run_media(body, request, caller, "speech")
+
+    @app.post("/v1/images/generations")
+    async def image_generations(
+        body: ImageRequest, request: Request, caller: Annotated[App, Depends(require_app)]
+    ):
+        """Make one image from a description.
+
+        Args:
+            body: Validated OpenAI image request.
+            request: Incoming request with optional HailIQ headers.
+            caller: Authenticated app whose defaults and permissions apply.
+
+        Returns:
+            An OpenAI JSON response with the image as base64.
+
+        Raises:
+            GatewayError: Policy validation or provider routing fails.
+        """
+        return await run_media(body, request, caller, "image")
 
     @app.post(AUDIO_PATH)
     async def audio_transcriptions(request: Request, caller: Annotated[App, Depends(require_app)]):
@@ -368,7 +442,7 @@ def create_app(
                         params={},
                         stream=False,
                         kind="transcription",
-                        audio=audio,
+                        item=audio,
                     )
                     return await router.run(gw, job, release_slot=release)
                 finally:

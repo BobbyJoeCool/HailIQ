@@ -14,10 +14,9 @@ from pydantic import SecretStr
 
 from hailiq import admin
 from hailiq.config import (
-    KEY_ONLY_PROVIDERS,
     KEY_SLOTS,
     PROVIDER_KEY_CHECKS,
-    PROVIDER_KEY_FIELDS,
+    PROVIDERS,
 )
 from hailiq.cooldown import Cooldowns, provider_key
 from hailiq.main import create_app
@@ -144,8 +143,7 @@ def post(dash, path, **fields):
 
 def test_metered_provider_check_is_excluded():
     """Key validation uses only the supported unmetered provider endpoints."""
-    known = {*PROVIDER_KEY_FIELDS, *KEY_ONLY_PROVIDERS}
-    assert known - {"nvidia_nim"} == set(PROVIDER_KEY_CHECKS)
+    assert set(PROVIDERS) - {"nvidia_nim"} == set(PROVIDER_KEY_CHECKS)
 
 
 def test_page_lists_every_provider_with_last4_only(dash, settings):
@@ -453,8 +451,10 @@ ACCOUNT = "0123456789abcdef0123456789abcdef"
         ("speechify", None, "https://api.speechify.ai/v1/voices"),
     ],
 )
-def test_key_for_a_later_provider_is_checked_and_stored(dash, settings, fake, slot, detail, url):
-    """Check and store a key HailIQ can't use yet, and say so.
+def test_key_set_only_on_the_dashboard_is_checked_and_stored(
+    dash, settings, fake, slot, detail, url
+):
+    """Check and store a key that .env has no place for, with its extra value.
 
     Args:
         dash: Signed-in admin dashboard client.
@@ -467,10 +467,10 @@ def test_key_for_a_later_provider_is_checked_and_stored(dash, settings, fake, sl
     fake.good.add(NEW_KEY)
     fields = {"key": NEW_KEY} | ({"detail": detail} if detail else {})
     r = post(dash, f"/admin/keys/{slot}", **fields)
-    assert r.status_code == 303 and "done=stored" in r.headers["location"]
+    assert r.status_code == 303 and "done=saved" in r.headers["location"]
     assert [str(call.url) for call in fake.calls] == [url]
     page = dash.get(r.headers["location"]).text
-    assert "send requests to" in page and NEW_KEY not in page
+    assert "accepted the new" in page and NEW_KEY not in page
     settings.keystore.reload()  # what a restart reads back
     assert settings.key_for(slot) == NEW_KEY
     assert settings.keystore.detail(slot) == detail

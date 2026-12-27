@@ -37,7 +37,7 @@ from .apps import MODES, PRIVACY_LEVELS, AppRegistry
 from .balances import BalanceBook, balances_report
 from .billing import free_routes, verification_issues
 from .catalog import secret_provider
-from .config import KEY_DETAILS, KEY_ONLY_PROVIDERS, KEY_SLOTS
+from .config import KEY_DETAILS, KEY_SLOTS
 from .cooldown import provider_key
 from .db import now_iso
 from .keycheck import check_key
@@ -624,8 +624,6 @@ async def run_model_check(
 KEY_NOTICES = {
     "saved": "The provider accepted the new {provider} key. If it can't be charged, "
     "tick Free on its card.",
-    "stored": "The provider accepted the new {provider} key. It is stored for later: HailIQ can't "
-    "send requests to {provider} yet.",
     "unchecked": "The {provider} key is saved. Verify it in the provider console before use.",
     "free": "The {provider} key is marked Free. HailIQ won't make paid calls with it.",
     "billing": "The billing settings for {provider} are saved.",
@@ -745,7 +743,6 @@ async def keys_page(
             "spent": spent.get(k.provider, 0.0),
             "detail": k.detail,
             "detail_label": KEY_DETAILS[k.provider].label if k.provider in KEY_DETAILS else None,
-            "key_only": k.provider in KEY_ONLY_PROVIDERS,
         }
         for k in state.settings.keystore.status()
     ]
@@ -859,10 +856,7 @@ async def set_key(
         request, "key_set", result.outcome if result.outcome == "unchecked" else "ok", provider
     )
     log.info("Key for %s replaced from the dashboard", provider)
-    if result.outcome == "unchecked":
-        done = "unchecked"
-    else:
-        done = "stored" if provider in KEY_ONLY_PROVIDERS else "saved"
+    done = "unchecked" if result.outcome == "unchecked" else "saved"
     return RedirectResponse(f"/admin/keys?done={done}&provider={provider}", status_code=303)
 
 

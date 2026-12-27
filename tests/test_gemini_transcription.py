@@ -15,7 +15,7 @@ from openai.types.audio import TranscriptionVerbose
 from hailiq import providers, transcribe
 from hailiq.catalog import CatalogError, ModelEntry, parse_catalog
 
-from .conftest import _REAL_ATRANSCRIPTION, GOOD_KEY, auth, verify_catalog
+from .conftest import _REAL_ATRANSCRIPTION, GOOD_KEY, auth, caller, verify_catalog
 from .test_elevenlabs import wav
 
 URL = "/v1/audio/transcriptions"
@@ -123,7 +123,7 @@ def run(audio: transcribe.Audio) -> dict:
         HailIQ's shared transcription fields.
     """
     return transcribe.clean(
-        asyncio.run(transcribe.call(GEMINI, audio, "test-key", 30)), GEMINI, audio
+        asyncio.run(transcribe.call(GEMINI, audio, caller("test-key"))), GEMINI, audio
     )
 
 

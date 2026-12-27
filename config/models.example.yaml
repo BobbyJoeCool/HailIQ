@@ -13,11 +13,18 @@
 # Free routes need a current verification that the provider can't bill the key for overage:
 # see deploy/OPERATIONS.md, "Verifying free credentials".
 # price: { input: 0.10, output: 0.50 }
-#                        (optional, paid chat models) dollars per million tokens. Needed when
+#                        (paid chat models, optional) dollars per million tokens. Needed when
 #                        LiteLLM has no price for the model or lists it at $0, and for every
 #                        paid OpenRouter model, where it is also the most a host may charge.
 #                        If long prompts cost more, give the highest price: it is what the cap
 #                        reserves. The cost logged is the provider's own figure when it sends one.
+# Every other paid model needs a price, because nothing else knows what it costs:
+#   price: { minute: 0.01 }       transcription, dollars per minute of audio. Include any extra
+#                                 charge for speaker labels.
+#   price: { characters: 3.50 }   speech, dollars per million characters
+#   price: { image: 0.01 }        images, dollars per 1024x1024 image. Larger ones count by area,
+#                                 except at Venice, where one price covers every size: give the
+#                                 highest one.
 # tools: true            (optional) the model returns valid tool calls. Only these models get
 #                        requests that send tools. Set it from hailiq-check-models --tools.
 
@@ -37,6 +44,13 @@ providers:
   # request. anonymized: another company runs it and sees the prompt, though not whose it is.
   # So may-train by default, and data: no-train only on entries it lists as private.
   venice: { data: may-train }
+  # HailIQ opts out of Deepgram's model improvement program on every call.
+  deepgram: { data: no-train }
+  deepinfra: { data: no-train }
+  cloudflare: { data: no-train }
+  # Read these two companies' terms for your own plan before tagging them no-train.
+  azure: { data: may-train }
+  speechify: { data: may-train }
   # ElevenLabs needs a credit plan: HailIQ checks what's left this month before each upload.
   elevenlabs: { data: may-train, credits_per_minute: 66.7, reserve_minutes: 5 }
 
@@ -46,6 +60,12 @@ credentials:
   elevenlabs_free: { provider: elevenlabs, secret_ref: elevenlabs, require_hard_zero_overage: true }
   openai_paid: { provider: openai, secret_ref: openai }
   venice_paid: { provider: venice, secret_ref: venice }
+  deepinfra_paid: { provider: deepinfra, secret_ref: deepinfra }
+  deepgram_paid: { provider: deepgram, secret_ref: deepgram }
+  # Set these keys on the dashboard: Azure also needs its region, Cloudflare its account ID.
+  cloudflare_free: { provider: cloudflare, secret_ref: cloudflare, require_hard_zero_overage: true }
+  azure_free: { provider: azure, secret_ref: azure, require_hard_zero_overage: true }
+  speechify_free: { provider: speechify, secret_ref: speechify, require_hard_zero_overage: true }
 
 # Order matters: HailIQ tries each model in turn. Model IDs change often, so check these
 # against each provider's list before using them.
@@ -73,10 +93,42 @@ aliases:
   venice:
     - { model: venice/venice-uncensored-1-2, tier: paid, credential: venice_paid, data: no-train, price: { input: 0.10, output: 0.45 } }
 
+  # The same kind of model at two hosts. Cloudflare's free plan stops at a daily limit.
+  open-models:
+    - { model: cloudflare/@cf/openai/gpt-oss-20b, tier: free, credential: cloudflare_free }
+    - { model: deepinfra/openai/gpt-oss-20b, tier: paid, credential: deepinfra_paid, price: { input: 0.03, output: 0.14 } }
+
 # Audio to text: POST /v1/audio/transcriptions. These aliases take audio only; chat aliases
-# above take messages only. Paid transcription models aren't supported yet.
+# above take messages only.
 transcription:
   whisper:
     - { model: groq/whisper-large-v3-turbo, tier: free, credential: groq_free, capabilities: [prompt] }
   scribe:
     - { model: elevenlabs/scribe_v3, tier: free, credential: elevenlabs_free, capabilities: [diarization, num_speakers] }
+  whisper-hosts:
+    - { model: cloudflare/@cf/openai/whisper-large-v3-turbo, tier: free, credential: cloudflare_free, capabilities: [prompt] }
+    - { model: deepinfra/openai/whisper-large-v3-turbo, tier: paid, credential: deepinfra_paid, capabilities: [prompt], price: { minute: 0.0002 } }
+  nova:
+    - { model: deepgram/nova-3, tier: paid, credential: deepgram_paid, capabilities: [diarization], price: { minute: 0.0112 } }
+
+# Text to audio: POST /v1/audio/speech.
+# voices: the names your apps ask for, and what each provider calls that voice. Give the models
+# behind an alias the same names, so a fallback answers in a similar voice. A model that lacks
+# the voice an app asked for is skipped.
+speech:
+  narrator:
+    - { model: azure/neural, tier: free, credential: azure_free, voices: { woman: en-US-AvaNeural, man: en-US-AndrewNeural } }
+    - { model: cloudflare/@cf/deepgram/aura-2-en, tier: free, credential: cloudflare_free, voices: { woman: thalia, man: apollo } }
+    - { model: deepinfra/hexgrad/Kokoro-82M, tier: paid, credential: deepinfra_paid, price: { characters: 0.99 }, voices: { woman: af_heart, man: am_michael } }
+    - { model: venice/tts-kokoro, tier: paid, credential: venice_paid, data: no-train, price: { characters: 3.50 }, voices: { woman: af_heart, man: am_michael } }
+    - { model: deepgram/aura-2, tier: paid, credential: deepgram_paid, price: { characters: 30 }, voices: { woman: thalia-en, man: apollo-en } }
+  # GET https://api.speechify.ai/v1/voices lists the voices your key can use.
+  speechify:
+    - { model: speechify/simba-3.5, tier: free, credential: speechify_free, voices: { woman: harper_32, man: geffen_32 } }
+
+# Text to image: POST /v1/images/generations.
+image:
+  picture:
+    - { model: cloudflare/@cf/black-forest-labs/flux-1-schnell, tier: free, credential: cloudflare_free }
+    - { model: venice/z-image-turbo, tier: paid, credential: venice_paid, data: no-train, price: { image: 0.01 } }
+    - { model: deepinfra/black-forest-labs/FLUX-2-klein-4b, tier: paid, credential: deepinfra_paid, price: { image: 0.014 } }

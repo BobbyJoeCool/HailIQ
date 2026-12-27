@@ -13,14 +13,14 @@ from typing import Any
 import anyio
 import httpx
 import litellm
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from . import credits as creditlib
-from . import providers, transcribe
+from . import images, media, providers, speech, transcribe
 from .apps import App
 from .billing import key_slot, route_key
-from .catalog import Catalog, ModelEntry
+from .catalog import KINDS, Catalog, ModelEntry
 from .config import Settings
 from .cooldown import Cooldowns, model_key, provider_key
 from .db import Attempt, Ledger, RequestRecord
@@ -89,7 +89,7 @@ class Slots:
 
 @dataclass
 class Job:
-    """Carry validated input, app policy and optional audio through routing.
+    """Carry validated input and app policy through routing.
 
     Attributes:
         app: Authenticated caller and its routing permissions.
@@ -101,7 +101,7 @@ class Job:
         stream: Whether the caller requested incremental SSE output.
         wants_usage: Whether to send the optional final usage-only chunk.
         kind: Request endpoint kind.
-        audio: Optional transcription input kept only for the request.
+        item: The upload, text or prompt of a request that isn't chat, kept only for the request.
         request_id: Request correlation identifier returned to the caller.
     """
 
@@ -113,8 +113,8 @@ class Job:
     params: dict[str, Any]
     stream: bool
     wants_usage: bool = False
-    kind: str = "chat"  # chat | transcription
-    audio: transcribe.Audio | None = None  # transcription only; never logged
+    kind: str = "chat"  # one of catalog.KINDS
+    item: providers.Item | None = None  # every kind but chat; never logged
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
 
@@ -169,8 +169,8 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
     entries = section.get(job.alias)
     if entries is None:
         names = ", ".join(sorted(section)) or "(none configured)"
-        other = "chat" if job.kind == "transcription" else "transcription"
-        if job.alias in gw.catalog.section(other):
+        other = next((k for k in KINDS if job.alias in gw.catalog.section(k)), None)
+        if other:
             message = f"'{job.alias}' is a {other} model. For {job.kind}, use one of: {names}."
         else:
             message = f"Unknown model '{job.alias}'. Use one of: {names}."
@@ -183,13 +183,21 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
         job.privacy,
         entries,
         tools=bool(job.params.get("tools")),
-        capabilities=job.audio.required_capabilities() if job.audio else frozenset(),
+        capabilities=(
+            job.item.required_capabilities()
+            if isinstance(job.item, transcribe.Audio)
+            else frozenset()
+        ),
     )
-    if job.audio is None:
+    # Settle here, before anything is sent, which providers can do what this request asks.
+    if job.kind == "chat":
         return chosen
-    # Settle here, before any upload, which providers can honor this file's options. In a
-    # thread, because reading a large file's length would hold up every other request.
-    refusals = [await asyncio.to_thread(transcribe.refusal, e, job.audio) for e in chosen]
+    if job.kind == "transcription":
+        # In a thread, because reading a large file's length would hold up every other request.
+        refusals = [await asyncio.to_thread(transcribe.refusal, e, job.item) for e in chosen]
+    else:
+        check = speech.refusal if job.kind == "speech" else images.refusal
+        refusals = [check(e, job.item) for e in chosen]
     fits = [e for e, why in zip(chosen, refusals, strict=True) if why is None]
     if not fits:
         code, message = refusals[0]
@@ -535,7 +543,7 @@ async def _hold_credits(gw, job, entry, api_key, attempts, record, carry, deadli
         GatewayError: The upload's duration could not be read.
     """
     try:
-        seconds = job.audio.seconds()
+        seconds = job.item.seconds()
     except transcribe.UnreadableAudio:
         attempts.append(Attempt(entry.model, "audio_unreadable"))
         await _save(gw, record("error", error="audio_unreadable"))
@@ -607,6 +615,7 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
         # Fixed for this attempt: a reload can move the model to another key while it runs.
         slot = key_slot(entry, gw.catalog)
         api_key, refusal = operational_key(gw, entry)
+        detail = gw.settings.detail_for(slot)
         if not api_key:
             attempts.append(Attempt(entry.model, refusal))
             continue
@@ -617,9 +626,12 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
 
         params, reserved, reservation_id = job.params, 0.0, None
         if entry.tier == "paid":
-            params = _paid_params(gw, job.params)
             try:
-                estimate = providers.estimate_max_cost(entry, job.messages, params)
+                if job.kind == "chat":
+                    params = _paid_params(gw, job.params)
+                    estimate = providers.estimate_max_cost(entry, job.messages, params)
+                else:
+                    estimate = await providers.estimate_item_cost(entry, job.item)
             except ValueError:
                 log.error(
                     "request=%s paid model %s has no known price: refused",
@@ -695,16 +707,23 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
         buffered: list[dict[str, Any]] = []
         try:
             with anyio.fail_after(max(0, deadline - time.monotonic())):
-                if job.kind == "transcription":
-                    response = await transcribe.call(entry, job.audio, api_key, remaining)
+                # A long recording takes minutes; everything else gets the usual limit per call.
+                timeout_s = remaining
+                if job.kind != "transcription":
+                    timeout_s = min(gw.catalog.request_timeout_seconds, remaining)
+                if job.kind != "chat":
+                    caller = media.Caller(api_key, detail, timeout_s, gw.http)
+                    with anyio.fail_after(timeout_s):
+                        response = await providers.send(entry, job.item, caller)
                 else:
                     response = await providers.complete(
                         entry,
                         job.messages,
                         params,
                         api_key,
-                        min(gw.catalog.request_timeout_seconds, remaining),
+                        timeout_s,
                         stream=job.stream,
+                        detail=detail,
                     )
             if job.stream:
                 upstream = response
@@ -802,11 +821,20 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 slot,
             )
 
-        if job.kind == "transcription":
-            data = transcribe.clean(response, entry, job.audio)
+        if job.kind != "chat":
+            seconds = None
+            if job.kind == "transcription":
+                response = transcribe.clean(response, entry, job.item)
+                seconds = response["duration"]
+            cost = providers.item_cost(entry, job.item, response)
             await _save(
                 gw,
-                record("ok", model_used=entry.model, audio_seconds=data["duration"]),
+                record(
+                    "ok",
+                    model_used=entry.model,
+                    audio_seconds=seconds,
+                    cost_usd=reserved if cost is None else cost,
+                ),
             )
             log.info(
                 "request=%s app=%s alias=%s model=%s ok attempts=%d",
@@ -816,7 +844,7 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 entry.model,
                 len(attempts),
             )
-            return transcribe.reply(data, job.audio, _headers(job, entry, attempts))
+            return _media_reply(job, entry, response, _headers(job, entry, attempts))
 
         data = providers.clean(response.model_dump(), entry.model)
         usage = data.get("usage") or {}
@@ -870,6 +898,27 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
         headers=_headers(job, None, attempts),
         extra={"attempts": _summary(attempts)},
     )
+
+
+def _media_reply(job: Job, entry: ModelEntry, answer: Any, headers: dict[str, str]) -> Response:
+    """Build the app's response to a request that isn't chat.
+
+    Args:
+        job: Validated gateway request.
+        entry: Model that answered.
+        answer: The cleaned transcript, the audio or the image file.
+        headers: Gateway headers describing the request and chosen model.
+
+    Returns:
+        The OpenAI-compatible response.
+    """
+    if job.kind == "transcription":
+        return transcribe.reply(answer, job.item, headers)
+    if job.kind == "speech":
+        media_type = speech.FORMATS[job.item.format]
+        return Response(answer.content, media_type=media_type, headers=headers)
+    body = images.reply(answer, job.item, entry, int(time.time()))
+    return JSONResponse(body, headers=headers)
 
 
 async def _release(gw: Gateway, reservation_id: str) -> None:
