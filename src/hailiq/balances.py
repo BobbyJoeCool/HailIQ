@@ -5,6 +5,7 @@ Six providers report a balance through their API:
   way as the transcription credit check (credits.elevenlabs_usage).
 - OpenRouter: credits bought and used on the account (GET /api/v1/credits). Not the key's
   own `limit_remaining` from /api/v1/key: a key with a $0 limit would always show nothing.
+  A key kept free can't spend those dollars, so it shows its free requests left today.
 - Venice: the account's dollar credit, from the key's rate-limits endpoint.
 - Deepgram: the project's dollar credit. The key needs permission to read billing.
 - Speechify: the workspace's dollar credit. The key needs `billing:read` or no limits.
@@ -42,6 +43,7 @@ log = logging.getLogger("hailiq.balances")
 VENICE_LIMITS = PROVIDER_KEY_CHECKS["venice"]
 DEEPGRAM_PROJECTS = PROVIDER_KEY_CHECKS["deepgram"]
 OPENROUTER_CREDITS = "https://openrouter.ai/api/v1/credits"
+OPENROUTER_KEY = PROVIDER_KEY_CHECKS["openrouter"]
 SPEECHIFY_BALANCE = "https://api.speechify.ai/v1/workspaces/current/balance"
 DEEPINFRA_CHECKLIST = "https://api.deepinfra.com/payment/checklist"
 CACHE_SECONDS = 300  # a good reading is reused this long
@@ -54,7 +56,7 @@ class Reading:
     """Represent the numeric balance, units and optional reset time reported by a provider.
 
     Attributes:
-        unit: Measurement unit, such as USD or credits.
+        unit: Measurement unit: USD, credits or (free) requests.
         remaining: Balance the provider reports as available.
         total: Credits purchased or monthly plan limit, if the provider says.
         used: Consumption measured by the provider, if it says.
@@ -62,7 +64,7 @@ class Reading:
         note: Optional supplemental detail about the balance.
     """
 
-    unit: str  # USD | credits
+    unit: str  # USD | credits | requests
     remaining: float
     total: float | None = None
     used: float | None = None
@@ -168,6 +170,30 @@ async def read_openrouter(client: httpx.AsyncClient, key: str, now: float) -> Re
         raise creditlib.CheckFailed("credit_check_failed", 200) from None
     note = f"Plus ${max(0.0, grants):,.2f} left in credit grants." if grants else None
     return Reading("USD", max(0.0, total - used), total, used, note=note)
+
+
+async def read_openrouter_free(client: httpx.AsyncClient, key: str, now: float) -> Reading:
+    """Read how many free-model requests an OpenRouter account has left today.
+
+    Args:
+        client: HTTP client used for the operation.
+        key: Provider credential for the request.
+        now: Current Unix time, used to work out the next reset.
+
+    Returns:
+        The free requests left, allowed and used in the current UTC day.
+
+    Raises:
+        CheckFailed: OpenRouter refuses the request or its reply isn't understood.
+    """
+    body = await _get_json(client, OPENROUTER_KEY, {"Authorization": f"Bearer {key}"})
+    try:
+        free = body["data"]["free_model_daily_requests"]
+        left, limit, used = (_number(free[name]) for name in ("remaining", "limit", "used"))
+    except (KeyError, TypeError):
+        raise creditlib.CheckFailed("credit_check_failed", 200) from None
+    midnight = (now // 86_400 + 1) * 86_400  # the count starts over at 00:00 UTC
+    return Reading("requests", max(0.0, left), limit, used, _iso(midnight))
 
 
 async def read_elevenlabs(client: httpx.AsyncClient, key: str, now: float) -> Reading:
@@ -341,6 +367,24 @@ READERS: dict[str, Reader] = {
     "speechify": read_speechify,
     "venice": read_venice,
 }
+# Used instead for a key that must stay free, where the account's dollars would mislead.
+FREE_READERS: dict[str, Reader] = {"openrouter": read_openrouter_free}
+
+
+def _kept_free(slot: str, credentials: dict[str, str | None], store) -> bool:
+    """Tell whether a key is only for free models.
+
+    Args:
+        slot: Key slot to look at.
+        credentials: Current key of every slot, None where there is none.
+        store: Key store with the Free marks, or None when there isn't one.
+
+    Returns:
+        Whether the key is marked Free, or a separate paid key is set for its provider.
+    """
+    if store and store.is_free(slot):
+        return True
+    return bool(credentials.get(f"{slot}__paid"))
 
 
 def _iso(unix: float) -> str:
@@ -424,22 +468,28 @@ class BalanceBook:
         ttl = self.cache_seconds if balance.status == "ok" else self.retry_seconds
         return balance if self.clock() - at < ttl else None
 
-    async def read(self, provider: str, key: str, client: httpx.AsyncClient) -> Balance:
+    async def read(
+        self, provider: str, key: str, client: httpx.AsyncClient, *, free: bool = False
+    ) -> Balance:
         """Read a provider balance, caching only results from the current generation.
 
         Args:
             provider: Key slot to query; `openrouter__paid` is read like `openrouter`.
             key: Credential for the request.
             client: HTTP client for the bounded read.
+            free: Whether the key is only for free models.
 
         Returns:
             The balance or a safe status describing why it is unavailable.
         """
-        reader = READERS.get(secret_provider(provider))
+        base = secret_provider(provider)
+        free = free and base in FREE_READERS
+        reader = FREE_READERS[base] if free else READERS.get(base)
         if reader is None:
             return Balance(provider, "not_reported")
         started = self._gen(provider)
-        identity = hashlib.sha256(key.encode()).digest()
+        # Marking a key Free changes what is read, so it must not reuse the other reading.
+        identity = hashlib.sha256(key.encode()).digest() + (b"free" if free else b"")
         lock = self._locks.setdefault(provider, asyncio.Lock())
         async with lock:
             if started == self._gen(provider):
@@ -502,8 +552,13 @@ async def balances_report(gw, settings, book: BalanceBook, client: httpx.AsyncCl
         sqlite3.Error: The spend snapshot cannot be read.
     """
     credentials = {slot: settings.key_for(slot) for slot in KEY_SLOTS}
+    store = settings.keystore
     readings = await asyncio.gather(
-        *(book.read(provider, key, client) for provider, key in credentials.items() if key)
+        *(
+            book.read(slot, key, client, free=_kept_free(slot, credentials, store))
+            for slot, key in credentials.items()
+            if key
+        )
     )
     by_model, untraced = await gw.ledger.month_spend_by_model()
     # A model is described the same way in every alias, so it has one key slot. A model that has
@@ -516,7 +571,6 @@ async def balances_report(gw, settings, book: BalanceBook, client: httpx.AsyncCl
             slot = _provider_of(model)
         spend[slot] = spend.get(slot, 0.0) + cost
     reserved = await gw.ledger.slot_spend()
-    store = settings.keystore
     rows = []
     for balance in readings:
         row = balance.as_dict()

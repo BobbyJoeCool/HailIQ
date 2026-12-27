@@ -31,6 +31,11 @@ class Providers:
         self.eleven = ElevenLabsAccount(limit=10_000, used=1_000)
         self.openrouter_status = 200
         self.openrouter_body: object = {"data": {"total_credits": 10.0, "total_usage": 2.5}}
+        free = {"used": 12, "limit": 50, "remaining": 38}
+        self.openrouter_key: tuple[int, object] = (
+            200,
+            {"data": {"free_model_daily_requests": free}},
+        )
         self.error: Exception | None = None
         self.calls: list[httpx.Request] = []
         # Host -> path -> (status, JSON) for the providers that need no more than that.
@@ -53,6 +58,9 @@ class Providers:
         if self.error:
             raise self.error
         if request.url.host == "openrouter.ai":
+            if request.url.path == "/api/v1/key":
+                status, body = self.openrouter_key
+                return httpx.Response(status, json=body)
             assert request.url.path == "/api/v1/credits"
             if self.openrouter_status != 200:
                 return httpx.Response(self.openrouter_status, json={"error": ERROR_TEXT})
@@ -418,6 +426,17 @@ def charged(model, cost, **kw):
     return rec(model=model, cost=cost, attempts=[Attempt(model, "ok", 200, 5, cost)], **kw)
 
 
+def unmark_free(settings):
+    """Make the fixture's OpenRouter key one that may be charged, so it has a dollar balance.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+    """
+    store = settings.keystore
+    identity = store.identities()["openrouter"]
+    store.set_billing("openrouter", identity=identity, free=False, limit_usd=None, routes={})
+
+
 def by_provider(body):
     """Index balance response rows by provider.
 
@@ -443,14 +462,16 @@ def test_balances_endpoint_needs_the_admin_key(api, fake):
     assert fake.calls == []
 
 
-def test_balances_endpoint_lists_every_provider_with_a_key(api, ledger, fake):
+def test_balances_endpoint_lists_every_provider_with_a_key(api, ledger, fake, settings):
     """List balances or safe availability statuses for configured provider keys.
 
     Args:
         api: In-process client for the balance API.
         ledger: Isolated SQLite ledger used for the test records.
         fake: Stub provider with configurable responses and captured requests.
+        settings: Isolated gateway settings and temporary data paths.
     """
+    unmark_free(settings)
     asyncio.run(ledger.record(charged("openai/paid-x", 0.25)))
     asyncio.run(ledger.record(charged("openai/paid-y", 0.5)))
     asyncio.run(ledger.record(charged("groq/fast-a", 0.0)))
@@ -503,13 +524,15 @@ def test_balances_page_needs_a_session(app):
     assert r.status_code == 303 and r.headers["location"] == "/admin/login"
 
 
-def test_balances_page_shows_readings(dash, fake):
+def test_balances_page_shows_readings(dash, fake, settings):
     """Render provider balance values and their availability states.
 
     Args:
         dash: Signed-in admin dashboard client.
         fake: Stub provider with configurable responses and captured requests.
+        settings: Isolated gateway settings and temporary data paths.
     """
+    unmark_free(settings)
     fake.openrouter_status = 403
     r = dash.get("/admin/balances")
     assert r.status_code == 200
@@ -1030,6 +1053,7 @@ def test_one_bad_key_leaves_the_other_rows(api, dash, settings, fake, monkeypatc
         fake: Stub provider with configurable responses and captured requests.
         monkeypatch: Pytest fixture used to install isolated test replacements.
     """
+    unmark_free(settings)
     key_for = type(settings).key_for
     monkeypatch.setattr(
         type(settings),
@@ -1041,3 +1065,101 @@ def test_one_bad_key_leaves_the_other_rows(api, dash, settings, fake, monkeypatc
     assert rows["openrouter"]["remaining"] == 7.5
     page = dash.get("/admin/balances")
     assert page.status_code == 200 and "$7.50" in page.text
+
+
+def read_free(book, fake):
+    """Read OpenRouter with a key that is kept free.
+
+    Args:
+        book: Balance cache under test.
+        fake: Stub provider with configurable responses and captured requests.
+
+    Returns:
+        The provider balance result.
+    """
+
+    async def go():
+        """Open a mocked async client and perform one read.
+
+        Returns:
+            The resulting provider balance.
+        """
+        async with mock(fake) as client:
+            return await book.read("openrouter", "k-123", client, free=True)
+
+    return asyncio.run(go())
+
+
+def test_free_openrouter_key_reports_requests_not_dollars(fake, clock):
+    """Read today's free requests, and never reuse a dollar reading of the same key.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+    """
+    book = BalanceBook(clock)
+    assert read(book, "openrouter", fake).unit == "USD"
+    b = read_free(book, fake)
+    assert (b.status, b.unit, b.remaining, b.total, b.used) == ("ok", "requests", 38, 50, 12)
+    assert b.resets == "1970-01-02T00:00:00Z"
+    assert [c.url.path for c in fake.calls] == ["/api/v1/credits", "/api/v1/key"]
+
+
+@pytest.mark.parametrize(
+    ("reply", "status"),
+    [
+        ((401, {"error": ERROR_TEXT}), "auth_failed"),
+        ((500, {"error": ERROR_TEXT}), "check_failed"),
+        ((200, {"data": {}}), "check_failed"),
+        ((200, {"data": {"free_model_daily_requests": None}}), "check_failed"),
+        ((200, []), "check_failed"),
+    ],
+)
+def test_free_openrouter_key_never_guesses(fake, clock, caplog, reply, status):
+    """Report a refused or odd reply as a failed check, not as dollars or zero.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        caplog: Pytest log capture fixture.
+        reply: Scripted HTTP status and JSON.
+        status: Expected outcome.
+    """
+    fake.openrouter_key = reply
+    b = read_free(BalanceBook(clock), fake)
+    assert (b.status, b.remaining, b.http_status) == (status, None, reply[0])
+    assert ERROR_TEXT not in caplog.text
+
+
+@pytest.mark.parametrize("how", ["paid key set", "marked free"])
+def test_free_openrouter_row_has_no_dollar_balance(api, dash, settings, fake, how):
+    """Show free requests for the free key, and dollars only for the paid one.
+
+    Args:
+        api: API client.
+        dash: Signed-in dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        fake: Stub provider with configurable responses and captured requests.
+        how: What makes the main key a free one.
+    """
+    unmark_free(settings)
+    rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
+    assert rows["openrouter"]["unit"] == "USD"  # one key for everything: it can spend them
+    store = settings.keystore
+    if how == "paid key set":
+        store.set("openrouter__paid", "sk-or-paid-1234567890")
+    else:
+        identity = store.identities()["openrouter"]
+        store.set_billing("openrouter", identity=identity, free=True, limit_usd=None, routes={})
+    rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
+    assert (rows["openrouter"]["unit"], rows["openrouter"]["remaining"]) == ("requests", 38)
+    page = dash.get("/admin/balances").text
+    assert "38 requests" in page and "12 requests of 50 requests" in page
+    if how == "paid key set":
+        assert (rows["openrouter__paid"]["unit"], rows["openrouter__paid"]["remaining"]) == (
+            "USD",
+            7.5,
+        )
+        assert page.count("$7.50") == 1
+    else:
+        assert "$7.50" not in page

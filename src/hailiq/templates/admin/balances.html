@@ -5,14 +5,15 @@
 <h1>Balances</h1>
 <p class="muted">What's left at each provider HailIQ has a key for. ElevenLabs,
 OpenRouter, Venice, Deepgram, Speechify and DeepInfra report a balance; for the others only
-HailIQ's own logged spend is shown. Set a key's monthly limit on the Provider keys page. Readings are kept for 5 minutes.</p>
+HailIQ's own logged spend is shown. An OpenRouter key kept free shows its free requests left today
+instead of the account's dollars. Set a key's monthly limit on the Provider keys page. Readings are kept for 5 minutes.</p>
 <form method="post" action="/admin/balances/refresh" class="filters">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <button type="submit">Check again now</button>
 </form>
 
 {% macro amount(unit, value) -%}
-{%- if unit == "USD" %}${{ "{:,.2f}".format(value) }}{% else %}{{ "{:,.0f}".format(value) }} credits{% endif -%}
+{%- if unit == "USD" %}${{ "{:,.2f}".format(value) }}{% else %}{{ "{:,.0f}".format(value) }} {{ unit }}{% endif -%}
 {%- endmacro %}
 
 {% if rows %}
@@ -24,6 +25,7 @@ HailIQ's own logged spend is shown. Set a key's monthly limit on the Provider ke
       {% if row.status == "ok" %}
       <td class="num"><strong>{{ amount(row.unit, row.remaining) }}</strong>
         {% if row.audio_minutes_left is defined %}<br><span class="muted small">about {{ "{:,}".format(row.audio_minutes_left) }} min of transcription after the reserve</span>{% endif %}
+        {% if row.unit == "requests" %}<br><span class="muted small">free requests, today (UTC)</span>{% endif %}
         {% if row.note %}<br><span class="muted small">{{ row.note }}</span>{% endif %}</td>
       <td class="num">{% if row.total is not none %}{{ amount(row.unit, row.used) }} of {{ amount(row.unit, row.total) }}{% else %}–{% endif %}</td>
       <td>{{ row.resets or "–" }}</td>
