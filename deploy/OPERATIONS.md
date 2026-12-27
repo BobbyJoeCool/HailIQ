@@ -142,8 +142,9 @@ spends with that key, from the version that added limits on; it doesn't change t
 limit. Going back to an older HailIQ version drops these limits.
 
 A paid model needs a known price. LiteLLM lists many, but not all, and some at $0, which HailIQ
-refuses. Give those a `price` in `models.yaml`, in dollars per million tokens. For OpenRouter that is
-also the most HailIQ lets a host charge.
+refuses. Give those a `price` in `models.yaml`, in dollars per million tokens. Every paid OpenRouter
+model needs one, because it is also the most HailIQ lets a host charge; without it the model is
+skipped as `no_price`.
 
 ## The jobs
 

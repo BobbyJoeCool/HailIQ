@@ -33,12 +33,12 @@ import httpx
 from . import credits as creditlib
 from .billing import key_slot
 from .catalog import secret_provider
-from .config import KEY_SLOTS
+from .config import KEY_SLOTS, PROVIDER_KEY_CHECKS
 
 log = logging.getLogger("hailiq.balances")
 
-VENICE_LIMITS = "https://api.venice.ai/api/v1/api_keys/rate_limits"
-DEEPGRAM_PROJECTS = "https://api.deepgram.com/v1/projects"
+VENICE_LIMITS = PROVIDER_KEY_CHECKS["venice"]
+DEEPGRAM_PROJECTS = PROVIDER_KEY_CHECKS["deepgram"]
 OPENROUTER_CREDITS = "https://openrouter.ai/api/v1/credits"
 CACHE_SECONDS = 300  # a good reading is reused this long
 RETRY_SECONDS = 60  # a failed check is retried no sooner than this

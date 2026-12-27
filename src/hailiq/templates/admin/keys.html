@@ -59,6 +59,12 @@ the main one can stay free.</p>
       {% if row.can_be_free %}
       <label class="check"><input type="checkbox" name="free" value="1"{% if row.free %} checked{% endif %}>
         Free: I checked that this key can't be charged</label>
+      {% if row.free_lapsed %}
+      <label class="check"><input type="checkbox" name="not_free" value="1">
+        It can be charged now: stop treating it as free</label>
+      <p class="error small">Marked Free, but it needs confirming again. Its free models that aren't
+        covered are off, and so are paid calls with it.</p>
+      {% endif %}
       {% if row.free_models %}
       <details>
         <summary>Covers {{ row.free_models | length }} free model{{ "" if row.free_models | length == 1 else "s" }}</summary>

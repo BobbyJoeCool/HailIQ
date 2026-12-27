@@ -727,6 +727,7 @@ async def keys_page(
             # A slot made for paid use can't be marked free.
             "can_be_free": not k.provider.endswith("__paid"),
             "free": k.free and k.provider not in unconfirmed,
+            "free_lapsed": k.free and k.provider in unconfirmed,
             "free_until": k.free_until,
             "free_models": sorted({m for models in routes[k.provider].values() for m in models}),
             "review": _review_token(session, k.provider, identities[k.provider], routes[k.provider])
@@ -870,7 +871,8 @@ async def set_billing(
         request: Incoming ASGI request.
         provider: Key slot.
         session: Authenticated admin session.
-        form: Validated dashboard form fields: `free`, `limit` and `review`.
+        form: Validated dashboard form fields: `free`, `not_free`, `limit` and
+            `review`.
 
     Returns:
         A redirect after saving or a page explaining why nothing changed.
@@ -891,6 +893,17 @@ async def set_billing(
         expected = _review_token(session, provider, identity, routes)
         if not hmac.compare_digest(form.get("review", "").encode(), expected.encode()):
             raise KeyStoreError("The key or its models changed meanwhile. Check and try again.")
+        # The box shows unticked once a confirmation has run out. Saving it that way must not
+        # quietly let paid calls use a key that was marked Free.
+        lapsed = any(
+            i.state != "expiring" and i.profile in routes
+            for i in verification_issues(state.gateway.catalog, state.settings)
+        )
+        still_free = state.settings.keystore.is_free(provider) and lapsed
+        if still_free and not free and "not_free" not in form:
+            raise KeyStoreError("Tick Free to confirm it again, or tick that it can be charged.")
+        if free and "not_free" in form:
+            raise KeyStoreError("Tick one of the two, not both.")
         if free and provider.endswith("__paid"):
             raise KeyStoreError("This slot is for a paid key, so it can't be marked Free.")
         state.settings.keystore.set_billing(

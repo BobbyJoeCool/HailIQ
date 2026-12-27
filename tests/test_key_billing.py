@@ -1,5 +1,6 @@
 """Free keys, per-key spend limits, models.yaml prices and separate failures for paid keys."""
 
+import asyncio
 import json
 import re
 import sqlite3
@@ -12,7 +13,7 @@ from pydantic import SecretStr
 
 from hailiq import providers
 from hailiq.catalog import CatalogError, CredentialProfile, ModelEntry, parse_catalog
-from hailiq.cooldown import Cooldowns, model_key, provider_key
+from hailiq.cooldown import Cooldowns, provider_key
 from hailiq.db import Ledger
 from hailiq.keystore import KeyStore, KeyStoreError, clean_limit
 from hailiq.main import create_app
@@ -133,7 +134,7 @@ def test_a_zero_price_is_no_price(monkeypatch):
         monkeypatch: Pytest fixture used to install isolated test replacements.
     """
     monkeypatch.setattr(litellm, "cost_per_token", lambda **_: (0.0, 0.0))
-    entry = replace(PAID, price=None)
+    entry = ModelEntry("openai/listed-at-zero", "paid", "no-train")
     with pytest.raises(ValueError, match="no price known"):
         providers.estimate_max_cost(entry, [], {"max_tokens": 10})
     # None makes the router book the reservation instead of nothing.
@@ -150,7 +151,9 @@ def test_openrouter_is_told_the_highest_price(client, provider):
     assert chat(client, "paid").is_success
     call = provider.calls[-1]
     assert call["api_key"] == PAID_KEY
-    assert call["extra_body"] == {"provider": {"max_price": {"prompt": 1.0, "completion": 2.0}}}
+    assert call["extra_body"] == {
+        "provider": {"max_price": {"prompt": 1.0, "completion": 2.0, "request": 0}}
+    }
     assert chat(client, "free", mode="free").is_success
     assert "extra_body" not in provider.calls[-1]
 
@@ -198,10 +201,19 @@ def test_bad_prices_are_refused(price):
         _catalog(price=price)
 
 
-def test_paid_openrouter_models_need_a_price():
-    """Refuse a paid OpenRouter model without a ceiling for what its hosts may charge."""
-    with pytest.raises(CatalogError, match="needs a price"):
-        _catalog(model="openrouter/vendor/x")
+def test_unpriced_openrouter_model_is_skipped_not_fatal(client, provider):
+    """Skip a paid OpenRouter model without a price ceiling; the catalog itself still loads.
+
+    Args:
+        client: Signed-in gateway client.
+        provider: Stub chat provider with a call history.
+    """
+    [unpriced] = _catalog(model="openrouter/vendor/x").aliases["a"]
+    gateway = client.app.state.gateway
+    unpriced = replace(unpriced, credential="openrouter_paid")
+    gateway.catalog = replace(gateway.catalog, aliases={"paid": (unpriced,)})
+    r = chat(client, "paid")
+    assert r.status_code == 503 and "no_price" in r.text and provider.calls == []
 
 
 def test_free_models_take_no_price():
@@ -249,7 +261,6 @@ def test_limit_counts_only_its_own_key(ledger, limit, admitted):
         limit: The key's monthly limit.
         admitted: Whether a second call fits.
     """
-    import asyncio
 
     async def go():
         """Reserve on two keys, then try the limited one again.
@@ -271,8 +282,6 @@ def test_older_logs_get_the_slot_column(tmp_path):
     Args:
         tmp_path: Temporary test directory.
     """
-    import asyncio
-
     path = tmp_path / "old.db"
     ledger = Ledger(path)
     assert asyncio.run(ledger.reserve_paid("old", 0.9, 1))
@@ -451,17 +460,74 @@ def test_keys_confirmed_before_the_checkbox_count_as_free(settings):
     assert settings.keystore.is_free("groq") and not settings.keystore.is_free("openai")
 
 
+def test_saving_a_lapsed_free_key_never_allows_paid_calls_by_accident(client, settings):
+    """Keep a key free when its confirmation ran out and the form is saved unticked.
+
+    Args:
+        client: Signed-in gateway client.
+        settings: Isolated gateway settings and temporary data paths.
+    """
+    raw = json.loads(settings.keys_file.read_text())
+    for proof in raw["keys"]["openrouter"]["verified_free"].values():
+        proof["expires_at"] = "2020-01-01T00:00:00+00:00"
+    settings.keys_file.write_text(json.dumps(raw))
+    settings.keystore.reload()
+    assert "needs confirming again" in client.get("/admin/keys").text
+    r = save(client, "openrouter", limit="5")
+    assert r.status_code == 400 and settings.keystore.is_free("openrouter")
+    assert save(client, "openrouter", free="1", not_free="1").status_code == 400
+    assert save(client, "openrouter", not_free="1", limit="5").is_redirect
+    assert not settings.keystore.is_free("openrouter")
+    assert settings.keystore.limit_for("openrouter") == 5.0
+
+
+def test_a_change_during_the_reservation_stops_the_call(client, settings, provider, monkeypatch):
+    """Don't send a paid call when its key's limit was lowered while money was being reserved.
+
+    Args:
+        client: Signed-in gateway client.
+        settings: Isolated gateway settings and temporary data paths.
+        provider: Stub chat provider with a call history.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+    ledger, store = client.app.state.gateway.ledger, settings.keystore
+    real = ledger.reserve_paid
+
+    async def reserve_then_change(*args):
+        """Reserve, then set the limit to zero before the router continues.
+
+        Args:
+            *args: The reservation's arguments.
+
+        Returns:
+            Whether the call was admitted.
+        """
+        admitted = await real(*args)
+        identity = store.identities()["openrouter__paid"]
+        store.set_billing(
+            "openrouter__paid", identity=identity, free=False, limit_usd=0.0, routes={}
+        )
+        return admitted
+
+    monkeypatch.setattr(ledger, "reserve_paid", reserve_then_change)
+    r = chat(client, "paid")
+    assert r.status_code == 503 and "key_changed" in r.text and provider.calls == []
+    assert asyncio.run(ledger.slot_spend())["openrouter__paid"] == 0
+
+
 # --- failures ----------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("failure", "paused"),
+    ("failure", "cooldowns_started"),
     [
-        (err(litellm.AuthenticationError, PAID.model), provider_key("openrouter__paid")),
-        (litellm.APIError(402, "no credit", "openrouter", PAID.model), model_key(PAID.model)),
+        (err(litellm.AuthenticationError, PAID.model), [provider_key("openrouter__paid")]),
+        (litellm.APIError(402, "no credit", "openrouter", PAID.model), []),
     ],
 )
-def test_a_paid_key_failure_leaves_the_free_key_alone(client, provider, cooldowns, failure, paused):
+def test_a_paid_key_failure_leaves_the_free_key_alone(
+    client, provider, cooldowns, failure, cooldowns_started
+):
     """Fall back past a rejected or empty paid key, and pause only what failed.
 
     Args:
@@ -469,7 +535,7 @@ def test_a_paid_key_failure_leaves_the_free_key_alone(client, provider, cooldown
         provider: Stub chat provider with a programmable response.
         cooldowns: Cooldown store driven by the test clock.
         failure: How the provider refuses the paid key.
-        paused: The one cooldown it should start.
+        cooldowns_started: What it should pause.
     """
     gateway = client.app.state.gateway
     other = replace(PAID, model="openai/gpt-paid", credential=None, price=(1.0, 1.0))
@@ -477,7 +543,7 @@ def test_a_paid_key_failure_leaves_the_free_key_alone(client, provider, cooldown
     provider.fail(PAID.model, failure)
     assert chat(client, "two").is_success  # the next paid model, on another key
     assert provider.models == [PAID.model, other.model]
-    assert list(cooldowns.active()) == [paused]
+    assert list(cooldowns.active()) == cooldowns_started
     assert chat(client, "free", mode="free").is_success
     with sqlite3.connect(gateway.ledger.path) as conn:  # nothing was spent on the refusal
         sql = "SELECT amount_microusd FROM paid_reservations WHERE slot = 'openrouter__paid'"

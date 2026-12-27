@@ -165,9 +165,9 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
         return fail(
             "no_credit",
             True,
-            # Only this model: OpenRouter also says 402 when one request's output limit costs more
-            # than what's left, and a cheaper model or request may still fit.
-            "model",
+            # No cooldown: OpenRouter also says 402 when one request's output limit costs more
+            # than what's left, and a smaller request may still fit.
+            None,
             502,
             "provider_no_credit",
             f"The gateway's {who} key is out of credit.",
@@ -278,7 +278,8 @@ async def complete(
         # than models.yaml says, because the spending cap reserves money at that price.
         prompt, completion = entry.price
         kwargs["extra_body"] = {
-            "provider": {"max_price": {"prompt": prompt, "completion": completion}}
+            # request: 0 refuses hosts that add a fixed fee per call, which isn't reserved.
+            "provider": {"max_price": {"prompt": prompt, "completion": completion, "request": 0}}
         }
     if stream:
         kwargs["stream"] = True
@@ -349,6 +350,10 @@ def _token_cost(entry: ModelEntry, prompt_tokens: int, completion_tokens: int) -
         ValueError: No usable price is known. LiteLLM lists some OpenRouter models at $0; taking
             that at face value would let calls through after the spending cap is reached.
     """
+    if entry.provider == "openrouter" and not entry.price:
+        # Its hosts charge different prices. Without a ceiling to send along, a call could cost
+        # more than was reserved.
+        raise ValueError(f"{entry.model} needs a price in models.yaml")
     if entry.price:
         amount = (prompt_tokens * entry.price[0] + completion_tokens * entry.price[1]) / 1e6
     else:
