@@ -1,5 +1,6 @@
-"""Provider calls through LiteLLM: error classification, cost, and response cleanup."""
+"""Provider calls: error classification, cost, and response cleanup."""
 
+import asyncio
 import json
 import logging
 import math
@@ -7,9 +8,13 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+import anyio
 import litellm
 
+from . import images, media, speech, transcribe
 from .catalog import ModelEntry
+from .config import OPENAI_COMPATIBLE
+from .schemas import SAMPLER_PARAMS
 
 log = logging.getLogger(__name__)
 litellm.telemetry = False
@@ -265,6 +270,7 @@ async def complete(
     api_key: str,
     timeout_s: float,
     stream: bool = False,
+    detail: str | None = None,
 ) -> Any:
     """Send one chat completion to LiteLLM with provider retries disabled.
 
@@ -275,6 +281,7 @@ async def complete(
         api_key: Credential for this attempt
         timeout_s: Provider timeout in seconds
         stream: Whether to request an SSE-compatible provider stream.
+        detail: The extra value stored with the key, for a provider in KEY_DETAILS.
 
     Returns:
         A completion object or an asynchronous provider stream.
@@ -288,8 +295,22 @@ async def complete(
         "api_key": api_key,
         "timeout": timeout_s,
         "num_retries": 0,
-        **params,
+        **{k: v for k, v in params.items() if k not in SAMPLER_PARAMS},
     }
+    if entry.provider in OPENAI_COMPATIBLE:
+        # LiteLLM's OpenAI adapter, pointed at this provider. It takes the model's own name.
+        kwargs["model"] = "openai/" + entry.model.split("/", 1)[1]
+        kwargs["api_base"] = OPENAI_COMPATIBLE[entry.provider].format(detail=detail)
+    if entry.provider == "venice":
+        # Venice adds its own system prompt unless told not to, and can search the web with the
+        # user's words. An app gets only what it asked for.
+        kwargs["extra_body"] = {
+            "venice_parameters": {
+                "include_venice_system_prompt": False,
+                "enable_web_search": "off",
+            },
+            **{k: params[k] for k in SAMPLER_PARAMS if k in params},
+        }
     if entry.provider == "openrouter" and entry.price:
         # OpenRouter picks among many hosts with different prices. Refuse any that charge more
         # than models.yaml says, because the spending cap reserves money at that price.
@@ -303,6 +324,100 @@ async def complete(
         kwargs["stream"] = True
         kwargs["stream_options"] = {"include_usage": True}
     return await litellm.acompletion(**kwargs)
+
+
+Item = transcribe.Audio | speech.Speech | images.Image
+
+
+async def send(entry: ModelEntry, item: Item, caller: media.Caller) -> Any:
+    """Send one audio, speech or image request to its provider.
+
+    Args:
+        entry: Model selected for the attempt.
+        item: What the app asked for.
+        caller: Credentials, time limit and HTTP client.
+
+    Returns:
+        The provider's transcript, audio or image.
+
+    Raises:
+        litellm.Timeout: The whole call took longer than the limit.
+        Exception: The provider refused or failed.
+    """
+    try:
+        # HTTP timeouts count from the last byte, so a slow trickle would never hit them.
+        with anyio.fail_after(caller.timeout_s):
+            if isinstance(item, transcribe.Audio):
+                return await transcribe.call(entry, item, caller)
+            if isinstance(item, speech.Speech):
+                return await speech.call(entry, item, caller)
+            return await images.call(entry, item, caller)
+    except TimeoutError:
+        raise litellm.Timeout("no answer in time", entry.model, entry.provider) from None
+
+
+def unit_cost(entry: ModelEntry, units: float) -> float:
+    """Price a paid request that isn't billed by token.
+
+    Args:
+        entry: Paid catalog model.
+        units: Amount used, in the kind's PRICE_UNITS.
+
+    Returns:
+        Dollars, before any margin.
+
+    Raises:
+        ValueError: The model has no price.
+    """
+    if entry.unit_price is None:
+        raise ValueError(f"{entry.model} needs a price in models.yaml")
+    return entry.unit_price * units
+
+
+async def estimate_item_cost(entry: ModelEntry, item: Item) -> float:
+    """Bound what a paid audio, speech or image request can cost, with a pricing margin.
+
+    Args:
+        entry: Paid catalog model.
+        item: What the app asked for.
+
+    Returns:
+        Estimated maximum charge in dollars.
+
+    Raises:
+        ValueError: The model has no price.
+        OSError: An audio upload cannot be read.
+    """
+    if isinstance(item, transcribe.Audio):
+        # In a thread, because reading a large file's length takes a moment.
+        units = await asyncio.to_thread(transcribe.max_minutes, item)
+    elif isinstance(item, speech.Speech):
+        units = speech.units(entry, item)
+    else:
+        units = images.units(entry, item)
+    return unit_cost(entry, units) * ESTIMATE_MARGIN
+
+
+def item_cost(entry: ModelEntry, item: Item, answer: Any) -> float | None:
+    """Price a finished audio, speech or image request.
+
+    Args:
+        entry: Model that answered.
+        item: What the app asked for.
+        answer: What send() returned.
+
+    Returns:
+        Dollars, or None when the router must book the reservation.
+    """
+    if entry.tier == "free":
+        return 0.0
+    if isinstance(item, transcribe.Audio):
+        units = transcribe.billed_minutes(answer)
+    elif isinstance(item, speech.Speech):
+        units = speech.units(entry, item, answer)
+    else:
+        units = images.units(entry, item)
+    return None if units is None else unit_cost(entry, units)
 
 
 def reported_cost(usage: dict[str, Any] | None) -> float | None:

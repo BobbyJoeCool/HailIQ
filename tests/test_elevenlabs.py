@@ -14,7 +14,7 @@ import pytest
 from hailiq import credits, transcribe
 from hailiq.catalog import CatalogError, CreditPlan, parse_catalog
 
-from .conftest import ELEVEN, ELEVEN_PLAN, ELEVEN_REPLY, GOOD_KEY, auth, err
+from .conftest import ELEVEN, ELEVEN_PLAN, ELEVEN_REPLY, GOOD_KEY, auth, caller, err
 from .test_catalog import PRIVATE_MODELS, needs_private_models
 
 URL = "/v1/audio/transcriptions"
@@ -610,7 +610,7 @@ def test_litellm_sends_elevenlabs_fields_and_keeps_speakers(monkeypatch):
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", elevenlabs)
     audio = transcribe.Audio("a.wav", wav(6.0), "verbose_json", diarize=True, num_speakers=2)
     audio.seconds()
-    response = asyncio.run(transcribe.call(ELEVEN, audio, "el-test", 30))
+    response = asyncio.run(transcribe.call(ELEVEN, audio, caller("el-test")))
     assert seen["url"] == "https://api.elevenlabs.io/v1/speech-to-text"
     assert seen["fields"] == {
         b"model_id": b"scribe-a",

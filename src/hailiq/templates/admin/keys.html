@@ -33,7 +33,7 @@ the main one can stay free.</p>
     <p class="muted small">
       {% if row.is_set and row.changed_at %}Changed {{ row.changed_at }}.{% endif %}
       {% if row.detail %}{{ row.detail_label }}: {{ row.detail }}.{% endif %}
-      {% if row.aliases %}Used by {{ row.aliases | join(", ") }}.{% elif row.key_only %}Stored for later: HailIQ can't send requests here yet.{% else %}No alias uses it.{% endif %}
+      {% if row.aliases %}Used by {{ row.aliases | join(", ") }}.{% else %}No alias uses it.{% endif %}
       {% if row.cooling %}<span class="error">Cooling down ({{ row.cooling }}s left).</span>{% endif %}
     </p>
     <form method="post" action="/admin/keys/{{ row.provider }}">

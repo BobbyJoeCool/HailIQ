@@ -110,8 +110,9 @@ down, which it is when `models.yaml` is missing; then `docker compose up -d` on 
 Before enabling a free profile in `config/models.yaml`, verify in the provider's console
 and terms that the exact account or project, key and listed endpoints have a hard zero-overage
 limit. A free allowance, spend alert or credit display alone does not establish this.
-Use the paid tier for chat endpoints that can bill after credits run out. Paid transcription
-is currently unsupported.
+Use the paid tier for endpoints that can bill after credits run out. A paid transcription,
+speech or image model also needs a `price` in `models.yaml` (see the comments in
+`config/models.example.yaml`).
 
 Record it by ticking **Free** on the key's card on the Provider keys page. That covers every free
 model that uses the key, takes effect at once, and makes HailIQ refuse paid calls with that key.

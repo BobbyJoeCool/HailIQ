@@ -1,0 +1,189 @@
+"""Image generation: one OpenAI-shaped request, and one reply shape for every provider.
+
+An app gets one image, as base64, whichever model answered. The prompt and the image are never
+logged or stored.
+"""
+
+import base64
+from dataclasses import dataclass
+
+from . import media
+from .catalog import ModelEntry
+
+SIZES = (
+    "256x256",
+    "512x512",
+    "1024x1024",
+    "1536x1024",
+    "1024x1536",
+    "1792x1024",
+    "1024x1792",
+)
+FORMATS = ("png", "jpeg", "webp")
+# Longest prompt each provider takes, in characters. DeepInfra gives no limit.
+MAX_PROMPTS = {"venice": 1500, "cloudflare": 2048}
+MAX_PROMPT = 4000
+
+
+@dataclass(frozen=True)
+class Image:
+    """The picture an app asked for. Lives only for the request.
+
+    Attributes:
+        prompt: Description of the image.
+        size: Width and height, one of SIZES.
+        format: File format the app needs, or None for whatever the provider sends.
+        moderation: OpenAI's setting: `auto`, or `low` for less filtering.
+    """
+
+    prompt: str
+    size: str = "1024x1024"
+    format: str | None = None
+    moderation: str = "auto"
+
+    def megapixels(self) -> float:
+        """Measure the image against a 1024x1024 one.
+
+        Returns:
+            The number of 1024x1024 images with the same area.
+        """
+        width, height = self.size.split("x")
+        return int(width) * int(height) / (1024 * 1024)
+
+
+def refusal(entry: ModelEntry, image: Image) -> tuple[str, str] | None:
+    """Say why a model can't make this image as asked, before anything is sent to it.
+
+    Args:
+        entry: Candidate model.
+        image: Prompt and image options.
+
+    Returns:
+        An error code and a message for the app, or None when the model can take it.
+    """
+    longest = MAX_PROMPTS.get(entry.provider, MAX_PROMPT)
+    if len(image.prompt) > longest:
+        return "input_too_long", f"{entry.provider} takes prompts up to {longest} characters."
+    if entry.provider == "cloudflare" and image.size != "1024x1024":
+        return "image_options_unavailable", "cloudflare only makes 1024x1024 images."
+    if entry.provider != "venice":
+        if image.format:
+            return "image_options_unavailable", f"{entry.provider} has no output_format setting."
+        if image.moderation != "auto":
+            return "image_options_unavailable", f"{entry.provider} has no moderation setting."
+    return None
+
+
+def units(entry: ModelEntry, image: Image) -> float:
+    """Measure a request in the unit images are priced by.
+
+    Args:
+        entry: Model that makes the image.
+        image: Prompt and image options.
+
+    Returns:
+        How many 1024x1024 images it costs as much as.
+    """
+    # Venice charges the same for every size. The others charge by area, and Cloudflare's
+    # smallest charge is one 1024x1024 image, so count at least that.
+    return 1.0 if entry.provider == "venice" else max(1.0, image.megapixels())
+
+
+async def call(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes:
+    """Have a model make the image, and check that it is one.
+
+    Args:
+        entry: Model that passed refusal().
+        image: Prompt and image options.
+        caller: Credentials, time limit and HTTP client.
+
+    Returns:
+        The image file, in one of FORMATS.
+
+    Raises:
+        litellm.APIError: The provider sent something that isn't an image.
+        Exception: The provider refused or failed (see media.post).
+    """
+    content = await _fetch(entry, image, caller)
+    if file_format(content) is None:
+        raise media.unreadable(entry)
+    return content
+
+
+async def _fetch(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes:
+    """Send the request the way the provider wants it.
+
+    Args:
+        entry: Model that passed refusal().
+        image: Prompt and image options.
+        caller: Credentials, time limit and HTTP client.
+
+    Returns:
+        The file the provider sent, not checked yet.
+
+    Raises:
+        Exception: The provider refused or failed (see media.post).
+    """
+    name = entry.model.split("/", 1)[1]
+    if entry.provider == "cloudflare":
+        url = media.cloudflare_url(caller, name)
+        reply = await media.post(entry, caller, url, json_body={"prompt": image.prompt})
+        if reply.content_type.startswith("image/"):  # some models send the file itself
+            return reply.content
+        result = reply.json(entry).get("result")
+        return media.decode(result.get("image") if isinstance(result, dict) else None, entry)
+
+    body = {
+        "model": name,
+        "prompt": image.prompt,
+        "size": image.size,
+        "n": 1,
+        "response_format": "b64_json",
+    }
+    if entry.provider == "venice":
+        url = "https://api.venice.ai/api/v1/images/generations"
+        body |= {"output_format": image.format or "png", "moderation": image.moderation}
+    else:
+        url = "https://api.deepinfra.com/v1/openai/images/generations"
+    data = (await media.post(entry, caller, url, json_body=body)).json(entry).get("data")
+    first = data[0] if isinstance(data, list) and data else None
+    return media.decode(first.get("b64_json") if isinstance(first, dict) else None, entry)
+
+
+def file_format(content: bytes) -> str | None:
+    """Recognize an image file by its first bytes.
+
+    Args:
+        content: Image file.
+
+    Returns:
+        One of FORMATS, or None for anything else.
+    """
+    if content.startswith(b"\x89PNG"):
+        return "png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def reply(content: bytes, image: Image, entry: ModelEntry, created: int) -> dict:
+    """Build the OpenAI-shaped answer.
+
+    Args:
+        content: Image file.
+        image: Prompt and image options.
+        entry: Model that answered.
+        created: Unix time of the answer.
+
+    Returns:
+        The response body, with the format the file really has.
+    """
+    return {
+        "created": created,
+        "data": [{"b64_json": base64.b64encode(content).decode()}],
+        "size": image.size,
+        "output_format": file_format(content),
+        "model": entry.model,
+    }

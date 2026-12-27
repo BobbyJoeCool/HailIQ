@@ -8,7 +8,6 @@ import pytest
 import yaml
 
 from hailiq.catalog import CatalogError, load_catalog, parse_catalog, read_catalog
-from hailiq.config import KEY_ONLY_PROVIDERS
 
 CONFIG = Path(__file__).parent.parent / "config"
 EXAMPLE_MODELS = CONFIG / "models.example.yaml"
@@ -28,11 +27,18 @@ def test_example_catalog_is_valid():
     assert {"whisper", "scribe"} <= set(catalog.transcription)
     assert all(e.tools for e in catalog.aliases["agent"])
     policies = {e.provider: e.data for e in catalog.models()}
+    # Per entry: Venice also lists models that other companies run, which would be may-train.
+    assert policies.pop("venice") == "no-train"
     assert policies == {
         "groq": "no-train",
         "openai": "no-train",
         "gemini": "may-train",
         "elevenlabs": "may-train",
+        "deepgram": "no-train",
+        "deepinfra": "no-train",
+        "cloudflare": "no-train",
+        "azure": "may-train",
+        "speechify": "may-train",
     }
     # An app that asks for no-train needs a free model for tools and for audio.
     for entries in (catalog.aliases["agent"], catalog.transcription["whisper"]):
@@ -357,17 +363,26 @@ def test_transcription_must_be_a_mapping():
         parse_catalog(with_transcription([{"model": "groq/w"}]))
 
 
-@pytest.mark.parametrize("provider", KEY_ONLY_PROVIDERS)
-def test_key_only_providers_cannot_be_routed(provider):
-    """Refuse a model or a credential profile for a provider HailIQ can only store a key for.
+@pytest.mark.parametrize(
+    ("section", "provider"),
+    [
+        ("aliases", "deepgram"),
+        ("aliases", "azure"),
+        ("aliases", "speechify"),
+        ("transcription", "venice"),
+        ("transcription", "speechify"),
+        ("speech", "groq"),
+        ("image", "openai"),
+    ],
+)
+def test_provider_is_refused_for_a_kind_it_cannot_serve(section, provider):
+    """Refuse a model at load time when HailIQ has no way to call its provider for that request.
 
     Args:
-        provider: Provider without request support.
+        section: Part of models.yaml the model is listed in.
+        provider: Provider without support for that kind.
     """
     data = yaml.safe_load(EXAMPLE_MODELS.read_text())
-    with pytest.raises(CatalogError, match="can't send requests"):
-        profile = {"provider": provider, "secret_ref": provider}
-        parse_catalog(data | {"credentials": data["credentials"] | {"later": profile}})
-    entry = {"model": f"{provider}/some-model", "tier": "paid", "data": "may-train"}
-    with pytest.raises(CatalogError, match=provider):
-        parse_catalog(data | {"aliases": data["aliases"] | {"later": [entry]}})
+    entry = {"model": f"{provider}/some-model", "tier": "free", "data": "may-train"}
+    with pytest.raises(CatalogError, match=f"can't use {provider} for"):
+        parse_catalog(data | {section: (data.get(section) or {}) | {"later": [entry]}})

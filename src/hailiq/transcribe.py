@@ -1,9 +1,10 @@
-"""Audio to text through LiteLLM: the provider call, and one response shape for every provider.
+"""Audio to text: the provider call, and one response shape for every provider.
 
 Apps get the same JSON whichever model answered: `text`, `language`, `duration`, `segments`
 (`id`, `start`, `end`, `text`) and `words` (`word`, `start`, `end`), plus `model`, the
 models.yaml entry that answered. When the app asks for speakers (`diarize`) and the provider
-labels them (ElevenLabs, Gemini), words and segments also carry `speaker` (`speaker_0`, ...).
+labels them (ElevenLabs, Gemini, Deepgram), words and segments also carry `speaker`
+(`speaker_0`, ...).
 Audio and transcript text are never logged or stored.
 """
 
@@ -23,12 +24,14 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from tinytag import TinyTag, TinyTagException
 
+from . import listen, media
 from .catalog import ModelEntry
+from .config import OPENAI_COMPATIBLE
 
 RESPONSE_FORMATS = ("json", "verbose_json", "text")
 GRANULARITIES = ("segment", "word")
 OPTIONS = ("language", "prompt", "temperature")  # passed to the provider when the app sets them
-SPEAKER_PROVIDERS = ("elevenlabs", "gemini")  # providers that label speakers
+NO_TEMPERATURE = ("cloudflare", "deepgram", "gemini")  # providers without that setting
 # Longest recording, in seconds, a provider can label speakers on (none listed: no known limit).
 # Gemini: https://ai.google.dev/gemini-api/docs/transcribe#limitations (checked Dec 26, 2026).
 SPEAKER_LIMITS = {"gemini": 15 * 60.0}
@@ -55,6 +58,9 @@ GEMINI_AUDIO_TYPES = {
     "wav": "audio/wav",
     "webm": "audio/webm",
 }
+# Fewest bytes a second of audio takes (4 kbit/s, below any speech codec's usual rate). Bounds the
+# length of a file whose headers don't give it, so a paid upload never costs more than reserved.
+MIN_BYTES_PER_SECOND = 500
 MAX_SPEAKERS = 32  # ElevenLabs' limit for num_speakers
 PAUSE = 1.0  # seconds of silence between words that start a new segment (grouped providers)
 MAX_SEGMENT = 30.0  # seconds after which a grouped segment ends at the next sentence end
@@ -205,6 +211,119 @@ class Audio:
         return any(name in head for name in (b"Xing", b"Info", b"VBRI"))
 
 
+def _headers_cover_file(audio: Audio, seconds: float, size: int) -> bool:
+    """Check that the length in a file's headers accounts for all of the file.
+
+    Joined recordings keep the first one's headers, so their real length can be much longer.
+
+    Args:
+        audio: Upload to check.
+        seconds: Length its headers give.
+        size: File size in bytes.
+
+    Returns:
+        Whether the length can be trusted as a maximum.
+
+    Raises:
+        OSError: The input cannot be read or rewound.
+    """
+    source = io.BytesIO(audio.content) if isinstance(audio.content, bytes) else audio.content
+    try:
+        source.seek(0)
+        head = source.read(4096)
+        if head[:4] == b"RIFF" and head[12:16] == b"fmt ":
+            # Bytes per second are at 28. Allow a second for headers and tags.
+            rate = int.from_bytes(head[28:32], "little")
+            return rate > 0 and size / rate <= seconds + 1
+        if head[:4] == b"OggS":
+            # Walk the pages: a "first page" flag after ordinary pages starts another recording.
+            started = False
+            position = 0
+            while position < size:
+                source.seek(position)
+                page = source.read(27)
+                if len(page) < 27 or page[:4] != b"OggS":
+                    return False
+                first = bool(page[5] & 2)
+                if first and started:
+                    return False
+                started = started or not first
+                table = source.read(page[26])  # the size of each piece in the page
+                position += 27 + len(table) + sum(table)
+            return True
+        if head[:3] == b"ID3" or (len(head) > 1 and head[0] == 0xFF and head[1] >= 0xE0):
+            # An MP3's length header also says how many bytes it covers.
+            start = 0
+            if head[:3] == b"ID3" and len(head) >= 10:
+                start = 10 + sum(
+                    b << shift for b, shift in zip(head[6:10], (21, 14, 7, 0), strict=True)
+                )
+                source.seek(start)
+                head = source.read(4096)
+            covered = 0
+            for name in (b"Xing", b"Info"):
+                at = head.find(name)
+                if at >= 0:
+                    flags = int.from_bytes(head[at + 4 : at + 8], "big")
+                    if flags & 2:  # a byte count is there, after the frame count if there is one
+                        at += 12 if flags & 1 else 8
+                        covered = int.from_bytes(head[at : at + 4], "big")
+                    break
+            else:
+                at = head.find(b"VBRI")
+                if at >= 0:
+                    covered = int.from_bytes(head[at + 10 : at + 14], "big")
+            # Allow for tags at the end of the file.
+            return covered > 0 and size - start <= covered + 4096
+        return True
+    finally:
+        source.seek(0)
+
+
+def max_minutes(audio: Audio) -> float:
+    """Find the longest an upload can be, to reserve money for it.
+
+    Reads the file's headers: call it from a worker thread.
+
+    Args:
+        audio: Upload to measure.
+
+    Returns:
+        Its length in minutes, or an upper bound from its size when the headers don't give one
+        that covers the whole file.
+
+    Raises:
+        OSError: The input cannot be read.
+    """
+    if isinstance(audio.content, bytes):
+        size = len(audio.content)
+    else:
+        size = audio.content.seek(0, io.SEEK_END)
+        audio.content.seek(0)
+    try:
+        seconds = audio.seconds()
+        if audio.length_is_exact() and _headers_cover_file(audio, seconds, size):
+            return seconds / 60
+    except UnreadableAudio:
+        pass
+    return size / MIN_BYTES_PER_SECOND / 60
+
+
+def billed_minutes(response: Any) -> float | None:
+    """Read how many minutes a provider says it transcribed.
+
+    Only the provider's own figure counts. The length HailIQ shows can come from the last spoken
+    word, which leaves out silence that is billed too.
+
+    Args:
+        response: The provider's reply, before clean().
+
+    Returns:
+        Minutes, or None when the provider didn't say.
+    """
+    return (_duration(_as_dict(response), None) or 0.0) / 60 or None
+
+
 def refusal(entry: ModelEntry, audio: Audio) -> tuple[str, str] | None:
     """Say why a provider can't honor this upload's options, before anything is sent to it.
 
@@ -219,8 +338,11 @@ def refusal(entry: ModelEntry, audio: Audio) -> tuple[str, str] | None:
         An error code and a message for the app, or None when the provider can take it.
     """
     # 0 is what other providers use by default, so it asks for nothing special.
-    if entry.provider == "gemini" and audio.options.get("temperature"):
-        return "audio_options_unavailable", "Gemini transcription has no temperature setting."
+    if entry.provider in NO_TEMPERATURE and audio.options.get("temperature"):
+        return (
+            "audio_options_unavailable",
+            f"{entry.provider.capitalize()} transcription has no temperature setting.",
+        )
     longest = LENGTH_LIMITS.get(entry.provider)
     limit = SPEAKER_LIMITS.get(entry.provider) if audio.diarize else None
     if longest is None and limit is None:
@@ -490,14 +612,42 @@ async def _call_gemini(kwargs: dict[str, Any], audio: Audio, timeout_s: float) -
         await client.close()
 
 
-async def call(entry: ModelEntry, audio: Audio, api_key: str, timeout_s: float) -> Any:
+async def _call_http(entry: ModelEntry, audio: Audio, caller: media.Caller) -> dict[str, Any]:
+    """Transcribe with a provider HailIQ calls itself instead of through LiteLLM.
+
+    Args:
+        entry: Deepgram or Cloudflare model.
+        audio: Upload and requested speech options.
+        caller: Credentials, time limit and HTTP client.
+
+    Returns:
+        Transcript fields for clean().
+
+    Raises:
+        Exception: The provider refused or failed (see media.post).
+        OSError: The upload cannot be read.
+    """
+    content = audio.content
+    if not isinstance(content, bytes):
+        content = await asyncio.to_thread(content.read)
+    language = audio.options.get("language")
+    if entry.provider == "cloudflare":
+        return await listen.cloudflare(
+            entry, content, language, audio.options.get("prompt"), caller
+        )
+    # Deepgram recognizes the format itself, so an unknown extension is fine.
+    extension = audio.filename.rpartition(".")[2].lower()
+    content_type = GEMINI_AUDIO_TYPES.get(extension, "application/octet-stream")
+    return await listen.deepgram(entry, content, content_type, language, audio.diarize, caller)
+
+
+async def call(entry: ModelEntry, audio: Audio, caller: media.Caller) -> Any:
     """Send an audio attempt with the options supported by its provider adapter.
 
     Args:
         entry: Capability-checked model.
         audio: Original upload and requested response options.
-        api_key: Selected provider credential.
-        timeout_s: Time remaining to finish this attempt.
+        caller: Credentials, time left for this attempt and HTTP client.
 
     Returns:
         Provider response to normalize.
@@ -507,15 +657,21 @@ async def call(entry: ModelEntry, audio: Audio, api_key: str, timeout_s: float) 
     """
     if not isinstance(audio.content, bytes):
         audio.content.seek(0)
+    if entry.provider in ("cloudflare", "deepgram"):
+        return await _call_http(entry, audio, caller)
     kwargs: dict[str, Any] = {
         "model": entry.model,
         "file": (audio.filename, audio.content),
-        "api_key": api_key,
-        "timeout": timeout_s,
+        "api_key": caller.key,
+        "timeout": caller.timeout_s,
         "max_retries": 0,
     }
     if entry.provider == "gemini":
-        return await _call_gemini(kwargs, audio, timeout_s)
+        return await _call_gemini(kwargs, audio, caller.timeout_s)
+    if entry.provider in OPENAI_COMPATIBLE:
+        # LiteLLM's OpenAI adapter, pointed at this provider. It takes the model's own name.
+        kwargs["model"] = "openai/" + entry.model.split("/", 1)[1]
+        kwargs["api_base"] = OPENAI_COMPATIBLE[entry.provider]
     if entry.provider == "elevenlabs":
         # Word timestamps always come back. Booleans go as "true"/"false": LiteLLM writes
         # each extra field into the form with str(). ElevenLabs takes no prompt.
@@ -674,11 +830,11 @@ def speaker_words(raw: list[dict[str, Any]], diarize: bool) -> list[dict[str, An
     return out
 
 
-def gemini_words(raw: Any, diarize: bool) -> list[dict[str, Any]]:
-    """Convert Gemini's words to HailIQ's timed word records.
+def named_words(raw: Any, diarize: bool) -> list[dict[str, Any]]:
+    """Convert Gemini's or Deepgram's words to HailIQ's timed word records.
 
     Args:
-        raw: Words from written_words(), where `speaker` is Gemini's own label such as `spk:0`.
+        raw: Words whose `speaker` is the provider's own label, such as `spk:0` or `0`.
         diarize: Whether to include speaker labels.
 
     Returns:
@@ -771,7 +927,7 @@ def clean(response: Any, entry: ModelEntry, audio: Audio | None = None) -> dict[
             "model": entry.model,
         }
     if entry.provider == "gemini":
-        words = gemini_words(data.get("words"), bool(audio and audio.diarize))
+        words = named_words(data.get("words"), bool(audio and audio.diarize))
         duration = audio._seconds if audio is not None else None
         if duration is None:
             duration = _duration(data, response)
@@ -786,8 +942,12 @@ def clean(response: Any, entry: ModelEntry, audio: Audio | None = None) -> dict[
             "words": [{k: v for k, v in w.items() if k != "written"} for w in words],
             "model": entry.model,
         }
-    words = _words(data.get("words"))
-    segments = _segments(data.get("segments"))
+    if entry.provider == "deepgram":
+        words = named_words(data.get("words"), bool(audio and audio.diarize))
+        segments = group_segments(words)
+    else:
+        words = _words(data.get("words"))
+        segments = _segments(data.get("segments"))
     duration = _duration(data, response)
     if duration is None and (segments or words):
         duration = max([s["end"] for s in segments] + [w["end"] for w in words])

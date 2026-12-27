@@ -60,15 +60,27 @@ PROVIDER_KEY_FIELDS = {
     "nvidia_nim": "nvidia_nim_api_key",
     "openai": "openai_api_key",
     "elevenlabs": "elevenlabs_api_key",
+    "venice": "venice_api_key",
 }
 
-# Providers whose key the dashboard can store, but that HailIQ can't send requests to yet.
-# models.yaml can't use them. Move one to PROVIDER_KEY_FIELDS when its calls are supported.
-KEY_ONLY_PROVIDERS = ("azure", "cloudflare", "deepgram", "deepinfra", "speechify", "venice")
+# Providers whose key is only set on the dashboard, never in .env: two of them need a second
+# value next to the key (KEY_DETAILS), which .env has no place for.
+DASHBOARD_PROVIDERS = ("azure", "cloudflare", "deepgram", "deepinfra", "speechify")
+
+# Every provider models.yaml can use.
+PROVIDERS = (*PROVIDER_KEY_FIELDS, *DASHBOARD_PROVIDERS)
+
+# Providers called through LiteLLM's OpenAI adapter, because their API follows OpenAI's: where to
+# send the call. {detail} is the provider's KEY_DETAILS value.
+OPENAI_COMPATIBLE = {
+    "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{detail}/ai/v1",
+    "deepinfra": "https://api.deepinfra.com/v1/openai",
+    "venice": "https://api.venice.ai/api/v1",
+}
 
 # Every key the dashboard manages. A "__paid" slot holds a second key for a provider whose main
 # key must stay free: models.yaml picks it with `secret_ref: openrouter__paid`.
-KEY_SLOTS = (*PROVIDER_KEY_FIELDS, "gemini__paid", "openrouter__paid", *KEY_ONLY_PROVIDERS)
+KEY_SLOTS = (*PROVIDER_KEY_FIELDS, "gemini__paid", "openrouter__paid", *DASHBOARD_PROVIDERS)
 
 
 # Highest monthly spend limit the dashboard accepts for one key, in dollars: catches typos.
@@ -103,6 +115,7 @@ PROVIDER_MODEL_LISTS = {
     "cerebras": "https://api.cerebras.ai/v1/models",
     "nvidia_nim": "https://integrate.api.nvidia.com/v1/models",
     "openai": "https://api.openai.com/v1/models",
+    "venice": "https://api.venice.ai/api/v1/models?type=all",
 }
 
 # Where the dashboard test-calls a pasted key before saving it. A GET that needs a valid key
@@ -142,6 +155,7 @@ class Settings(BaseSettings):
     nvidia_nim_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     elevenlabs_api_key: SecretStr | None = None
+    venice_api_key: SecretStr | None = None
 
     hailiq_config_dir: Path = Path("config")
     hailiq_apps_path: Path | None = None
@@ -285,6 +299,17 @@ class Settings(BaseSettings):
         if self._keystore is not None:
             return self._keystore.get(provider)
         return self.env_key_for(provider)
+
+    def detail_for(self, slot: str) -> str | None:
+        """Look up the extra value stored with a key, such as Azure's region.
+
+        Args:
+            slot: Provider identifier or named secret slot.
+
+        Returns:
+            The stored value, or None when there is none or no store is attached.
+        """
+        return self._keystore.detail(slot) if self._keystore is not None else None
 
     def env_key_for(self, provider: str) -> str | None:
         """Read and normalize a provider credential from its settings field.

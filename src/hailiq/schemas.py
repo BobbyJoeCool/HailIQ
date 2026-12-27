@@ -4,6 +4,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from . import images, speech
+
 # OpenAI chat parameters HailIQ passes through to the provider.
 PASSTHROUGH_PARAMS = (
     "temperature",
@@ -22,6 +24,11 @@ PASSTHROUGH_PARAMS = (
     "reasoning_effort",
     "user",
 )
+
+# Sampling options outside the OpenAI format that open models understand. Only providers known to
+# take them get them (providers.complete); for any other they are left out, since they only tune
+# the wording and a fallback must still be able to answer.
+SAMPLER_PARAMS = ("min_p", "repetition_penalty")
 
 # OpenAI parameters that change what comes back. HailIQ can't honour them across its
 # providers, so it refuses them rather than quietly returning something different.
@@ -85,6 +92,8 @@ class ChatCompletionRequest(BaseModel):
     n: int | None = Field(None, ge=1, le=MAX_N)
     max_tokens: int | None = Field(None, ge=1)
     max_completion_tokens: int | None = Field(None, ge=1)
+    min_p: float | None = Field(None, ge=0, le=1)
+    repetition_penalty: float | None = Field(None, gt=0, le=2)
     tools: list[dict[str, Any]] | None = Field(None, max_length=128)
     # HailIQ-specific. Fall back to the X-HailIQ-* headers, then the app's defaults.
     mode: Literal["free", "free-first", "paid"] | None = None
@@ -176,4 +185,98 @@ class ChatCompletionRequest(BaseModel):
             Provider options with gateway and request framing fields removed.
         """
         data = self.model_dump(exclude_none=True)
-        return {k: data[k] for k in PASSTHROUGH_PARAMS if k in data}
+        return {k: data[k] for k in (*PASSTHROUGH_PARAMS, *SAMPLER_PARAMS) if k in data}
+
+
+class _MediaRequest(BaseModel):
+    """The fields every JSON request that isn't chat shares.
+
+    Unknown fields are refused: silently ignoring an option would return something the app
+    didn't ask for.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = Field(min_length=1, max_length=100)
+    # HailIQ-specific. Fall back to the X-HailIQ-* headers, then the app's defaults.
+    mode: Literal["free", "free-first", "paid"] | None = None
+    privacy: Literal["open", "no-train"] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_nulls(cls, data: Any) -> Any:
+        """Treat a null field as one that wasn't sent, as OpenAI does.
+
+        Args:
+            data: Raw request payload before model validation.
+
+        Returns:
+            The payload without null fields.
+        """
+        if isinstance(data, dict):
+            return {name: value for name, value in data.items() if value is not None}
+        return data
+
+
+class SpeechRequest(_MediaRequest):
+    """Model the OpenAI speech request fields and HailIQ-specific routing options."""
+
+    input: str = Field(min_length=1, max_length=speech.MAX_TEXT)
+    voice: str = Field(min_length=1, max_length=100)
+    response_format: Literal[*speech.FORMATS] = "mp3"
+    speed: float = Field(1.0, ge=0.25, le=4.0)
+    stream_format: Literal["audio"] = "audio"
+
+    @field_validator("input")
+    @classmethod
+    def _something_to_say(cls, value: str) -> str:
+        """Refuse text with nothing to read out, before a provider charges for it.
+
+        Args:
+            value: Text to speak.
+
+        Returns:
+            The text, unchanged.
+
+        Raises:
+            ValueError: The text is only spaces.
+        """
+        if not value.strip():
+            raise ValueError("input has no text")
+        return value
+
+    def item(self) -> speech.Speech:
+        """Pick the fields a provider call needs.
+
+        Returns:
+            The text and audio options.
+        """
+        return speech.Speech(self.input, self.voice, self.response_format, self.speed)
+
+
+class ImageRequest(_MediaRequest):
+    """Model the OpenAI image request fields and HailIQ-specific routing options.
+
+    Fields with one allowed value are there because apps send that value explicitly.
+    """
+
+    prompt: str = Field(min_length=1, max_length=images.MAX_PROMPT)
+    size: Literal["auto", *images.SIZES] = "auto"
+    output_format: Literal[*images.FORMATS] | None = None
+    moderation: Literal["auto", "low"] = "auto"
+    n: Literal[1] = 1
+    # A link would have to be stored somewhere, and HailIQ keeps no images.
+    response_format: Literal["b64_json"] = "b64_json"
+    quality: Literal["auto"] = "auto"
+    background: Literal["auto"] = "auto"
+    stream: Literal[False] = False
+    user: str | None = None  # accepted and dropped: providers don't need to know who asked
+
+    def item(self) -> images.Image:
+        """Pick the fields a provider call needs.
+
+        Returns:
+            The prompt and image options.
+        """
+        size = "1024x1024" if self.size == "auto" else self.size
+        return images.Image(self.prompt, size, self.output_format, self.moderation)

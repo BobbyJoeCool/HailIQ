@@ -14,7 +14,7 @@ from hailiq import transcribe
 from hailiq.cooldown import Cooldowns
 from hailiq.main import create_app
 
-from .conftest import CATALOG, GOOD_KEY, SCRIBE_KEY, TRANSCRIPT, WHISPER, auth, err
+from .conftest import CATALOG, GOOD_KEY, SCRIBE_KEY, TRANSCRIPT, WHISPER, auth, caller, err
 
 AUDIO = b"RIFF\x00\x00\x00\x00WAVEfake-audio"
 URL = "/v1/audio/transcriptions"
@@ -587,7 +587,7 @@ def test_litellm_sends_word_timestamps_to_groq(monkeypatch):
     import asyncio
 
     response = asyncio.run(
-        transcribe.call(entry, transcribe.Audio("a.wav", AUDIO, "json"), "gsk-test", 30)
+        transcribe.call(entry, transcribe.Audio("a.wav", AUDIO, "json"), caller("gsk-test"))
     )
     assert seen["url"] == "https://api.groq.com/openai/v1/audio/transcriptions"
     assert b"timestamp_granularities[]" in seen["fields"]

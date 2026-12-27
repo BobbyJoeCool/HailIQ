@@ -5,6 +5,7 @@ import litellm
 import pytest
 from fastapi.testclient import TestClient
 
+from hailiq import media
 from hailiq.apps import App, AppRegistry, hash_key
 from hailiq.catalog import Catalog, CredentialProfile, CreditPlan, ModelEntry
 from hailiq.config import Settings
@@ -467,3 +468,18 @@ def auth(key: str = GOOD_KEY) -> dict[str, str]:
         The bearer header for the supplied app key.
     """
     return {"Authorization": f"Bearer {key}"}
+
+
+def caller(key: str, detail: str | None = None, http=None, timeout_s: float = 30) -> media.Caller:
+    """Bundle fixture credentials for a direct provider call.
+
+    Args:
+        key: Provider credential.
+        detail: Region or account ID, for providers that need one.
+        http: Client factory, or None when the test's call goes through LiteLLM.
+        timeout_s: Seconds the call may take.
+
+    Returns:
+        What providers.send() and the modules behind it take.
+    """
+    return media.Caller(key, detail, timeout_s, http or httpx.AsyncClient)

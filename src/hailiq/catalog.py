@@ -1,7 +1,8 @@
 """Model catalog: aliases -> ordered model lists, with cost tier and data policy (models.yaml).
 
-Chat aliases live under `aliases:`, transcription aliases under `transcription:`. The two never
-mix: a chat alias can't be sent audio, and a transcription alias can't be sent messages."""
+Each kind of request has its own section: chat under `aliases:`, then `transcription:`, `speech:`
+and `image:`. They never mix: a chat alias can't be sent audio, and a transcription alias can't be
+sent messages."""
 
 import hashlib
 import math
@@ -11,20 +12,36 @@ from pathlib import Path
 
 import yaml
 
-from .config import KEY_ONLY_PROVIDERS, PROVIDER_KEY_FIELDS
+from .config import PROVIDERS
 
 TIERS = ("free", "paid")
 DATA_POLICIES = ("no-train", "may-train")
-KINDS = ("chat", "transcription")
+KINDS = ("chat", "transcription", "speech", "image")
+# Which providers HailIQ can call for each kind of request.
+KIND_PROVIDERS = {
+    "chat": frozenset(PROVIDERS) - {"azure", "deepgram", "speechify"},
+    "transcription": frozenset(PROVIDERS) - {"azure", "speechify", "venice"},
+    "speech": frozenset({"azure", "cloudflare", "deepgram", "deepinfra", "speechify", "venice"}),
+    "image": frozenset({"cloudflare", "deepinfra", "venice"}),
+}
+# What a paid model's `price` counts, for the kinds that aren't priced per token: the key it is
+# given under in models.yaml, and what it means.
+PRICE_UNITS = {
+    "transcription": ("minute", "dollars per minute of audio"),
+    "speech": ("characters", "dollars per million characters"),
+    "image": ("image", "dollars per 1024x1024 image"),
+}
 # Providers whose remaining monthly credits HailIQ can read (credits.py). A transcription model
 # from one of these needs a credit plan under providers:, so every upload is checked first.
 CREDIT_PROVIDERS = ("elevenlabs",)
 AUDIO_CAPABILITIES = {
     "elevenlabs": frozenset({"diarization", "num_speakers"}),
     "gemini": frozenset({"diarization"}),
+    "deepgram": frozenset({"diarization"}),
 }
 WHISPER_CAPABILITIES = frozenset({"prompt"})
 PROFILE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+VOICE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_:-]{0,99}")
 
 
 @dataclass(frozen=True)
@@ -71,21 +88,25 @@ class ModelEntry:
         tier: Free or paid billing classification.
         data: Provider data policy used for request privacy filtering.
         tools: Whether tool calls are supported.
-        kind: Endpoint served by this entry, either chat or transcription.
+        kind: Endpoint served by this entry, one of KINDS.
         credential: Named profile for billing eligibility and secret lookup.
         transcription_capabilities: Optional speech features this model can honor.
         price: Dollars per million input and output tokens, or None to use LiteLLM's prices.
+        unit_price: Dollars per unit (PRICE_UNITS) of a paid model that isn't priced by token.
+        voices: For speech, pairs of the voice name apps ask for and the provider's own name.
     """
 
     model: str  # LiteLLM model name, e.g. groq/openai/gpt-oss-120b
     tier: str
     data: str
     tools: bool = False  # passed hailiq-check-models --tools; only these get requests with tools
-    kind: str = "chat"  # chat | transcription: which section of models.yaml it is listed in
+    kind: str = "chat"  # which section of models.yaml it is listed in (KINDS)
 
     credential: str | None = None
     transcription_capabilities: frozenset[str] = frozenset()
     price: tuple[float, float] | None = None
+    unit_price: float | None = None
+    voices: tuple[tuple[str, str], ...] = ()
 
     @property
     def provider(self) -> str:
@@ -99,7 +120,7 @@ class ModelEntry:
 
 @dataclass(frozen=True)
 class Catalog:
-    """Store ordered chat and transcription aliases and gateway-wide operational limits.
+    """Store the ordered aliases of each kind and gateway-wide operational limits.
 
     Attributes:
         aliases: Ordered chat fallback model entries by alias.
@@ -112,6 +133,8 @@ class Catalog:
         paid_max_output_tokens: Output ceiling used to bound paid reservations.
         transcription_timeout_seconds: Gateway deadline across transcription attempts.
         credentials: Named profiles available to catalog entries.
+        speech: Ordered text-to-speech model entries by alias.
+        image: Ordered image generation model entries by alias.
     """
 
     aliases: dict[str, tuple[ModelEntry, ...]]
@@ -125,31 +148,38 @@ class Catalog:
     # Audio takes longer than chat: one deadline per transcription request, all attempts.
     transcription_timeout_seconds: float = 300.0
     credentials: dict[str, CredentialProfile] = field(default_factory=dict)
+    speech: dict[str, tuple[ModelEntry, ...]] = field(default_factory=dict)
+    image: dict[str, tuple[ModelEntry, ...]] = field(default_factory=dict)
 
     def section(self, kind: str) -> dict[str, tuple[ModelEntry, ...]]:
         """Select the alias mapping for an endpoint.
 
         Args:
-            kind: Endpoint kind, either chat or transcription.
+            kind: Endpoint kind, one of KINDS.
 
         Returns:
             The ordered model entries by alias.
         """
-        return self.transcription if kind == "transcription" else self.aliases
+        return {
+            "chat": self.aliases,
+            "transcription": self.transcription,
+            "speech": self.speech,
+            "image": self.image,
+        }[kind]
 
     def all_aliases(self) -> dict[str, tuple[ModelEntry, ...]]:
-        """Combine the disjoint alias mappings for chat and audio.
+        """Combine the disjoint alias mappings of every kind.
 
         Returns:
             Every configured alias and its ordered entries.
         """
-        return {**self.aliases, **self.transcription}
+        return {alias: es for kind in KINDS for alias, es in self.section(kind).items()}
 
     def models(self) -> list[ModelEntry]:
         """Collect distinct models in first-seen alias order.
 
         Returns:
-            One entry per model ID, including transcription models.
+            One entry per model ID, of every kind.
         """
         seen: dict[str, ModelEntry] = {}
         for entries in self.all_aliases().values():
@@ -291,8 +321,7 @@ def secret_provider(ref: str) -> str | None:
         The owning provider, if the slot name is valid.
     """
     provider, sep, suffix = ref.partition("__")
-    known = provider in PROVIDER_KEY_FIELDS or provider in KEY_ONLY_PROVIDERS
-    if known and (not sep or PROFILE_NAME.fullmatch(suffix)):
+    if provider in PROVIDERS and (not sep or PROFILE_NAME.fullmatch(suffix)):
         return provider
     return None
 
@@ -323,8 +352,6 @@ def _parse_credentials(raw: object) -> dict[str, CredentialProfile]:
         required = item.get("require_hard_zero_overage", False)
         if not isinstance(ref, str) or secret_provider(ref) != provider or provider is None:
             raise CatalogError(f"{where}: secret_ref must belong to its provider")
-        if provider in KEY_ONLY_PROVIDERS:
-            raise CatalogError(f"{where}: HailIQ can't send requests to {provider} yet")
         if not isinstance(required, bool):
             raise CatalogError(f"{where}: require_hard_zero_overage must be true or false")
         credentials[name] = CredentialProfile(provider, ref, required)
@@ -338,7 +365,7 @@ def parse_catalog(data: dict) -> Catalog:
         data: Parsed YAML mapping.
 
     Returns:
-        Validated catalog for chat, transcription and provider credentials.
+        Validated catalog for every kind of request and provider credentials.
 
     Raises:
         CatalogError: The catalog violates a configuration rule.
@@ -350,7 +377,7 @@ def parse_catalog(data: dict) -> Catalog:
     if not isinstance(providers, dict):
         raise CatalogError("models.yaml: providers must be a mapping")
     for provider, conf in providers.items():
-        if provider not in PROVIDER_KEY_FIELDS:
+        if provider not in PROVIDERS:
             raise CatalogError(f"models.yaml: unknown provider {provider!r}")
         policy = conf.get("data") if isinstance(conf, dict) else None
         if policy not in DATA_POLICIES:
@@ -378,15 +405,22 @@ def parse_catalog(data: dict) -> Catalog:
     raw_aliases = data.get("aliases") or {}
     if not raw_aliases or not isinstance(raw_aliases, dict):
         raise CatalogError("models.yaml: no aliases defined")
-    raw_transcription = data.get("transcription") or {}
-    if not isinstance(raw_transcription, dict):
-        raise CatalogError("models.yaml: transcription must be a mapping of aliases")
     seen: dict[str, ModelEntry] = {}
-    aliases = _parse_section(raw_aliases, "chat", defaults, seen, credentials)
-    transcription = _parse_section(raw_transcription, "transcription", defaults, seen, credentials)
-    for name in aliases.keys() & transcription.keys():
-        raise CatalogError(f"models.yaml: alias {name!r} is under both aliases: and transcription:")
-    for entries in transcription.values():
+    sections: dict[str, dict[str, tuple[ModelEntry, ...]]] = {}
+    owner: dict[str, str] = {}  # alias -> the section it is in
+    for kind in KINDS:
+        section = "aliases" if kind == "chat" else kind
+        raw = raw_aliases if kind == "chat" else data.get(section) or {}
+        if not isinstance(raw, dict):
+            raise CatalogError(f"models.yaml: {section} must be a mapping of aliases")
+        sections[kind] = _parse_section(raw, kind, defaults, seen, credentials)
+        for name in sections[kind]:
+            if name in owner:
+                raise CatalogError(
+                    f"models.yaml: alias {name!r} is under both {owner[name]}: and {section}:"
+                )
+            owner[name] = section
+    for entries in sections["transcription"].values():
         for e in entries:
             if e.provider in CREDIT_PROVIDERS and e.provider not in credit_plans:
                 raise CatalogError(
@@ -396,8 +430,10 @@ def parse_catalog(data: dict) -> Catalog:
                 )
 
     return Catalog(
-        aliases=aliases,
-        transcription=transcription,
+        aliases=sections["chat"],
+        transcription=sections["transcription"],
+        speech=sections["speech"],
+        image=sections["image"],
         credit_plans=credit_plans,
         credentials=credentials,
         cooldown_seconds=_number(data, "cooldown_seconds", 300.0),
@@ -411,8 +447,10 @@ def parse_catalog(data: dict) -> Catalog:
     )
 
 
-def _parse_price(item: dict, tier: str, kind: str, where: str) -> tuple[float, float] | None:
-    """Read a paid chat model's own price, for models LiteLLM prices wrongly or not at all.
+def _parse_price(item: dict, tier: str, kind: str, where: str) -> dict[str, float] | None:
+    """Read a paid model's own price.
+
+    Optional for chat, where LiteLLM knows most prices. Required for the other kinds.
 
     Args:
         item: Raw model entry.
@@ -421,18 +459,27 @@ def _parse_price(item: dict, tier: str, kind: str, where: str) -> tuple[float, f
         where: Entry description for error messages.
 
     Returns:
-        Dollars per million input and output tokens, or None when the entry gives no price.
+        Dollars by unit: `input` and `output` for chat, else the kind's PRICE_UNITS name. None
+        when the entry gives no price.
 
     Raises:
-        CatalogError: The price is malformed, not above zero, or not on a paid chat model.
+        CatalogError: The price is missing, malformed, not above zero, or on a free model.
     """
+    unit, meaning = PRICE_UNITS.get(kind, (None, None))
     if "price" not in item:
+        # Chat prices can come from LiteLLM. Nothing else knows what these cost.
+        if tier == "paid" and unit:
+            raise CatalogError(f"{where}: a paid {kind} model needs price: {{ {unit}: {meaning} }}")
         return None
-    if tier != "paid" or kind != "chat":
-        raise CatalogError(f"{where}: price only applies to paid chat models")
+    if tier != "paid":
+        raise CatalogError(f"{where}: price only applies to paid models")
     price = item["price"]
-    if not isinstance(price, dict) or set(price) != {"input", "output"}:
-        raise CatalogError(f"{where}: price needs input and output, in dollars per million tokens")
+    wanted = {unit} if unit else {"input", "output"}
+    if not isinstance(price, dict) or set(price) != wanted:
+        names, meaning = (
+            (unit, meaning) if unit else ("input and output", "dollars per million tokens")
+        )
+        raise CatalogError(f"{where}: price needs {names}, in {meaning}")
     for value in price.values():
         # Zero would let calls through after the spending cap is reached.
         if (
@@ -441,8 +488,41 @@ def _parse_price(item: dict, tier: str, kind: str, where: str) -> tuple[float, f
             or not math.isfinite(value)
             or value <= 0
         ):
-            raise CatalogError(f"{where}: price input and output must be numbers above 0")
-    return float(price["input"]), float(price["output"])
+            raise CatalogError(f"{where}: price {' and '.join(price)} must be numbers above 0")
+    return {name: float(value) for name, value in price.items()}
+
+
+def _parse_voices(item: dict, kind: str, where: str) -> tuple[tuple[str, str], ...]:
+    """Read which voices a speech model offers.
+
+    Apps ask for a voice by the name on the left, so a fallback to another provider can answer
+    with its closest voice.
+
+    Args:
+        item: Raw model entry.
+        kind: Endpoint the entry serves.
+        where: Entry description for error messages.
+
+    Returns:
+        Pairs of app voice name and provider voice name. Empty for other kinds.
+
+    Raises:
+        CatalogError: The voices are missing, malformed, or not on a speech model.
+    """
+    if kind != "speech":
+        if "voices" in item:
+            raise CatalogError(f"{where}: voices only applies to speech models")
+        return ()
+    voices = item.get("voices")
+    if not isinstance(voices, dict) or not voices:
+        raise CatalogError(f"{where}: a speech model needs voices: {{ name: provider voice }}")
+    for name, voice in voices.items():
+        # The provider's name can end up in a URL or in SSML, so it may only hold plain characters.
+        if not isinstance(name, str) or not name.strip() or not isinstance(voice, str):
+            raise CatalogError(f"{where}: voices must map names to provider voice names")
+        if not VOICE_NAME.fullmatch(voice):
+            raise CatalogError(f"{where}: voice {voice!r} has characters HailIQ doesn't allow")
+    return tuple(voices.items())
 
 
 def _parse_section(
@@ -467,7 +547,7 @@ def _parse_section(
     Raises:
         CatalogError: An alias has invalid or inconsistent entries.
     """
-    section = "transcription" if kind == "transcription" else "aliases"
+    section = "aliases" if kind == "chat" else kind
     out: dict[str, tuple[ModelEntry, ...]] = {}
     for alias, items in raw.items():
         where = f"models.yaml: {section}: alias {alias!r}"
@@ -478,18 +558,25 @@ def _parse_section(
             if not isinstance(item, dict) or not item.get("model") or "/" not in str(item["model"]):
                 raise CatalogError(f"{where}: each entry needs model: <provider>/<name>")
             model = str(item["model"])
-            if model.split("/", 1)[0] not in PROVIDER_KEY_FIELDS:
+            provider = model.split("/", 1)[0]
+            if provider not in PROVIDERS:
                 raise CatalogError(
-                    f"{where}: {model} uses an unknown provider "
-                    f"(known: {', '.join(PROVIDER_KEY_FIELDS)})"
+                    f"{where}: {model} uses an unknown provider (known: {', '.join(PROVIDERS)})"
+                )
+            if provider not in KIND_PROVIDERS[kind]:
+                raise CatalogError(
+                    f"{where}: {model}: HailIQ can't use {provider} for {kind} "
+                    f"(it can use: {', '.join(sorted(KIND_PROVIDERS[kind]))})"
                 )
             tier = item.get("tier")
             if tier not in TIERS:
                 raise CatalogError(f"{where}: {model} tier must be one of {TIERS}")
-            # Paid audio needs a cost estimate specific to the transcription adapter.
-            if kind == "transcription" and tier == "paid":
-                raise CatalogError(f"{where}: {model}: paid transcription models aren't supported")
-            data_policy = item.get("data") or defaults.get(model.split("/", 1)[0])
+            # A credit plan and a price per minute would count the same upload twice.
+            if kind == "transcription" and tier == "paid" and provider in CREDIT_PROVIDERS:
+                raise CatalogError(
+                    f"{where}: {model}: {provider} is used through its monthly credits, not as paid"
+                )
+            data_policy = item.get("data") or defaults.get(provider)
             if data_policy not in DATA_POLICIES:
                 raise CatalogError(
                     f"{where}: {model} needs a data tag ({' or '.join(DATA_POLICIES)}), "
@@ -498,24 +585,25 @@ def _parse_section(
             tools = item.get("tools", False)
             if not isinstance(tools, bool):
                 raise CatalogError(f"{where}: {model} tools must be true or false")
-            if kind == "transcription" and tools:
-                raise CatalogError(f"{where}: {model}: tools doesn't apply to transcription")
+            if kind != "chat" and tools:
+                raise CatalogError(f"{where}: {model}: tools doesn't apply to {kind}")
             credential = item.get("credential")
             if credential is not None:
                 profile = credentials.get(credential) if isinstance(credential, str) else None
-                if profile is None or profile.provider != model.split("/", 1)[0]:
+                if profile is None or profile.provider != provider:
                     raise CatalogError(f"{where}: {model} needs a credential for its own provider")
                 if tier == "free" and not profile.require_hard_zero_overage:
                     raise CatalogError(f"{where}: free credential must require hard zero overage")
             caps = item.get("capabilities", [])
-            adapter_caps = AUDIO_CAPABILITIES.get(model.split("/", 1)[0], WHISPER_CAPABILITIES)
+            adapter_caps = AUDIO_CAPABILITIES.get(provider, WHISPER_CAPABILITIES)
             if (
                 not isinstance(caps, list)
                 or any(not isinstance(cap, str) or cap not in adapter_caps for cap in caps)
-                or (kind == "chat" and "capabilities" in item)
+                or (kind != "transcription" and "capabilities" in item)
                 or ("num_speakers" in caps and "diarization" not in caps)
             ):
                 raise CatalogError(f"{where}: {model} has invalid transcription capabilities")
+            price = _parse_price(item, tier, kind, f"{where}: {model}")
             entry = ModelEntry(
                 model,
                 tier,
@@ -524,12 +612,14 @@ def _parse_section(
                 kind,
                 credential,
                 frozenset(caps),
-                _parse_price(item, tier, kind, f"{where}: {model}"),
+                (price["input"], price["output"]) if price and kind == "chat" else None,
+                price[PRICE_UNITS[kind][0]] if price and kind != "chat" else None,
+                _parse_voices(item, kind, f"{where}: {model}"),
             )
             if model in seen and seen[model] != entry:
                 raise CatalogError(
                     f"{where}: {model} is described differently in another alias (tier, data, "
-                    "tools, credential, price, capabilities or endpoint); "
+                    "tools, credential, price, capabilities, voices or endpoint); "
                     "a model must be described the same way everywhere"
                 )
             if entry in entries:

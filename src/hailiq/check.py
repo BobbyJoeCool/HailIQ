@@ -3,7 +3,8 @@
 Run it on Voyager after editing models.yaml: docker compose exec hailiq hailiq-check-models
 Paid models are skipped unless you pass --include-paid (they cost a fraction of a cent each).
 With --tools, each model must call a test tool instead; use the result to set `tools: true`.
-Transcription models get one second of silence instead of a prompt.
+Transcription models get one second of silence instead of a prompt, speech models read out one
+word, and image models make one small picture.
 """
 
 import argparse
@@ -20,8 +21,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import anyio
+import httpx
 
-from . import providers, transcribe
+from . import images, media, providers, speech, transcribe
 from .billing import key_slot, route_key
 from .catalog import Catalog, ModelEntry, load_catalog
 from .config import Settings, get_settings
@@ -136,15 +138,20 @@ async def _check(
             "key_is_free": "its key is marked Free, so paid calls are off",
         }.get(refusal, "free billing verification required")
         return ProbeResult(text, outcome=refusal)
+    item = _probe_item(entry)
     messages, params = (TOOL_PROBE, TOOL_PARAMS) if tools else (PROBE, {"max_tokens": 200})
     reservation = None
     charge = 0.0
+    detail = settings.detail_for(key_slot(entry, catalog))
     if entry.tier == "paid":
         if ledger is None:
             return ProbeResult("paid probe requires the spend ledger", outcome="cap_reached")
         params = {**params, "max_tokens": min(params["max_tokens"], catalog.paid_max_output_tokens)}
         try:
-            charge = providers.estimate_max_cost(entry, messages, params)
+            if item is None:
+                charge = providers.estimate_max_cost(entry, messages, params)
+            else:
+                charge = await providers.estimate_item_cost(entry, item)
         except ValueError:
             return ProbeResult("paid probe price unavailable", outcome="no_price")
         reservation = uuid.uuid4().hex
@@ -166,11 +173,16 @@ async def _check(
     t0 = time.monotonic()
     outcome, status = "client_disconnected", None
     try:
-        if entry.kind == "transcription":
-            audio = transcribe.Audio("probe.wav", silent_wav(), "verbose_json")
-            await transcribe.call(entry, audio, key, timeout_s)
+        if item is not None:
+            caller = media.Caller(
+                key, detail, timeout_s, lambda: httpx.AsyncClient(follow_redirects=False)
+            )
+            answer = await providers.send(entry, item, caller)
+            actual = providers.item_cost(entry, item, answer)
+            if actual is not None:
+                charge = actual
         else:
-            reply = await providers.complete(entry, messages, params, key, timeout_s)
+            reply = await providers.complete(entry, messages, params, key, timeout_s, detail=detail)
             if reservation:
                 actual = providers.cost_usd(entry, reply.model_dump().get("usage"))
                 if actual is not None:
@@ -195,6 +207,25 @@ async def _check(
     ms = int((time.monotonic() - t0) * 1000)
     result = judge_tool_reply(reply) if tools and entry.kind == "chat" else "ok"
     return ProbeResult(result, ms, "ok" if result == "ok" else "tool_failed")
+
+
+def _probe_item(entry: ModelEntry) -> providers.Item | None:
+    """Make the smallest request that shows a model works.
+
+    Args:
+        entry: Candidate model to test.
+
+    Returns:
+        A second of silence, one word to read, or a simple picture. None for a chat model, which
+        gets a prompt instead.
+    """
+    if entry.kind == "transcription":
+        return transcribe.Audio("probe.wav", silent_wav(), "verbose_json")
+    if entry.kind == "speech":
+        return speech.Speech("OK.", entry.voices[0][0])
+    if entry.kind == "image":
+        return images.Image("A plain blue square")
+    return None
 
 
 async def _still_allowed(

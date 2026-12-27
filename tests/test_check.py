@@ -102,7 +102,7 @@ def complete(monkeypatch, settings):
         exc = None
         calls: list = []
 
-        async def __call__(self, entry, messages, params, key, timeout_s):
+        async def __call__(self, entry, messages, params, key, timeout_s, detail=None):
             """Capture a probe's arguments and return its scripted completion.
 
             Args:
@@ -111,6 +111,7 @@ def complete(monkeypatch, settings):
                 params: Provider request options
                 key: Stub provider credential
                 timeout_s: Provider timeout set by the probe.
+                detail: Extra value stored with the key.
 
             Returns:
                 The configured model reply.
@@ -274,16 +275,15 @@ def test_transcription_models_get_silence_not_a_prompt(settings, monkeypatch):
 
     sent = {}
 
-    async def fake_call(entry, audio, key, timeout_s):
+    async def fake_call(entry, audio, caller):
         """Capture the audio probe without reaching a provider.
 
         Args:
             entry: Selected transcription model
             audio: Fixture audio and response preferences
-            key: Credential offered to the provider
-            timeout_s: Provider deadline in seconds.
+            caller: Credential, deadline and HTTP client offered to the provider.
         """
-        sent.update(model=entry.model, audio=audio, key=key)
+        sent.update(model=entry.model, audio=audio, key=caller.key)
 
     async def no_chat(*args, **kwargs):
         """Fail if the audio probe tries to send a chat request.

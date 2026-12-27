@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Added
+- Text to speech: `POST /v1/audio/speech` (OpenAI format) through Azure Speech, Cloudflare,
+  Deepgram, DeepInfra, Speechify and Venice. Aliases go under `speech:` in `models.yaml`, where
+  `voices` maps the names apps use to each provider's own voices.
+- Images: `POST /v1/images/generations` (OpenAI format, one image as base64) through Cloudflare,
+  DeepInfra and Venice. Aliases go under `image:`.
+- Transcription through Deepgram (with speaker labels), DeepInfra and Cloudflare, and paid
+  transcription models. A paid one needs `price: { minute: ... }`.
+- Chat through DeepInfra and Cloudflare Workers AI.
+- `hailiq-check-models` probes speech and image models too.
+- Chat through Venice: `venice/<model>` entries in `models.yaml` (a key alone was stored before).
+  They need a `price`, since LiteLLM has none. Venice's own system prompt and web search are
+  turned off. Tag an entry `no-train` only if Venice lists the model as private.
+- `min_p` and `repetition_penalty` on chat requests, passed to Venice and left out elsewhere.
 - The weekly model report on the dashboard: Overview shows the newest run's outcome with each
   failing model and why, and a Models page has the full report. It updates each time
   `hailiq-watch-models` runs, and says so when a weekly run was missed.
