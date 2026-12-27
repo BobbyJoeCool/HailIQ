@@ -4,7 +4,9 @@
 {% block main %}
 <h1>Apps</h1>
 <p class="muted">Apps that may call HailIQ, stored on Voyager in <code>config/apps.yaml</code> as
-key hashes only. A key is shown once, when it's made; HailIQ can't show it again.</p>
+key hashes only. A key is shown once, when it's made; HailIQ can't show it again.
+A monthly budget limits one app's paid spend. An app that doesn't count toward the overall total can keep
+spending after the monthly cap is reached, up to its own budget.</p>
 {% if notice %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 
@@ -25,7 +27,8 @@ key hashes only. A key is shown once, when it's made; HailIQ can't show it again
       <h2>{{ a.name }}</h2>
       {% if a.enabled %}<span class="pill pill-good">enabled</span>{% else %}<span class="pill pill-bad">disabled</span>{% endif %}
     </header>
-    <p class="muted small">{% if row.last_seen %}Last request {{ row.last_seen }}.{% else %}No requests yet.{% endif %}</p>
+    <p class="muted small">{% if row.last_seen %}Last request {{ row.last_seen }}.{% else %}No requests yet.{% endif %}
+      {% if row.spent is none %}Spend this month couldn't be read.{% else %}${{ "%.4f"|format(row.spent) }}{% if a.monthly_budget_usd is not none %} of its ${{ "%.2f"|format(a.monthly_budget_usd) }} budget{% endif %} used this month{% if not a.counts_toward_total %}, kept out of the overall total{% endif %}.{% endif %}</p>
     <form method="post" action="/admin/apps/{{ a.name }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       {% include "admin/_app_settings.html" %}

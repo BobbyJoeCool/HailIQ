@@ -181,7 +181,16 @@ def add_app(path: Path, name: str, rotate: bool = False, settings: dict | None =
     return key
 
 
-SETTINGS = ("enabled", "default_mode", "default_privacy", "paid_allowed", "min_privacy")
+SETTINGS = (
+    "enabled",
+    "default_mode",
+    "default_privacy",
+    "paid_allowed",
+    "min_privacy",
+    "monthly_budget_usd",
+    "counts_toward_total",
+)
+OPTIONAL_SETTINGS = ("min_privacy", "monthly_budget_usd")  # None takes these out of the file
 
 
 def _apply(entry: dict, settings: dict) -> None:
@@ -197,8 +206,8 @@ def _apply(entry: dict, settings: dict) -> None:
     for field, value in settings.items():
         if field not in SETTINGS:
             raise ValueError(f"Unknown app setting '{field}'.")
-        if field == "min_privacy" and value is None:
-            entry.pop("min_privacy", None)
+        if field in OPTIONAL_SETTINGS and value is None:
+            entry.pop(field, None)
         else:
             entry[field] = value
 

@@ -546,16 +546,17 @@ def test_a_change_during_the_reservation_stops_the_call(client, settings, provid
     ledger, store = client.app.state.gateway.ledger, settings.keystore
     real = ledger.reserve_paid
 
-    async def reserve_then_change(*args):
+    async def reserve_then_change(*args, **kwargs):
         """Reserve, then set the limit to zero before the router continues.
 
         Args:
             *args: The reservation's arguments.
+            **kwargs: The app's budget settings.
 
         Returns:
             Whether the call was admitted.
         """
-        admitted = await real(*args)
+        admitted = await real(*args, **kwargs)
         identity = store.identities()["openrouter__paid"]
         store.set_billing(
             "openrouter__paid", identity=identity, free=False, limit_usd=0.0, routes={}

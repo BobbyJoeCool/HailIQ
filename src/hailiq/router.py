@@ -34,6 +34,7 @@ _NOT_CALLED = (
     "billing_unverified",
     "cap_reached",
     "key_limit_reached",
+    "app_budget_reached",
     "key_is_free",
     "key_changed",
     "no_price",
@@ -487,6 +488,7 @@ async def run(gw: Gateway, job: Job, *, release_slot: Callable[[], None] | None 
             latency_ms=int((time.monotonic() - started) * 1000),
             cost_usd=cost_usd + carry.cost,
             billing_id=billing_id,
+            separate=not job.app.counts_toward_total,
             **kw,
         )
 
@@ -632,13 +634,25 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
             refused = "cap_reached"
             try:
                 admitted = await gw.ledger.reserve_paid(
-                    reservation_id, estimate, gw.catalog.monthly_paid_cap_usd, slot, limit
+                    reservation_id,
+                    estimate,
+                    gw.catalog.monthly_paid_cap_usd,
+                    slot,
+                    limit,
+                    app=job.app.name,
+                    app_cap=job.app.monthly_budget_usd,
+                    separate=not job.app.counts_toward_total,
                 )
-                # Only to name the reason: the reservation itself checked both limits.
+                # Only to name the reason: the reservation itself checked every limit.
                 if not admitted and limit is not None:
                     spent = (await gw.ledger.slot_spend()).get(slot, 0.0)
                     if spent + estimate > limit:
                         refused = "key_limit_reached"
+                budget = job.app.monthly_budget_usd
+                if not admitted and refused == "cap_reached" and budget is not None:
+                    spent = (await gw.ledger.app_spend()).get(job.app.name, 0.0)
+                    if spent + estimate > budget:
+                        refused = "app_budget_reached"
             except sqlite3.Error:
                 log.error("Spend log unreadable: paid calls are refused until it works")
                 admitted = False
@@ -840,6 +854,9 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
     elif "key_limit_reached" in outcomes:
         status, code = 402, "key_limit_reached"
         message = "The provider key's monthly spend limit leaves no room for this request."
+    elif "app_budget_reached" in outcomes:
+        status, code = 402, "app_budget_reached"
+        message = f"The monthly budget of app '{job.app.name}' leaves no room for this request."
     else:
         tried = ", ".join(f"{a.model} ({a.outcome})" for a in attempts)
         status, code = 503, "all_models_failed"

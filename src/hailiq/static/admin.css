@@ -67,7 +67,7 @@ select { padding: .45rem .5rem; font: inherit; border: 1px solid var(--line); bo
   border: 2px solid var(--accent); border-radius: 6px; user-select: all; word-break: break-all; }
 .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .25rem .75rem; }
 .fields label { font-size: .85rem; font-weight: 500; }
-.fields select { display: block; width: 100%; margin-top: .25rem; }
+.fields select, .fields input[type=text] { display: block; width: 100%; margin-top: .25rem; }
 .once { border-color: var(--accent); margin-bottom: 1rem; }
 .filters { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin-bottom: 1rem; }
 .filters label { margin: 0; }

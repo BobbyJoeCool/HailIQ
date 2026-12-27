@@ -25,7 +25,17 @@
   <label>Paid models
     <select name="paid_allowed">
       <option value="no"{% if not a or not a.paid_allowed %} selected{% endif %}>not allowed</option>
-      <option value="yes"{% if a and a.paid_allowed %} selected{% endif %}>allowed (under the monthly cap)</option>
+      <option value="yes"{% if a and a.paid_allowed %} selected{% endif %}>allowed</option>
+    </select>
+  </label>
+  <label>Monthly budget in dollars
+    <input name="monthly_budget" type="text" inputmode="decimal" autocomplete="off" maxlength="12"
+           placeholder="No budget" value="{% if a and a.monthly_budget_usd is not none %}{{ '%.2f'|format(a.monthly_budget_usd) }}{% endif %}">
+  </label>
+  <label>Counts toward the overall total
+    <select name="counts_toward_total">
+      <option value="yes"{% if not a or a.counts_toward_total %} selected{% endif %}>yes, and stops at the monthly cap</option>
+      <option value="no"{% if a and not a.counts_toward_total %} selected{% endif %}>no, only its own budget (required)</option>
     </select>
   </label>
 </div>

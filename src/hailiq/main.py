@@ -164,7 +164,8 @@ def create_app(
         db_ok = await gw.ledger.writable()
         active = gw.cooldowns.active()
         usable = set()
-        paid_room = None
+        paid_room: dict[str, bool] = {}  # by app: each can have its own budget
+        spend_read = False
         store = gw.settings.keystore
         slot_spend: dict[str, float] = {}
         apps = [caller for caller in app.state.registry.apps() if caller.enabled]
@@ -185,13 +186,20 @@ def create_app(
                     if key is None:
                         continue
                     if entry.tier == "paid":
-                        if paid_room is None:
-                            paid_room = await gw.ledger.paid_room(gw.catalog.monthly_paid_cap_usd)
+                        if caller.name not in paid_room:
+                            paid_room[caller.name] = await gw.ledger.paid_room(
+                                gw.catalog.monthly_paid_cap_usd,
+                                app=caller.name,
+                                app_cap=caller.monthly_budget_usd,
+                                separate=not caller.counts_toward_total,
+                            )
                             try:
-                                slot_spend = await gw.ledger.slot_spend()
+                                if not spend_read:
+                                    slot_spend = await gw.ledger.slot_spend()
+                                    spend_read = True
                             except sqlite3.Error:
-                                paid_room = False  # free models can still be ready
-                        if not paid_room:
+                                paid_room[caller.name] = False  # free models can still be ready
+                        if not paid_room[caller.name]:
                             continue
                         try:
                             least = providers.estimate_max_cost(entry, [], {"max_tokens": 1})
@@ -236,7 +244,9 @@ def create_app(
             GatewayError: The since parameter does not parse.
             sqlite3.Error: The usage report cannot be read.
         """
-        return await usage_report(app.state.gateway, parse_since(since) if since else None)
+        return await usage_report(
+            app.state.gateway, parse_since(since) if since else None, apps=app.state.registry.apps()
+        )
 
     @app.get("/balances")
     async def balances(_: Annotated[None, Depends(require_admin)]):

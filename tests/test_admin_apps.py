@@ -20,6 +20,8 @@ DEFAULTS = {
     "default_privacy": "no-train",
     "min_privacy": "none",
     "paid_allowed": "no",
+    "monthly_budget": "",
+    "counts_toward_total": "yes",
 }
 
 
