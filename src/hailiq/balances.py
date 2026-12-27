@@ -211,7 +211,7 @@ async def _get_json(client: httpx.AsyncClient, url: str, headers: dict[str, str]
         raise creditlib.CheckFailed(outcome, r.status_code)
     try:
         return r.json()
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested too deeply to decode
         raise creditlib.CheckFailed("credit_check_failed", 200) from None
 
 

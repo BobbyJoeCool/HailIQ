@@ -978,3 +978,27 @@ def test_saved_speechify_and_deepinfra_keys_get_rows(api, dash, settings, fake):
     page = dash.get("/admin/balances").text
     assert "$88.62" in page and "$5.00 held" in page
     assert "$2.36" in page and "account is suspended" in page
+
+
+@pytest.mark.parametrize("slot", ["speechify", "deepinfra"])
+def test_undecodable_balance_reply_is_a_failed_check(clock, slot):
+    """Report JSON nested too deeply to decode as a failed check, not a crash.
+
+    Args:
+        clock: Controllable test clock.
+        slot: Key slot to read.
+    """
+
+    def nested(request):
+        """Answer with JSON nested far past the decoder's limit.
+
+        Args:
+            request: Outbound HTTP request intercepted by the test transport.
+
+        Returns:
+            A 200 reply that can't be decoded.
+        """
+        return httpx.Response(200, content=b"[" * 200_000 + b"]" * 200_000)
+
+    balance = read(BalanceBook(clock), slot, nested)
+    assert (balance.status, balance.http_status) == ("check_failed", 200)
