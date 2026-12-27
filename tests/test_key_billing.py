@@ -12,7 +12,7 @@ from pydantic import SecretStr
 
 from hailiq import providers
 from hailiq.catalog import CatalogError, CredentialProfile, ModelEntry, parse_catalog
-from hailiq.cooldown import Cooldowns, provider_key
+from hailiq.cooldown import Cooldowns, model_key, provider_key
 from hailiq.db import Ledger
 from hailiq.keystore import KeyStore, KeyStoreError, clean_limit
 from hailiq.main import create_app
@@ -34,7 +34,6 @@ SETTINGS = replace(
     | {"openrouter_paid": CredentialProfile("openrouter", "openrouter__paid")},
     aliases={
         "paid": (PAID,),
-        "paid-then-free": (PAID, OPENROUTER),
         "free": (OPENROUTER,),
         "fast": (GROQ,),
     },
@@ -109,8 +108,8 @@ def save(client, slot, **fields):
     """
     page = client.get("/admin/keys").text
     card = page.split(f'action="/admin/keys/{slot}/billing"')[1].split("</form>")[0]
-    stamp = re.search(r'name="changed_at" value="([^"]*)"', card).group(1)
-    fields = {"csrf": csrf_of(page), "changed_at": stamp} | fields
+    review = re.search(r'name="review" value="([^"]*)"', card).group(1)
+    fields = {"csrf": csrf_of(page), "review": review} | fields
     body = "&".join(f"{k}={v}" for k, v in fields.items())
     return client.post(f"/admin/keys/{slot}/billing", content=body, headers=SAME)
 
@@ -199,6 +198,12 @@ def test_bad_prices_are_refused(price):
         _catalog(price=price)
 
 
+def test_paid_openrouter_models_need_a_price():
+    """Refuse a paid OpenRouter model without a ceiling for what its hosts may charge."""
+    with pytest.raises(CatalogError, match="needs a price"):
+        _catalog(model="openrouter/vendor/x")
+
+
 def test_free_models_take_no_price():
     """Reject a price on a free model, where it would mean nothing."""
     with pytest.raises(CatalogError, match="only applies to paid"):
@@ -222,8 +227,12 @@ def test_a_key_stops_at_its_own_limit(client, provider, ledger):
     assert (r.status_code, r.json()["error"]["code"]) == (402, "key_limit_reached")
     assert provider.calls == []
     # The next model, on another key, still answers.
-    assert chat(client, "paid-then-free", mode="free-first").is_success
-    assert provider.models == [OPENROUTER.model]
+    gateway = client.app.state.gateway
+    other = replace(PAID, model="openai/gpt-paid", credential=None)
+    gateway.catalog = replace(gateway.catalog, aliases=SETTINGS.aliases | {"two": (PAID, other)})
+    r = chat(client, "two")
+    assert r.is_success and provider.models == [other.model]
+    assert r.headers["X-HailIQ-Attempts"] == "1"  # a skip isn't an attempt
     assert save(client, "openrouter__paid", limit="1").is_redirect
     assert chat(client, "paid").is_success
     page = client.get("/admin/keys").text
@@ -287,7 +296,9 @@ def test_limits_are_read(text, value):
     assert clean_limit(text) == value
 
 
-@pytest.mark.parametrize("text", ["-1", "nan", "inf", "1e3", "1_0", "5.005", "10001", "five", "٥"])
+@pytest.mark.parametrize(
+    "text", ["-1", "$", "nan", "inf", "1e3", "1_0", "5.005", "10001", "five", "٥"]
+)
 def test_odd_limits_are_refused(text):
     """Refuse anything that isn't a plain amount, instead of guessing.
 
@@ -307,13 +318,15 @@ def test_limit_survives_a_new_key_and_a_restart(tmp_path):
     path = tmp_path / "provider-keys.json"
     store = KeyStore.open(path)
     store.set("openai", "sk-first-key-123456")
-    stamp = next(k.changed_at for k in store.status() if k.provider == "openai")
-    store.set_billing("openai", changed_at=stamp, free=False, limit_usd=3.0, routes={})
+    identity = store.identities()["openai"]
+    store.set_billing("openai", identity=identity, free=False, limit_usd=3.0, routes={})
     store.set("openai", "sk-second-key-12345")
+    with pytest.raises(KeyStoreError, match="changed meanwhile"):  # about the first key
+        store.set_billing("openai", identity=identity, free=True, limit_usd=None, routes={})
     assert KeyStore.open(path).limit_for("openai") == 3.0
 
 
-@pytest.mark.parametrize("limit", ["5", -1, True, None])
+@pytest.mark.parametrize("limit", ["5", -1, True, None, float("inf"), float("nan")])
 def test_a_damaged_limit_refuses_the_file(tmp_path, limit):
     """Never quietly drop a limit that was meant to hold spending back.
 
@@ -383,15 +396,31 @@ def test_a_paid_slot_cannot_be_marked_free(client, settings):
     assert not settings.keystore.is_free("openrouter__paid")
 
 
-def test_free_is_not_confirmed_for_a_key_that_changed_meanwhile(client, settings):
-    """Refuse a tick made while looking at an older key.
+@pytest.mark.parametrize("change", ["key", "models"])
+def test_free_only_covers_what_was_on_the_page(client, settings, change):
+    """Refuse a tick made while looking at an older key or an older list of models.
 
     Args:
         client: Signed-in gateway client.
         settings: Isolated gateway settings and temporary data paths.
+        change: What changes between opening the page and saving.
     """
-    r = save(client, "openrouter", free="1", changed_at="2020-01-01T00:00:00Z")
+    settings.keystore.set("openrouter", "sk-or-first-key-123456")
+    page = client.get("/admin/keys").text
+    card = page.split('action="/admin/keys/openrouter/billing"')[1].split("</form>")[0]
+    assert OPENROUTER.model in card  # the operator can see what the tick covers
+    review = re.search(r'name="review" value="([^"]*)"', card).group(1)
+    if change == "key":  # within the same second, so its time alone can't tell them apart
+        settings.keystore.set("openrouter", "sk-or-other-key-123456")
+    else:
+        gateway = client.app.state.gateway
+        added = replace(OPENROUTER, model="openrouter/vendor/new:free")
+        gateway.catalog = replace(
+            gateway.catalog, aliases=gateway.catalog.aliases | {"new": (added,)}
+        )
+    r = save(client, "openrouter", free="1", review=review)
     assert r.status_code == 400 and "changed meanwhile" in r.text
+    assert not settings.keystore.is_free("openrouter")
 
 
 @pytest.mark.parametrize("fields", [{"limit": "lots"}, {"csrf": "wrong"}])
@@ -426,20 +455,21 @@ def test_keys_confirmed_before_the_checkbox_count_as_free(settings):
 
 
 @pytest.mark.parametrize(
-    "failure",
+    ("failure", "paused"),
     [
-        err(litellm.AuthenticationError, PAID.model),
-        litellm.APIError(402, "no credit", "openrouter", PAID.model),
+        (err(litellm.AuthenticationError, PAID.model), provider_key("openrouter__paid")),
+        (litellm.APIError(402, "no credit", "openrouter", PAID.model), model_key(PAID.model)),
     ],
 )
-def test_a_paid_key_failure_leaves_the_free_key_alone(client, provider, cooldowns, failure):
-    """Fall back past a rejected or empty paid key, and pause only that key.
+def test_a_paid_key_failure_leaves_the_free_key_alone(client, provider, cooldowns, failure, paused):
+    """Fall back past a rejected or empty paid key, and pause only what failed.
 
     Args:
         client: Signed-in gateway client.
         provider: Stub chat provider with a programmable response.
         cooldowns: Cooldown store driven by the test clock.
         failure: How the provider refuses the paid key.
+        paused: The one cooldown it should start.
     """
     gateway = client.app.state.gateway
     other = replace(PAID, model="openai/gpt-paid", credential=None, price=(1.0, 1.0))
@@ -447,8 +477,7 @@ def test_a_paid_key_failure_leaves_the_free_key_alone(client, provider, cooldown
     provider.fail(PAID.model, failure)
     assert chat(client, "two").is_success  # the next paid model, on another key
     assert provider.models == [PAID.model, other.model]
-    assert cooldowns.blocked(provider_key("openrouter__paid"))
-    assert not cooldowns.blocked(provider_key("openrouter"))
+    assert list(cooldowns.active()) == [paused]
     assert chat(client, "free", mode="free").is_success
     with sqlite3.connect(gateway.ledger.path) as conn:  # nothing was spent on the refusal
         sql = "SELECT amount_microusd FROM paid_reservations WHERE slot = 'openrouter__paid'"

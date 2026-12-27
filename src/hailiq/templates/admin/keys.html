@@ -55,10 +55,16 @@ the main one can stay free.</p>
     {% if row.is_set %}
     <form method="post" action="/admin/keys/{{ row.provider }}/billing">
       <input type="hidden" name="csrf" value="{{ csrf }}">
-      <input type="hidden" name="changed_at" value="{{ row.changed_at or '' }}">
+      <input type="hidden" name="review" value="{{ row.review }}">
       {% if row.can_be_free %}
       <label class="check"><input type="checkbox" name="free" value="1"{% if row.free %} checked{% endif %}>
         Free: I checked that this key can't be charged</label>
+      {% if row.free_models %}
+      <details>
+        <summary>Covers {{ row.free_models | length }} free model{{ "" if row.free_models | length == 1 else "s" }}</summary>
+        <ul class="small">{% for model in row.free_models %}<li>{{ model }}</li>{% endfor %}</ul>
+      </details>
+      {% endif %}
       {% if row.free and row.free_until %}<p class="muted small">Until {{ row.free_until[:10] }}. Save again to renew.</p>{% endif %}
       {% endif %}
       <label for="limit-{{ row.provider }}">Monthly limit in dollars{% if row.can_be_free %}, if not free{% endif %}</label>

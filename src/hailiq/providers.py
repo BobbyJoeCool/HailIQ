@@ -165,7 +165,9 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
         return fail(
             "no_credit",
             True,
-            "provider",
+            # Only this model: OpenRouter also says 402 when one request's output limit costs more
+            # than what's left, and a cheaper model or request may still fit.
+            "model",
             502,
             "provider_no_credit",
             f"The gateway's {who} key is out of credit.",

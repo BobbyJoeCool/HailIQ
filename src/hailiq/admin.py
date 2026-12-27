@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import secrets
 import sqlite3
@@ -650,6 +651,23 @@ def _known_provider(provider: str) -> str:
     return provider
 
 
+def _review_token(session: Session, slot: str, identity: bytes, routes: dict) -> str:
+    """Fingerprint what a billing form shows: the exact key and the free models it covers.
+
+    Args:
+        session: Admin session; its CSRF token keys the hash, so the page gives away nothing
+            about the provider key.
+        slot: Key slot.
+        identity: Digest of the key in the slot.
+        routes: Free models that use the key, by credential profile.
+
+    Returns:
+        A hex token to send with the form and compare on save.
+    """
+    shown = json.dumps([slot, identity.hex(), routes], sort_keys=True).encode()
+    return hmac.new(session.csrf.encode(), shown, hashlib.sha256).hexdigest()
+
+
 async def keys_page(
     request: Request,
     session: Session,
@@ -691,6 +709,8 @@ async def keys_page(
     unconfirmed = {
         gw.catalog.credentials[i.profile].secret_ref for i in issues if i.state != "expiring"
     }
+    identities = state.settings.keystore.identities()
+    routes = {slot: free_routes(slot, gw.catalog) for slot in KEY_SLOTS}
     try:
         spent = await gw.ledger.slot_spend()
     except sqlite3.Error:  # the page must still open: it is where keys get replaced
@@ -708,6 +728,10 @@ async def keys_page(
             "can_be_free": not k.provider.endswith("__paid"),
             "free": k.free and k.provider not in unconfirmed,
             "free_until": k.free_until,
+            "free_models": sorted({m for models in routes[k.provider].values() for m in models}),
+            "review": _review_token(session, k.provider, identities[k.provider], routes[k.provider])
+            if k.provider in identities
+            else "",
             "limit": k.limit_usd,
             "spent": spent.get(k.provider, 0.0),
             "detail": k.detail,
@@ -846,7 +870,7 @@ async def set_billing(
         request: Incoming ASGI request.
         provider: Key slot.
         session: Authenticated admin session.
-        form: Validated dashboard form fields: `free`, `limit` and `changed_at`.
+        form: Validated dashboard form fields: `free`, `limit` and `review`.
 
     Returns:
         A redirect after saving or a page explaining why nothing changed.
@@ -858,15 +882,23 @@ async def set_billing(
     provider = _known_provider(provider)
     state = request.app.state
     free = "free" in form  # an unticked checkbox isn't sent at all
+    identity = state.settings.keystore.identities().get(provider)
+    routes = free_routes(provider, state.gateway.catalog)
     try:
+        if identity is None:
+            raise KeyStoreError("Set a key first.")
+        # A tick only counts for the key and the models that were on the page.
+        expected = _review_token(session, provider, identity, routes)
+        if not hmac.compare_digest(form.get("review", "").encode(), expected.encode()):
+            raise KeyStoreError("The key or its models changed meanwhile. Check and try again.")
         if free and provider.endswith("__paid"):
             raise KeyStoreError("This slot is for a paid key, so it can't be marked Free.")
         state.settings.keystore.set_billing(
             provider,
-            changed_at=form.get("changed_at", ""),
+            identity=identity,
             free=free,
             limit_usd=None if free else clean_limit(form.get("limit", "")),
-            routes=free_routes(provider, state.gateway.catalog),
+            routes=routes,
         )
     except (KeyStoreError, OSError) as exc:
         failed = isinstance(exc, OSError)

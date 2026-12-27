@@ -856,8 +856,8 @@ def test_each_key_has_its_own_row_with_its_limit(api, dash, app, settings, ledge
     store.set("venice", "venice-key-1234567890")
     blocked = {"data": {"accessPermitted": False, "balances": {"USD": 0}}}
     fake.others["api.venice.ai"] = {"/api/v1/api_keys/rate_limits": (200, blocked)}
-    stamp = next(k.changed_at for k in store.status() if k.provider == "openrouter__paid")
-    store.set_billing("openrouter__paid", changed_at=stamp, free=False, limit_usd=5.0, routes={})
+    identity = store.identities()["openrouter__paid"]
+    store.set_billing("openrouter__paid", identity=identity, free=False, limit_usd=5.0, routes={})
     asyncio.run(ledger.reserve_paid("x", 0.25, 10, "openrouter__paid", 5.0))
     rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
     assert rows["openrouter__paid"]["limit_usd"] == 5.0

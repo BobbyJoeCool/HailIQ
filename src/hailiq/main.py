@@ -190,13 +190,13 @@ def create_app(
                                 slot_spend = await gw.ledger.slot_spend()
                         if not paid_room:
                             continue
+                        try:
+                            least = providers.estimate_max_cost(entry, [], {"max_tokens": 1})
+                        except ValueError:
+                            continue
                         slot = key_slot(entry, gw.catalog)
                         limit = store.limit_for(slot) if store else None
-                        if limit is not None and slot_spend.get(slot, 0.0) >= limit:
-                            continue
-                        try:
-                            providers.estimate_max_cost(entry, [], {"max_tokens": 1})
-                        except ValueError:
+                        if limit is not None and slot_spend.get(slot, 0.0) + least > limit:
                             continue
                     usable.add(alias)
                     break

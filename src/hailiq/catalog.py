@@ -424,9 +424,14 @@ def _parse_price(item: dict, tier: str, kind: str, where: str) -> tuple[float, f
         Dollars per million input and output tokens, or None when the entry gives no price.
 
     Raises:
-        CatalogError: The price is malformed, not above zero, or not on a paid chat model.
+        CatalogError: The price is malformed, not above zero, not on a paid chat model, or
+            missing for a paid OpenRouter model.
     """
     if "price" not in item:
+        # OpenRouter's hosts charge different prices. Without a ceiling to send along, a call
+        # could cost more than the spending cap reserved for it.
+        if tier == "paid" and str(item["model"]).startswith("openrouter/"):
+            raise CatalogError(f"{where}: a paid OpenRouter model needs a price")
         return None
     if tier != "paid" or kind != "chat":
         raise CatalogError(f"{where}: price only applies to paid chat models")

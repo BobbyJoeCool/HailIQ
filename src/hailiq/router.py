@@ -33,6 +33,8 @@ _NOT_CALLED = (
     "no_key",
     "billing_unverified",
     "cap_reached",
+    "key_limit_reached",
+    "key_is_free",
     "no_price",
     "deadline",
 )

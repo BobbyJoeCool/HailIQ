@@ -134,9 +134,10 @@ def clean_limit(value: str) -> float | None:
     Raises:
         KeyStoreError: The value isn't an amount from 0 to MAX_KEY_LIMIT_USD.
     """
-    value = value.strip().removeprefix("$").strip()
+    value = value.strip()
     if not value:
         return None
+    value = value.removeprefix("$").strip()
     # Digits only: float() would also take "nan", "1e9" and "1_000".
     if not re.fullmatch(r"[0-9]{1,6}(\.[0-9]{1,2})?", value) or float(value) > MAX_KEY_LIMIT_USD:
         raise KeyStoreError(
@@ -259,7 +260,7 @@ class KeyStore:
         self,
         slot: str,
         *,
-        changed_at: str,
+        identity: bytes | None,
         free: bool,
         limit_usd: float | None,
         routes: dict[str, list[str]],
@@ -272,8 +273,8 @@ class KeyStore:
 
         Args:
             slot: Credential slot to change.
-            changed_at: When the key on the operator's screen was saved, so a confirmation can't
-                land on a key that replaced it meanwhile.
+            identity: Digest (see `identities`) of the key the operator was looking at, so a
+                confirmation can't land on a key that replaced it meanwhile.
             free: Whether the operator confirmed the key can't be charged.
             limit_usd: Monthly limit for a key that can be charged; dropped for a free key.
             routes: Free models that use the key, by credential profile.
@@ -287,7 +288,7 @@ class KeyStore:
             entry = entries.get(slot)
             if entry is None:
                 raise KeyStoreError("Set a key first.")
-            if entry["changed_at"] != changed_at or entry["key"] != self.get(slot):
+            if hashlib.sha256(entry["key"].encode()).digest() != identity:
                 raise KeyStoreError("The key changed meanwhile. Check it and try again.")
             proofs = {name: _proof(entry["key"], models) for name, models in routes.items()}
             entry = {**entry, "free": free, "verified_free": proofs if free else {}}
@@ -618,8 +619,14 @@ def _parse(path: Path) -> dict[str, dict]:
         if "limit_usd" in entry:
             limit = entry["limit_usd"]
             # Refuse the file instead of dropping a limit that was meant to hold spending back.
-            if isinstance(limit, bool) or not isinstance(limit, int | float) or not limit >= 0:
-                raise KeyStoreError(f"{path.name}: '{provider}': limit_usd must be 0 or more.")
+            if (
+                isinstance(limit, bool)
+                or not isinstance(limit, int | float)
+                or not 0 <= limit <= MAX_KEY_LIMIT_USD
+            ):
+                raise KeyStoreError(
+                    f"{path.name}: '{provider}': limit_usd must be from 0 to {MAX_KEY_LIMIT_USD}."
+                )
             entries[provider]["limit_usd"] = float(limit)
     return entries
 
