@@ -24,6 +24,10 @@ FORMATS = {
     "pcm": "audio/pcm",  # bare samples: 24 kHz, 16-bit, mono
 }
 
+# Providers that don't know a WAV's length yet write 0x7FFF0000 or 0xFFFFFFFF. A real length
+# can't be this big (2 GB), because media.py refuses replies far smaller than that.
+_WAV_PLACEHOLDER = 0x7FFF0000
+
 
 @dataclass(frozen=True)
 class Speech:
@@ -382,36 +386,35 @@ def units(entry: ModelEntry, speech: Speech, spoken: Spoken | None = None) -> fl
 
 
 def _with_real_length(content: bytes) -> bytes:
-    """Correct a WAV header that claims more audio than the file holds.
+    """Replace the placeholder length in a WAV header with the real one.
 
     Some providers write the header before they know how long the speech will be, and leave a
-    huge placeholder there. Code that trusts the header then misreads the length.
+    huge number there. Code that trusts the header then misreads the length.
 
     Args:
         content: Audio bytes.
 
     Returns:
-        The same audio with its real lengths, or the bytes unchanged if the header is right or
-        this isn't a WAV file.
+        The same audio with its real lengths. The bytes are unchanged if this isn't a WAV file or
+        its length isn't a placeholder: a file that was cut short must keep saying so.
     """
     if content[:4] != b"RIFF" or content[8:12] != b"WAVE":
         return content
-    fixed = bytearray(content)
-    # Bytes 4-8 hold the size of everything after them. Sizes are little-endian 32-bit numbers.
-    if struct.unpack_from("<I", content, 4)[0] > len(content) - 8:
-        struct.pack_into("<I", fixed, 4, len(content) - 8)
-    # The rest is a list of chunks: a 4-letter name, a size, then that many bytes. Other chunks,
-    # such as the encoder's name, can come before the audio.
+    # After those 12 bytes comes a list of chunks: a 4-letter name, a size (little-endian, 32-bit),
+    # then that many bytes. Others, such as the encoder's name, can come before the audio.
     at = 12
     while at + 8 <= len(content):
         size = struct.unpack_from("<I", content, at + 4)[0]
         if content[at : at + 4] == b"data":
-            left = len(content) - at - 8
-            if size > left:
-                struct.pack_into("<I", fixed, at + 4, left)
-            break
+            if size < _WAV_PLACEHOLDER:
+                return content
+            fixed = bytearray(content)
+            # Both sizes count the bytes that follow them: the whole file's, then the audio's.
+            struct.pack_into("<I", fixed, 4, len(content) - 8)
+            struct.pack_into("<I", fixed, at + 4, len(content) - at - 8)
+            return bytes(fixed)
         at += 8 + size + size % 2  # a chunk with an odd size has one byte of padding
-    return bytes(fixed)
+    return content
 
 
 async def call(entry: ModelEntry, speech: Speech, caller: media.Caller) -> Spoken:

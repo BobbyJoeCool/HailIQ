@@ -482,6 +482,32 @@ def test_wav_header_gets_the_real_length(web, riff, data, extra):
         assert file.getnframes() == 2400 and file.readframes(9999) == SAMPLES
 
 
+def test_wav_that_was_cut_short_still_says_so(web):
+    """Leave a believable length alone, so an app can tell that audio is missing.
+
+    Args:
+        web: Fake internet.
+    """
+    cut = wav_file(SAMPLES)[:-1000]
+    reply = httpx.Response(200, json={"audio_data": base64.b64encode(cut).decode()})
+    _, spoken = spoken_request(web, SPEECHIFY, reply, format="wav")
+    assert spoken.content == cut
+
+
+def test_wav_length_through_the_endpoint(api, web):
+    """Send an app a WAV with its real length when the provider left a placeholder.
+
+    Args:
+        api: API client.
+        web: Fake internet.
+    """
+    web.answers["api.venice.ai"] = sound(wav_file(SAMPLES, 0xFFFFFFFF, 0xFFFFFFFF), "audio/wav")
+    r = say(api, response_format="wav")
+    assert r.status_code == 200 and r.headers["content-type"] == "audio/wav"
+    with wave.open(io.BytesIO(r.content)) as file:
+        assert file.getnframes() == 2400
+
+
 @pytest.mark.parametrize("content", [AUDIO, b"RIFF", b"RIFF\0\0\0\0WAVE", wav_file(b"")[:30]])
 def test_odd_wav_replies_do_not_crash(web, content):
     """Pass on bytes that aren't a whole WAV file without failing.
@@ -492,7 +518,7 @@ def test_odd_wav_replies_do_not_crash(web, content):
     """
     reply = httpx.Response(200, json={"audio_data": base64.b64encode(content).decode()})
     _, spoken = spoken_request(web, SPEECHIFY, reply, format="wav")
-    assert spoken.content[8:] == content[8:]
+    assert spoken.content == content
 
 
 # --- speech: the endpoint -----------------------------------------------------------------
