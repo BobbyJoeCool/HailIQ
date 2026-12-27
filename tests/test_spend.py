@@ -1,6 +1,7 @@
 """The monthly cap holds under concurrency, late fallback and missing usage (review finding 1)."""
 
 import asyncio
+import contextlib
 import dataclasses
 
 import httpx
@@ -158,9 +159,10 @@ def test_concurrent_paid_requests_cannot_overshoot_the_cap(settings, registry, l
             ]
             # Each reservation is ~$0.22: four fit under $1.00 at once, the rest are refused.
             # The time limit only matters when too many get in, which the asserts then report.
-            give_up = asyncio.get_running_loop().time() + 20
-            while sum(t.done() for t in tasks) < 6 and asyncio.get_running_loop().time() < give_up:
-                await asyncio.sleep(0.01)
+            finished = asyncio.as_completed(tasks, timeout=20)
+            with contextlib.suppress(TimeoutError):
+                for _ in range(6):
+                    await next(finished)
             release.set()
             return await asyncio.gather(*tasks)
 
