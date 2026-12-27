@@ -60,6 +60,53 @@ PAUSE = 1.0  # seconds of silence between words that start a new segment (groupe
 MAX_SEGMENT = 30.0  # seconds after which a grouped segment ends at the next sentence end
 
 
+def named_for_format(filename: str, head: bytes) -> str:
+    """Give an upload a name whose extension matches its format.
+
+    Providers and LiteLLM go by the extension, and LiteLLM calls anything it doesn't know WAV.
+    Browser recordings often arrive as "blob" or ".weba", or as WebM named "audio.wav".
+
+    Args:
+        filename: Name the app sent, without folders.
+        head: The file's first 64 bytes, or all of a shorter file.
+
+    Returns:
+        The same name, with the right extension added at the end when it was missing or wrong.
+        Unchanged when the format isn't recognized.
+    """
+    extension = filename.rpartition(".")[2].lower() if "." in filename else ""
+    known = extension in GEMINI_AUDIO_TYPES
+    # Each format's usual extension first, then the others that are also right for it.
+    # WebM and Matroska (.mka, .mkv) start the same; the type is spelled out a little further in.
+    if head.startswith(b"\x1aE\xdf\xa3") and b"webm" in head:
+        fits = ("webm",)
+    # MP4, which Safari records. QuickTime and 3GP files share the layout but name themselves
+    # "qt" or "3g..." right after it, and keep the name they came with.
+    elif head[4:8] == b"ftyp" and not head[8:12].startswith((b"qt", b"3g")):
+        fits = ("m4a", "mp4")
+    elif head.startswith(b"OggS"):
+        fits = ("ogg", "oga", "opus")
+    elif head.startswith(b"fLaC"):
+        fits = ("flac",)
+    elif head[:4] in (b"RIFF", b"RF64") and head[8:12] == b"WAVE":
+        fits = ("wav",)
+    # The formats below only fill in a missing extension, and never overrule one the app gave.
+    # An ID3 tag is nearly always an MP3 but can sit in front of other formats, two bytes are
+    # weak evidence, and Groq doesn't take .aac or .aiff files by name.
+    elif known:
+        return filename
+    elif head.startswith(b"FORM") and head[8:12] in (b"AIFF", b"AIFC"):
+        fits = ("aiff",)
+    elif head.startswith(b"ID3"):
+        fits = ("mp3",)
+    elif len(head) > 1 and head[0] == 0xFF and head[1] >= 0xE0:
+        # Both start with a run of 1 bits. The two "layer" bits are 0 in AAC and never in MP3.
+        fits = ("mp3",) if head[1] & 0x06 else ("aac",)
+    else:
+        return filename
+    return filename if extension in fits else f"{filename}.{fits[0]}"
+
+
 class UnreadableAudio(ValueError):
     """HailIQ couldn't read the file's length from its headers."""
 

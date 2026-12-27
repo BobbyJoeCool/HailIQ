@@ -158,8 +158,68 @@ def test_filename_keeps_only_the_base_name(client, transcriber):
         client: In-process HTTP client for the fixture gateway.
         transcriber: Stub transcription provider with an upload history.
     """
-    post(client, files={"file": ("../../etc/meeting.mp3", AUDIO, "audio/mpeg")})
-    assert transcriber.calls[0]["file"][0] == "meeting.mp3"
+    post(client, files={"file": ("../../etc/meeting.wav", AUDIO, "audio/wav")})
+    assert transcriber.calls[0]["file"][0] == "meeting.wav"
+
+
+# How real files start, as written by ffmpeg.
+WEBM_HEAD = bytes.fromhex("1a45dfa39f4286810142f7810142f2810442f381084282847765626d42878104")
+MATROSKA_HEAD = bytes.fromhex("1a45dfa3a34286810142f7810142f2810442f381084282886d6174726f736b61")
+MP4_HEAD = b"\x00\x00\x00\x1cftypiso5"
+
+
+@pytest.mark.parametrize(
+    ("name", "head", "expected"),
+    [
+        ("blob", WEBM_HEAD, "blob.webm"),
+        ("rec.weba", WEBM_HEAD, "rec.weba.webm"),
+        ("audio.wav", WEBM_HEAD, "audio.wav.webm"),  # the app guessed wrong
+        ("rec.WEBM", WEBM_HEAD, "rec.WEBM"),
+        ("wav", WEBM_HEAD, "wav.webm"),  # a name, not an extension
+        ("blob", MP4_HEAD, "blob.m4a"),
+        ("a.mp4", MP4_HEAD, "a.mp4"),
+        ("a.mov", b"\x00\x00\x00\x14ftypqt  ", "a.mov"),  # shares MP4's layout, but isn't one
+        ("a.3gp", b"\x00\x00\x00\x14ftyp3gp4", "a.3gp"),
+        ("a.mka", MATROSKA_HEAD, "a.mka"),  # starts like WebM, but isn't one
+        ("blob", b"OggS" + bytes(8), "blob.ogg"),
+        ("a.opus", b"OggS" + bytes(8), "a.opus"),
+        ("blob", b"fLaC" + bytes(8), "blob.flac"),
+        ("blob", b"RIFF\x00\x00\x00\x00WAVE", "blob.wav"),
+        ("blob", b"FORM\x00\x00\x00\x00AIFF", "blob.aiff"),
+        ("blob", b"ID3" + bytes(9), "blob.mp3"),
+        ("blob", b"\xff\xfb" + bytes(10), "blob.mp3"),
+        ("blob", b"\xff\xf1" + bytes(10), "blob.aac"),
+        ("a.flac", b"ID3" + bytes(9), "a.flac"),  # weak evidence never overrules the app
+        ("a.mp3", b"\xff\xf1" + bytes(10), "a.mp3"),
+        ("blob", b"RIFF\x00\x00\x00\x00AVI ", "blob"),
+        ("blob", b"who knows", "blob"),
+        ("a.mp3", b"who knows", "a.mp3"),
+        ("blob", b"\xff", "blob"),
+    ],
+)
+def test_name_follows_the_format(name, head, expected):
+    """Name an upload by its first bytes when its extension is missing or wrong.
+
+    Args:
+        name: Filename the app sent.
+        head: Start of the file.
+        expected: Name to send to the provider.
+    """
+    assert transcribe.named_for_format(name, head) == expected
+
+
+def test_browser_recording_is_sent_whole_under_the_right_name(client, transcriber):
+    """Name a browser's "blob" for every provider, and still send it from its first byte.
+
+    Args:
+        client: In-process HTTP client for the fixture gateway.
+        transcriber: Stub transcription provider with an upload history.
+    """
+    sent = WEBM_HEAD + b"the rest"
+    assert post(client, files={"file": ("blob", sent, "audio/webm;codecs=opus")}).is_success
+    name, content = transcriber.calls[0]["file"]
+    assert name == "blob.webm"
+    assert (content if isinstance(content, bytes) else content.read()) == sent
 
 
 def test_clean_fills_duration_from_timestamps_when_missing():

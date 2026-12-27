@@ -532,8 +532,12 @@ async def _audio_form(form: FormData, max_bytes: int) -> tuple[transcribe.Audio,
         )
     if not size:
         raise _bad("The audio file is empty.", "file")
-    # Providers tell the format from the extension; keep only a short base name.
+    # Providers tell the format from the extension; keep only a short base name, and correct the
+    # extension from the file's first bytes.
     filename = os.path.basename(upload.filename or "").strip()[-100:] or "audio"
+    head = await upload.read(64)
+    await upload.seek(0)
+    filename = transcribe.named_for_format(filename, head)
     audio = transcribe.Audio(
         filename,
         upload.file,
