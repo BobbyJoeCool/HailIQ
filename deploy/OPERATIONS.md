@@ -141,6 +141,14 @@ call could cost before sending it, and refuses it if that doesn't fit under the 
 spends with that key, from the version that added limits on; it doesn't change the provider's own
 limit. Going back to an older HailIQ version drops these limits.
 
+Each app on the Apps page can also have a monthly budget, checked the same way. By default an app's
+spend counts toward the overall total and stops at `monthly_paid_cap_usd` as well. Set "Counts toward
+the overall total" to no to keep it separate: the app then ignores that cap, even a cap of 0, and
+stops only at its own budget (which it must have) and at the limit of the key it uses. Changing the
+setting affects new requests; spend already logged stays where it was counted. An app's budget counts
+all its spend this month, from the version that added budgets on. An older HailIQ version ignores
+these settings and counts everything toward the total.
+
 A paid model needs a known price. LiteLLM lists many, but not all, and some at $0, which HailIQ
 refuses. Give those a `price` in `models.yaml`, in dollars per million tokens. Every paid OpenRouter
 model needs one, because it is also the most HailIQ lets a host charge; without it the model is
@@ -151,7 +159,7 @@ skipped as `no_price`.
 | Command | Schedule | What it does |
 | --- | --- | --- |
 | `hailiq-backup` | nightly | Copies `data/hailiq.db` to `data/backups/hailiq-<date>.db` with SQLite's online backup, checks the copy, keeps the newest 14. Alerts if it fails. |
-| `hailiq-alert` | hourly | Calls `/health` and `/usage`. Alerts if HailIQ is down, the log can't be written, no enabled app has an eligible chat route under its defaults, a reply is malformed, the admin key is missing (unless `--no-spend-check`), or committed paid budget is at 80% of the cap. `--always` also sends an all-good summary (Mondays). Exit 0 fine, 1 problem found, 2 the alert couldn't be delivered. |
+| `hailiq-alert` | hourly | Calls `/health` and `/usage`. Alerts if HailIQ is down, the log can't be written, no enabled app has an eligible chat route under its defaults, a reply is malformed, the admin key is missing (unless `--no-spend-check`), or committed paid spend is at 80% of the cap or of an app's own budget. `--always` also sends an all-good summary (Mondays). Exit 0 fine, 1 problem found, 2 the alert couldn't be delivered. |
 | `hailiq-watch-models` | Mondays | Probes eligible configured free routes, compares provider listings with the catalog and last week's listings, and writes `data/reports/models-<date>.md`, plus a `.json` of the results that the dashboard shows on Overview and Models as soon as the run ends. "Run model check now" on the Models page runs the same job inside the HailIQ container, with its output in the container log instead of `~/hailiq-cron.log`. A rate limit, a provider-side error or a timeout is listed as temporarily unavailable and doesn't set "needs attention" unless it happens on three check days in a row; any other failure does. A missing listing plus a model-not-found probe establishes retirement. Other probe failures leave the absence unconfirmed. Newly discovered routes are leads until a credential and exact endpoint are verified. |
 
 ## When an alert arrives

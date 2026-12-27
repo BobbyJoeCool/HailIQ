@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS requests (
   error             TEXT,
   cost_usd          REAL DEFAULT 0,
   unreserved_microusd INTEGER NOT NULL DEFAULT 0,
-  billing_id        TEXT
+  billing_id        TEXT,
+  separate INTEGER NOT NULL DEFAULT 0  -- 1: outside the overall total and cap
 );
 CREATE TABLE IF NOT EXISTS attempts (
   request_id  INTEGER REFERENCES requests(id),
@@ -55,7 +56,9 @@ CREATE TABLE IF NOT EXISTS paid_reservations (
   period TEXT NOT NULL,
   amount_microusd INTEGER NOT NULL,
   settled INTEGER NOT NULL DEFAULT 0,
-  slot TEXT  -- provider key slot the call used, for that key's own limit
+  slot TEXT,  -- provider key slot the call used, for that key's own limit
+  app TEXT,  -- app that made the call, for that app's own budget
+  separate INTEGER NOT NULL DEFAULT 0  -- 1: outside the overall total and cap
 );
 CREATE INDEX IF NOT EXISTS idx_paid_period ON paid_reservations(period);
 CREATE TABLE IF NOT EXISTS paid_restore_blocks (period TEXT PRIMARY KEY);
@@ -162,6 +165,34 @@ def _slot_used(conn: sqlite3.Connection, period: str) -> dict[str, int]:
     )
 
 
+def _app_used(conn: sqlite3.Connection, period: str) -> dict[str, int]:
+    """Total the committed and pending spend of each app, whether or not it counts overall.
+
+    Args:
+        conn: Open ledger connection.
+        period: UTC start of the month.
+
+    Returns:
+        Microdollars by app name.
+
+    Raises:
+        sqlite3.Error: The reservations or request log cannot be read.
+    """
+    # Paid calls are in paid_reservations; unreserved_microusd holds only what wasn't reserved
+    # (such as a charge on a free model), so nothing is counted twice.
+    return dict(
+        conn.execute(
+            "SELECT app, SUM(amount) FROM ("
+            "SELECT app, amount_microusd AS amount FROM paid_reservations"
+            " WHERE period = ? AND app IS NOT NULL"
+            " UNION ALL SELECT app, unreserved_microusd FROM requests"
+            " WHERE ts >= ? AND substr(ts, 1, 7) = substr(?, 1, 7)"
+            ") GROUP BY app",
+            (period, period, period),
+        ).fetchall()
+    )
+
+
 @dataclass
 class Attempt:
     """Provider outcome, timing, charge and optional persistent reservation identity.
@@ -204,6 +235,7 @@ class RequestRecord:
         attempts: Ordered attempt metadata for the request.
         ts: UTC timestamp stored with the request.
         billing_id: Stable identity used to make settlement idempotent.
+        separate: Whether the cost stays outside the overall total and cap.
     """
 
     app: str
@@ -222,6 +254,7 @@ class RequestRecord:
     attempts: list[Attempt] = field(default_factory=list)
     ts: str = field(default_factory=now_iso)
     billing_id: str | None = None
+    separate: bool = False
 
 
 class Ledger:
@@ -263,6 +296,16 @@ class Ledger:
             have = {row[1] for row in conn.execute("PRAGMA table_info(paid_reservations)")}
             if "slot" not in have:
                 conn.execute("ALTER TABLE paid_reservations ADD COLUMN slot TEXT")
+            # Logs from before app budgets: older reservations don't say which app made them,
+            # and everything logged then counts toward the total.
+            if "app" not in have:
+                conn.execute("ALTER TABLE paid_reservations ADD COLUMN app TEXT")
+            for table in ("paid_reservations", "requests"):
+                have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                if "separate" not in have:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN separate INTEGER NOT NULL DEFAULT 0"
+                    )
 
     def _connect(self) -> sqlite3.Connection:
         """Open a database connection with a bounded lock wait.
@@ -299,8 +342,8 @@ class Ledger:
             cur = conn.execute(
                 "INSERT INTO requests (ts, app, endpoint, alias, mode, privacy, model_used,"
                 " attempts, prompt_tokens, completion_tokens, audio_seconds, latency_ms, status,"
-                " error, cost_usd, unreserved_microusd, billing_id)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " error, cost_usd, unreserved_microusd, billing_id, separate)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     rec.ts,
                     rec.app,
@@ -319,6 +362,7 @@ class Ledger:
                     rec.cost_usd,
                     unreserved,
                     rec.billing_id,
+                    int(rec.separate),
                 ),
             )
             conn.executemany(
@@ -352,7 +396,7 @@ class Ledger:
         await asyncio.to_thread(self._record, rec)
 
     def _budget_used(self, conn: sqlite3.Connection, period: str) -> int | None:
-        """Count committed and pending microdollars in a UTC billing period.
+        """Count committed and pending microdollars toward the overall cap in a UTC month.
 
         Args:
             conn: SQLite connection with an active transaction.
@@ -367,18 +411,27 @@ class Ledger:
         if conn.execute("SELECT 1 FROM paid_restore_blocks WHERE period = ?", (period,)).fetchone():
             return None
         attempts = conn.execute(
-            "SELECT COALESCE(SUM(amount_microusd), 0) FROM paid_reservations WHERE period = ?",
+            "SELECT COALESCE(SUM(amount_microusd), 0) FROM paid_reservations"
+            " WHERE period = ? AND separate = 0",
             (period,),
         ).fetchone()[0]
         unreserved = conn.execute(
             "SELECT COALESCE(SUM(unreserved_microusd), 0) FROM requests"
-            " WHERE ts >= ? AND substr(ts, 1, 7) = substr(?, 1, 7)",
+            " WHERE ts >= ? AND substr(ts, 1, 7) = substr(?, 1, 7) AND separate = 0",
             (period, period),
         ).fetchone()[0]
         return attempts + unreserved
 
     def _reserve_paid(
-        self, attempt_id: str, amount: int, cap: int, slot: str | None, slot_cap: int | None
+        self,
+        attempt_id: str,
+        amount: int,
+        cap: int,
+        slot: str | None,
+        slot_cap: int | None,
+        app: str | None,
+        app_cap: int | None,
+        separate: bool,
     ) -> bool:
         """Admit a single attempt under the same database write lock as settlement.
 
@@ -388,6 +441,9 @@ class Ledger:
             cap: Maximum microdollars for the current UTC month.
             slot: Provider key slot the call will use.
             slot_cap: That key's own maximum microdollars for the month, if it has one.
+            app: App making the call.
+            app_cap: That app's own maximum microdollars for the month, if it has one.
+            separate: Keep the call outside the overall total and cap.
 
         Returns:
             Whether the caller can dispatch this attempt.
@@ -399,8 +455,14 @@ class Ledger:
             conn.execute("BEGIN IMMEDIATE")
             period = month_start_iso()
             used = self._budget_used(conn, period)
-            if used is None or used >= cap or used + amount > cap:
+            if used is None:  # paused after a restore: applies to every app
                 return False
+            if not separate and (used >= cap or used + amount > cap):
+                return False
+            if app_cap is not None:
+                spent = _app_used(conn, period).get(app, 0)
+                if spent >= app_cap or spent + amount > app_cap:
+                    return False
             if slot_cap is not None:
                 spent = _slot_used(conn, period).get(slot, 0)
                 if spent >= slot_cap or spent + amount > slot_cap:
@@ -408,8 +470,9 @@ class Ledger:
             return (
                 conn.execute(
                     "INSERT OR IGNORE INTO paid_reservations"
-                    " (attempt_id, period, amount_microusd, slot) VALUES (?, ?, ?, ?)",
-                    (attempt_id, period, amount, slot),
+                    " (attempt_id, period, amount_microusd, slot, app, separate)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (attempt_id, period, amount, slot, app, int(separate)),
                 ).rowcount
                 == 1
             )
@@ -421,6 +484,10 @@ class Ledger:
         cap: float,
         slot: str | None = None,
         slot_cap: float | None = None,
+        *,
+        app: str | None = None,
+        app_cap: float | None = None,
+        separate: bool = False,
     ) -> bool:
         """Durably reserve the attempt before issuing a provider request.
 
@@ -430,6 +497,9 @@ class Ledger:
             cap: Monthly cap in dollars.
             slot: Provider key slot the call will use.
             slot_cap: That key's own monthly limit in dollars, if it has one.
+            app: App making the call.
+            app_cap: That app's own monthly budget in dollars, if it has one.
+            separate: Keep the call outside the overall total and cap. Needs `app_cap`.
 
         Returns:
             Whether a reservation was written.
@@ -437,8 +507,11 @@ class Ledger:
         Raises:
             sqlite3.Error: SQLite admission did not complete.
         """
+        if separate and (app is None or app_cap is None):
+            return False  # nothing would limit this spend
         amount_micro, cap_micro = microusd(amount), microusd(cap, cap=True)
-        if not 0 <= amount_micro <= min(cap_micro, 2**63 - 1):
+        # SQLite integers stop at 2**63 - 1.
+        if not 0 <= amount_micro <= 2**63 - 1 or (not separate and amount_micro > cap_micro):
             return False
         return await asyncio.to_thread(
             self._reserve_paid,
@@ -447,7 +520,36 @@ class Ledger:
             min(cap_micro, 2**63 - 1),
             slot,
             None if slot_cap is None else microusd(slot_cap, cap=True),
+            app,
+            None if app_cap is None else microusd(app_cap, cap=True),
+            separate,
         )
+
+    def _app_spend(self) -> dict[str, float]:
+        """Read this month's spend per app, calls in progress included.
+
+        Returns:
+            Dollars by app name.
+
+        Raises:
+            sqlite3.Error: The budget cannot be read.
+        """
+        with closing(self._connect()) as conn:
+            used = _app_used(conn, month_start_iso())
+        return {app: amount / MICRODOLLARS for app, amount in used.items()}
+
+    async def app_spend(self) -> dict[str, float]:
+        """Read this month's spend per app, calls in progress included.
+
+        Paid calls from before HailIQ recorded the app aren't included.
+
+        Returns:
+            Dollars by app name, for apps with any request this UTC month.
+
+        Raises:
+            sqlite3.Error: The budget cannot be read.
+        """
+        return await asyncio.to_thread(self._app_spend)
 
     def _slot_spend(self) -> dict[str, float]:
         """Read this month's spend per key slot, calls in progress included.
@@ -502,11 +604,14 @@ class Ledger:
         """
         await asyncio.to_thread(self._refuse_paid, attempt_id)
 
-    def _paid_room(self, cap: int) -> bool:
+    def _paid_room(self, cap: int, app: str | None, app_cap: int | None, separate: bool) -> bool:
         """Read current budget without acquiring the SQLite write lock.
 
         Args:
             cap: Monthly cap in microdollars.
+            app: App that would make the call.
+            app_cap: That app's own budget in microdollars, if it has one.
+            separate: Whether the app stays outside the overall cap.
 
         Returns:
             Whether the ledger has positive paid room.
@@ -516,20 +621,41 @@ class Ledger:
         """
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN")
-            used = self._budget_used(conn, month_start_iso())
-            return used is not None and used < cap
+            period = month_start_iso()
+            used = self._budget_used(conn, period)
+            if used is None or (not separate and used >= cap):
+                return False
+            if app_cap is None:
+                return not separate  # a separate app without a budget may not spend
+            return _app_used(conn, period).get(app, 0) < app_cap
 
-    async def paid_room(self, cap: float) -> bool:
+    async def paid_room(
+        self,
+        cap: float,
+        *,
+        app: str | None = None,
+        app_cap: float | None = None,
+        separate: bool = False,
+    ) -> bool:
         """Check for paid budget as a readiness hint without reserving it.
 
         Args:
             cap: Monthly cap in dollars.
+            app: App that would make the call.
+            app_cap: That app's own monthly budget in dollars, if it has one.
+            separate: Whether the app stays outside the overall cap.
 
         Returns:
             Whether there is positive budget and the ledger is readable.
         """
         try:
-            return await asyncio.to_thread(self._paid_room, microusd(cap, cap=True))
+            return await asyncio.to_thread(
+                self._paid_room,
+                microusd(cap, cap=True),
+                app,
+                None if app_cap is None else microusd(app_cap, cap=True),
+                separate,
+            )
         except sqlite3.Error:
             return False
 
@@ -637,7 +763,7 @@ class Ledger:
         return await asyncio.to_thread(self._recent_audit, limit)
 
     def _month_spend(self, since: str) -> float:
-        """Sum recorded request charges starting at a UTC timestamp.
+        """Sum recorded request charges in the overall total, starting at a UTC timestamp.
 
         Args:
             since: UTC lower bound for the request timestamps.
@@ -650,12 +776,13 @@ class Ledger:
         """
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT COALESCE(SUM(cost_usd), 0) FROM requests WHERE ts >= ?", (since,)
+                "SELECT COALESCE(SUM(cost_usd), 0) FROM requests WHERE ts >= ? AND separate = 0",
+                (since,),
             ).fetchone()
         return float(row[0])
 
     async def month_spend(self, now: datetime | None = None) -> float:
-        """Read the total recorded request spend since the start of the UTC month.
+        """Read the overall recorded spend since the start of the UTC month, separate apps left out.
 
         Args:
             now: Optional override for the current UTC time.
@@ -785,6 +912,14 @@ class Ledger:
             )
             totals = rows(f"SELECT {sums} FROM requests WHERE {window}", since, until)[0]  # noqa: S608
             totals = {k: v or 0 for k, v in totals.items()}
+            # The overall cost leaves out apps kept separate; they get their own number.
+            overall, separate_cost = conn.execute(
+                "SELECT ROUND(COALESCE(SUM(CASE WHEN separate = 0 THEN cost_usd END), 0), 6),"  # noqa: S608
+                " ROUND(COALESCE(SUM(CASE WHEN separate = 1 THEN cost_usd END), 0), 6)"
+                f" FROM requests WHERE {window}",
+                (since, until),
+            ).fetchone()
+            totals["cost_usd"], totals["separate_cost_usd"] = overall, separate_cost
             by_app = rows(
                 f"SELECT app, {sums} FROM requests WHERE {window}"  # noqa: S608
                 " GROUP BY app ORDER BY requests DESC, app",
@@ -816,14 +951,16 @@ class Ledger:
                 until,
             )
             month_spend = conn.execute(
-                "SELECT COALESCE(SUM(cost_usd), 0) FROM requests WHERE ts >= ? AND ts <= ?",
+                "SELECT COALESCE(SUM(cost_usd), 0) FROM requests"
+                " WHERE ts >= ? AND ts <= ? AND separate = 0",
                 (month_since, until),
             ).fetchone()[0]
             reserved = conn.execute(
                 "SELECT COALESCE(SUM(amount_microusd), 0) FROM paid_reservations"
-                " WHERE period = ? AND settled = 0",
+                " WHERE period = ? AND settled = 0 AND separate = 0",
                 (month_since,),
             ).fetchone()[0]
+            app_used = _app_used(conn, month_since)
             budget_used = self._budget_used(conn, month_since)
             conn.execute("COMMIT")
         exhausted: dict[str, int] = {}
@@ -842,6 +979,7 @@ class Ledger:
             ],
             "month_spend": float(month_spend),
             "month_reserved": reserved / MICRODOLLARS,
+            "month_by_app": {app: amount / MICRODOLLARS for app, amount in app_used.items()},
             "month_budget_used": None if budget_used is None else budget_used / MICRODOLLARS,
         }
 

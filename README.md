@@ -99,7 +99,7 @@ of the host's intake slots before parsing (`HAILIQ_MAX_AUDIO_INFLIGHT`, 4 by def
 | Page | What it does |
 | --- | --- |
 | Provider keys | Shows each provider HailIQ knows as set (last 4 characters, when it changed) or not set, and which aliases use it. HailIQ checks new keys with an unmetered provider endpoint where available. NVIDIA keys can be saved without an inference test. Replacing a key requires a fresh billing verification for its free routes. OpenRouter and Gemini have a second slot for a paid key. Each key can be marked Free (you checked it can't be charged, which turns its free models on for 30 days and blocks paid calls with it) or given a monthly spend limit. Azure Speech, Cloudflare, Deepgram, DeepInfra, Speechify and Venice keys can be stored, but HailIQ can't send requests to those providers yet. |
-| Apps | Add an app (its key is shown once), make a new key for one (the old key stops working at once), turn it on or off, and change its default mode, default and minimum privacy, and paid use. Changes apply without a restart. |
+| Apps | Add an app (its key is shown once), make a new key for one (the old key stops working at once), turn it on or off, and change its default mode, default and minimum privacy, and paid use. Each app can have its own monthly budget, and you choose whether its spending counts toward the overall total and cap; an app that doesn't count needs a budget. Changes apply without a restart. |
 | Usage | The `/usage` report for this month, the last 7 days, 24 hours or today: spend against the cap, success rate, the share answered by free models, and requests, tokens, cost and latency per app and model, free tiers running out, and errors. |
 | Balances | What's left at each provider with a key: ElevenLabs' monthly plan credits (with the reset date and about how many minutes of transcription that is) and OpenRouter's prepaid credit (a key marked Free shows its free requests left today instead). Groq, Gemini, Cerebras, NVIDIA and OpenAI have no balance a normal key can read, so they show "not reported". Venice reports its credit too, and so do Deepgram, Speechify and DeepInfra with a key that may read billing. Every row also shows HailIQ's own logged spend there this month and the key's monthly limit. Readings are kept for 5 minutes; "Check again now" asks the providers again. |
 | Models | The newest weekly model report in full: which free models are down and why, which were only busy or slow when checked, which are gone at their provider, new models, and any suggested `models.yaml` change. "Run model check now" runs the weekly check on the spot. |
@@ -117,7 +117,7 @@ HailIQ speaks the OpenAI request format, so an app using an OpenAI SDK only chan
 | `POST /v1/audio/transcriptions` | Audio in (multipart, up to 25 MB), text plus segment and word timestamps out; speaker labels from ElevenLabs or Gemini with `diarize=true` |
 | `GET /v1/models` | The aliases and the models behind each one |
 | `GET /health` | Up/down check: version, whether the log can be written, how many models are cooling down (no key, no details) |
-| `GET /usage` | Requests, errors, tokens and spend per app and model, busy or out-of-quota models, and spend against the cap (admin key; `?since=2026-12-01`) |
+| `GET /usage` | Requests, errors, tokens and spend per app and model, busy or out-of-quota models, spend against the cap, and each app's own budget (admin key; `?since=2026-12-01`) |
 | `GET /balances` | What's left at each provider with a key, where the provider reports it, and HailIQ's logged spend there this month (admin key; the Balances page as JSON) |
 
 The HailIQ-specific fields `mode` and `privacy` go in the request body or in the `X-HailIQ-Mode` and `X-HailIQ-Privacy` headers. The response's `model` field names the `models.yaml` entry that answered, and the `X-HailIQ-Provider`, `X-HailIQ-Attempts` and `X-HailIQ-Request-Id` headers say where it went, how many tries it took, and which log line to look for.
@@ -208,7 +208,7 @@ Backups, alerts, the weekly model report and restoring are in [deploy/OPERATIONS
 - Each app gets its own key; HailIQ stores only its SHA-256 hash.
 - The service is reachable only over Tailscale and, for app containers on the same host, its own private Docker network. It has no public port, and no tunnel or proxy is attached to that network.
 - `/usage` and the dashboard need the admin key from `.env`; an app key gets 403 at `/usage` and can't sign in. The dashboard's audit log records who changed what, never a key. Alerts and reports carry metadata only, and key-shaped strings in provider errors are redacted before they are logged.
-- Paid use needs per-app permission and stays under a monthly cap and each key's own limit, and each provider's own dashboard has a spending limit as a second safety net.
+- Paid use needs per-app permission and stays under a monthly cap and each key's own limit (an app you keep out of the overall total stays under its own required budget instead of the cap), and each provider's own dashboard has a spending limit as a second safety net.
 
 ## License
 

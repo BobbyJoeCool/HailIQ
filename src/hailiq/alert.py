@@ -100,6 +100,11 @@ def check(
         totals = usage["totals"]
         requests, errors = totals["requests"], totals["errors"]
         busiest = list(usage.get("exhausted") or [])[:3]
+        # .get: a HailIQ from before app budgets doesn't send these.
+        budgets = [
+            (b["app"], b["used_usd"], b["budget_usd"], b["percent_of_budget"])
+            for b in usage.get("app_budgets") or []
+        ]
     except (KeyError, TypeError):
         problems.append("/usage answered without the expected fields.")
         return problems, summary
@@ -114,6 +119,15 @@ def check(
         problems.append(line + f", at or above the {threshold:.0f}% alert line.")
     else:
         summary.append(line + ".")
+    for app, used, budget, used_percent in budgets:
+        line = f"App {app}: ${used:.2f} of its ${budget:.2f} monthly budget"
+        if used_percent is None:  # a budget of 0: the app may not spend, so nothing to warn about
+            continue
+        line += f" ({used_percent:.0f}%)"
+        if used_percent >= threshold:
+            problems.append(line + f", at or above the {threshold:.0f}% alert line.")
+        else:
+            summary.append(line + ".")
     summary.append(f"This month: {requests} requests, {errors} errors.")
     if busiest:
         summary.append(

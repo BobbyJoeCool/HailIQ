@@ -3,16 +3,19 @@
 import hashlib
 import hmac
 import logging
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from .catalog import load_yaml
+from .config import MAX_KEY_LIMIT_USD
 
 log = logging.getLogger(__name__)
 
 MODES = ("free", "free-first", "paid")
 PRIVACY_LEVELS = ("open", "no-train")
+MAX_BUDGET_USD = MAX_KEY_LIMIT_USD  # the dashboard reads both amounts the same way
 
 
 def hash_key(key: str) -> str:
@@ -48,6 +51,8 @@ class App:
         default_privacy: Privacy policy used when the app supplies no override.
         paid_allowed: Whether the app can use paid model routes.
         min_privacy: Optional minimum privacy level required on every request.
+        monthly_budget_usd: Optional limit on this app's own paid spend per UTC month.
+        counts_toward_total: Whether its spend counts toward the overall total and cap.
     """
 
     name: str
@@ -59,6 +64,39 @@ class App:
     # When set to no-train, a request from this app can't ask for open: the key itself is
     # safe to hand to something that sends sensitive data.
     min_privacy: str | None = None
+    monthly_budget_usd: float | None = None
+    # False: the app's own budget is its only spending limit, so it must have one.
+    counts_toward_total: bool = True
+
+
+def _budget(name: str, entry: dict) -> float | None:
+    """Read an app's optional monthly budget.
+
+    Args:
+        name: App name used in the error
+        entry: App mapping from YAML.
+
+    Returns:
+        The budget in dollars, or None when the app has none.
+
+    Raises:
+        RegistryError: The value isn't a dollar amount of 0 or more.
+    """
+    value = entry.get("monthly_budget_usd")
+    if value is None:
+        return None
+    # YAML's true is also an int in Python, and .nan and .inf are valid YAML floats.
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not 0 <= value <= MAX_BUDGET_USD
+        or not math.isfinite(value)
+    ):
+        raise RegistryError(
+            f"apps.yaml: app {name!r} monthly_budget_usd must be a dollar amount "
+            f"from 0 to {MAX_BUDGET_USD:,}, not {value!r}"
+        )
+    return float(value)
 
 
 def _bool(name: str, entry: dict, key: str, default: bool) -> bool:
@@ -130,6 +168,13 @@ def parse_registry(data, *, where: str = "apps.yaml") -> list[App]:
             raise RegistryError(
                 f"{where}: app {name!r} default_privacy open is below its min_privacy no-train"
             )
+        budget = _budget(name, entry)
+        counts = _bool(name, entry, "counts_toward_total", True)
+        if not counts and budget is None:
+            raise RegistryError(
+                f"{where}: app {name!r} needs a monthly budget, because its spend doesn't count "
+                "toward the overall total and nothing else would limit it"
+            )
         apps.append(
             App(
                 name=str(name),
@@ -139,6 +184,8 @@ def parse_registry(data, *, where: str = "apps.yaml") -> list[App]:
                 default_privacy=privacy,
                 paid_allowed=_bool(name, entry, "paid_allowed", False),
                 min_privacy=minimum,
+                monthly_budget_usd=budget,
+                counts_toward_total=counts,
             )
         )
     return apps

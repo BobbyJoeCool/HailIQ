@@ -7,6 +7,9 @@
 # min_privacy:     optional. no-train means a request from this app may never ask for open:
 #                  use it for a key that will carry sensitive data. Without it, privacy and
 #                  mode are only defaults, and a request may choose either level.
+# monthly_budget_usd: optional. The most this app may spend on paid models in a UTC month.
+# counts_toward_total: true by default. false keeps the app's spend out of the overall total and
+#                  monthly_paid_cap_usd, so it needs a monthly_budget_usd of its own.
 apps:
   localdeviq:
     key_sha256: "replace-with-hash-from-hailiq-new-key"

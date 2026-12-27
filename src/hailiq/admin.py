@@ -1013,6 +1013,7 @@ def _app_settings(form: dict[str, str]) -> dict[str, Any]:
     choices = {
         "enabled": {"on": True, "off": False},
         "paid_allowed": {"yes": True, "no": False},
+        "counts_toward_total": {"yes": True, "no": False},
         "default_mode": {m: m for m in MODES},
         "default_privacy": {p: p for p in PRIVACY_LEVELS},
         "min_privacy": {"none": None, "no-train": "no-train"},
@@ -1023,6 +1024,13 @@ def _app_settings(form: dict[str, str]) -> dict[str, Any]:
         if value not in allowed:
             raise FormError(400, f"Choose a value for {name.replace('_', ' ')}.")
         out[name] = allowed[value]
+    # Blank means no budget, but a missing field is refused: it could silently remove one.
+    if "monthly_budget" not in form:
+        raise FormError(400, "The monthly budget field is missing.")
+    try:
+        out["monthly_budget_usd"] = clean_limit(form["monthly_budget"])
+    except KeyStoreError as exc:
+        raise FormError(400, f"Monthly budget: {exc}") from None
     return out
 
 
@@ -1064,7 +1072,19 @@ async def apps_page(
     """
     registry: AppRegistry = request.app.state.registry
     seen = await request.app.state.gateway.ledger.last_seen()
-    rows = [{"app": a, "last_seen": seen.get(a.name)} for a in registry.apps()]
+    try:
+        spent = await request.app.state.gateway.ledger.app_spend()
+    except sqlite3.Error:  # the page must still open: it is where apps get turned off
+        log.error("Spend log unreadable: spend per app is missing from the apps page")
+        spent = None
+    rows = [
+        {
+            "app": a,
+            "last_seen": seen.get(a.name),
+            "spent": None if spent is None else spent.get(a.name, 0.0),
+        }
+        for a in registry.apps()
+    ]
     return render(
         request,
         "admin/apps.html",
@@ -1307,7 +1327,9 @@ async def usage(
         range = "month"
     gw = request.app.state.gateway
     now = datetime.now(UTC)
-    report = await usage_report(gw, _range_start(range, now), now)
+    report = await usage_report(
+        gw, _range_start(range, now), now, apps=request.app.state.registry.apps()
+    )
     tiers = {e.model: e.tier for e in gw.catalog.models()}
     served = sum(r["requests"] for r in report["by_model"])
     free = sum(r["requests"] for r in report["by_model"] if tiers.get(r["model"]) == "free")

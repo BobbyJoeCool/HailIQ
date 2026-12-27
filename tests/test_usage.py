@@ -119,6 +119,7 @@ def test_admin_key_reads_usage(usage_client, ledger):
         "completion_tokens": 15,
         "audio_seconds": 0,
         "cost_usd": 0.25,
+        "separate_cost_usd": 0,
     }
     assert [a["app"] for a in body["by_app"]] == ["localdeviq", "scribeiq"]
     assert body["by_app"][0]["errors"] == 1
