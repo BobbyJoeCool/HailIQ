@@ -1156,6 +1156,7 @@ def test_free_openrouter_row_has_no_dollar_balance(api, dash, settings, fake, ho
     assert (rows["openrouter"]["unit"], rows["openrouter"]["remaining"]) == ("requests", 38)
     page = dash.get("/admin/balances").text
     assert "38 requests" in page and "12 requests of 50 requests" in page
+    assert "shared by every key" in page and "shared by every key" in rows["openrouter"]["note"]
     if how == "paid key set":
         assert (rows["openrouter__paid"]["unit"], rows["openrouter__paid"]["remaining"]) == (
             "USD",

@@ -193,7 +193,9 @@ async def read_openrouter_free(client: httpx.AsyncClient, key: str, now: float) 
     except (KeyError, TypeError):
         raise creditlib.CheckFailed("credit_check_failed", 200) from None
     midnight = (now // 86_400 + 1) * 86_400  # the count starts over at 00:00 UTC
-    return Reading("requests", max(0.0, left), limit, used, _iso(midnight))
+    # A read under way at midnight can be a day off; the cache drops it on the next page load.
+    note = "Free-model requests today (UTC), shared by every key on the OpenRouter account."
+    return Reading("requests", max(0.0, left), limit, used, _iso(midnight), note)
 
 
 async def read_elevenlabs(client: httpx.AsyncClient, key: str, now: float) -> Reading:

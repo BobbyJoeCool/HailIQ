@@ -25,7 +25,6 @@ instead of the account's dollars. Set a key's monthly limit on the Provider keys
       {% if row.status == "ok" %}
       <td class="num"><strong>{{ amount(row.unit, row.remaining) }}</strong>
         {% if row.audio_minutes_left is defined %}<br><span class="muted small">about {{ "{:,}".format(row.audio_minutes_left) }} min of transcription after the reserve</span>{% endif %}
-        {% if row.unit == "requests" %}<br><span class="muted small">free requests, today (UTC)</span>{% endif %}
         {% if row.note %}<br><span class="muted small">{{ row.note }}</span>{% endif %}</td>
       <td class="num">{% if row.total is not none %}{{ amount(row.unit, row.used) }} of {{ amount(row.unit, row.total) }}{% else %}–{% endif %}</td>
       <td>{{ row.resets or "–" }}</td>
