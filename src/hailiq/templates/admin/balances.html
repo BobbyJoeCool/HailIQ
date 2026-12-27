@@ -4,8 +4,8 @@
 {% block main %}
 <h1>Balances</h1>
 <p class="muted">What's left at each provider HailIQ has a key for. ElevenLabs,
-OpenRouter, Venice and Deepgram report a balance; for the others only HailIQ's own logged spend is
-shown. Set a key's monthly limit on the Provider keys page. Readings are kept for 5 minutes.</p>
+OpenRouter, Venice, Deepgram, Speechify and DeepInfra report a balance; for the others only
+HailIQ's own logged spend is shown. Set a key's monthly limit on the Provider keys page. Readings are kept for 5 minutes.</p>
 <form method="post" action="/admin/balances/refresh" class="filters">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <button type="submit">Check again now</button>

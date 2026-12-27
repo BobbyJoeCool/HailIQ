@@ -866,3 +866,178 @@ def test_each_key_has_its_own_row_with_its_limit(api, dash, app, settings, ledge
     page = dash.get("/admin/balances").text
     assert "$5.00" in page and "$0.2500 used" in page
     assert "used right now" in page  # Venice's own word on the key
+
+
+SPEECHIFY = ("api.speechify.ai", "speechify", "/v1/workspaces/current/balance")
+DEEPINFRA = ("api.deepinfra.com", "deepinfra", "/payment/checklist")
+
+
+@pytest.mark.parametrize(
+    ("provider", "reply", "remaining", "note"),
+    [
+        (SPEECHIFY, {"available_usd": 88.62, "held_usd": 0}, 88.62, None),
+        (SPEECHIFY, {"available_usd": 0, "held_usd": 5}, 0.0, "$5.00 held"),
+        # Prepaid funds are negative, and usage since the last invoice comes off them.
+        (DEEPINFRA, {"stripe_balance": -28.65, "recent": 26.29}, 2.36, None),
+        (DEEPINFRA, {"stripe_balance": -10, "recent": 0, "suspended": False}, 10.0, None),
+        (DEEPINFRA, {"stripe_balance": -1, "recent": 1}, 0.0, None),
+        (DEEPINFRA, {"stripe_balance": 3, "recent": 1.5}, 0.0, "$4.50 owed"),
+        (DEEPINFRA, {"stripe_balance": -2, "recent": 0, "suspended": True}, 2.0, "suspended"),
+    ],
+)
+def test_speechify_and_deepinfra_credit(fake, clock, provider, reply, remaining, note):
+    """Read the dollars left, and note money that is held or owed.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        provider: Provider host, key slot and balance path.
+        reply: Scripted JSON reply.
+        remaining: Expected dollars left.
+        note: Text expected in the note, or None for no note.
+    """
+    host, slot, path = provider
+    fake.others[host] = {path: (200, reply)}
+    balance = read(BalanceBook(clock), slot, fake, key="k-abc")
+    assert (balance.status, balance.unit) == ("ok", "USD")
+    assert balance.remaining == pytest.approx(remaining)
+    assert balance.note is None if note is None else note in balance.note
+    assert [c.headers["authorization"] for c in fake.calls] == ["Bearer k-abc"]
+
+
+@pytest.mark.parametrize("provider", [SPEECHIFY, DEEPINFRA])
+@pytest.mark.parametrize(
+    ("http_status", "reply", "status"),
+    [
+        (401, {"error": ERROR_TEXT}, "auth_failed"),
+        (403, {"error": ERROR_TEXT}, "check_failed"),
+        (200, {}, "check_failed"),
+        (200, [], "check_failed"),
+        (200, {"available_usd": "9", "held_usd": 0}, "check_failed"),
+        (200, {"stripe_balance": -9}, "check_failed"),  # usage missing: the total would be a guess
+        (200, {"stripe_balance": -9, "recent": None}, "check_failed"),
+        (200, {"available_usd": 10**400, "held_usd": 0}, "check_failed"),
+        (200, {"stripe_balance": 10**400, "recent": 0}, "check_failed"),
+        (200, {"stripe_balance": 1e308, "recent": 1e308}, "check_failed"),  # adds up to infinity
+        (503, {"error": ERROR_TEXT}, "check_failed"),
+    ],
+)
+def test_speechify_and_deepinfra_never_guess(
+    fake, clock, caplog, provider, http_status, reply, status
+):
+    """Report a refused or odd reply as a failed check, without the provider's text.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        caplog: Pytest log capture fixture.
+        provider: Provider host, key slot and balance path.
+        http_status: Scripted HTTP status.
+        reply: Scripted JSON reply.
+        status: Expected outcome.
+    """
+    host, slot, path = provider
+    fake.others[host] = {path: (http_status, reply)}
+    balance = read(BalanceBook(clock), slot, fake)
+    assert (balance.status, balance.remaining) == (status, None)
+    assert balance.http_status == http_status
+    assert ERROR_TEXT not in caplog.text
+
+
+@pytest.mark.parametrize("slot", ["speechify", "deepinfra"])
+def test_speechify_and_deepinfra_unreachable(fake, clock, slot):
+    """Report a connection failure as a failed check with no HTTP status.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        slot: Key slot to read.
+    """
+    fake.error = httpx.ConnectError(ERROR_TEXT)
+    balance = read(BalanceBook(clock), slot, fake)
+    assert (balance.status, balance.http_status) == ("check_failed", None)
+
+
+def test_saved_speechify_and_deepinfra_keys_get_rows(api, dash, settings, fake):
+    """Show a saved key's balance and note in the JSON report and on the page.
+
+    Args:
+        api: API client.
+        dash: Signed-in dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        fake: Stub provider with configurable responses and captured requests.
+    """
+    settings.keystore.set("speechify", "speechify-key-1234567890")
+    settings.keystore.set("deepinfra", "deepinfra-key-1234567890")
+    fake.others[SPEECHIFY[0]] = {SPEECHIFY[2]: (200, {"available_usd": 88.62, "held_usd": 5})}
+    checklist = {"stripe_balance": -28.65, "recent": 26.29, "suspended": True}
+    fake.others[DEEPINFRA[0]] = {DEEPINFRA[2]: (200, checklist)}
+    rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
+    assert rows["speechify"]["remaining"] == 88.62
+    assert rows["deepinfra"]["remaining"] == pytest.approx(2.36)
+    page = dash.get("/admin/balances").text
+    assert "$88.62" in page and "$5.00 held" in page
+    assert "$2.36" in page and "account is suspended" in page
+
+
+@pytest.mark.parametrize("slot", ["speechify", "deepinfra"])
+def test_undecodable_balance_reply_is_a_failed_check(clock, slot):
+    """Report JSON nested too deeply to decode as a failed check, not a crash.
+
+    Args:
+        clock: Controllable test clock.
+        slot: Key slot to read.
+    """
+
+    def nested(request):
+        """Answer with JSON nested far past the decoder's limit.
+
+        Args:
+            request: Outbound HTTP request intercepted by the test transport.
+
+        Returns:
+            A 200 reply that can't be decoded.
+        """
+        return httpx.Response(200, content=b"[" * 200_000 + b"]" * 200_000)
+
+    balance = read(BalanceBook(clock), slot, nested)
+    assert (balance.status, balance.http_status) == ("check_failed", 200)
+
+
+@pytest.mark.parametrize("slot", sorted(balances.READERS))
+def test_a_key_that_cannot_be_sent_is_a_failed_check(fake, clock, caplog, slot):
+    """Fail only the row of a key that doesn't fit in a header, and never log the key.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        caplog: Pytest log capture fixture.
+        slot: Key slot to read.
+    """
+    balance = read(BalanceBook(clock), slot, fake, key="secret\u201dkey")
+    assert (balance.status, balance.remaining, balance.http_status) == ("check_failed", None, None)
+    assert fake.calls == []
+    assert "UnicodeEncodeError" in caplog.text and "secret" not in caplog.text
+
+
+def test_one_bad_key_leaves_the_other_rows(api, dash, settings, fake, monkeypatch):
+    """Keep the report and the page working when one stored key can't be sent.
+
+    Args:
+        api: API client.
+        dash: Signed-in dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        fake: Stub provider with configurable responses and captured requests.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+    key_for = type(settings).key_for
+    monkeypatch.setattr(
+        type(settings),
+        "key_for",
+        lambda self, slot: "bad\u201dkey" if slot == "speechify" else key_for(self, slot),
+    )
+    rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
+    assert rows["speechify"]["status"] == "check_failed"
+    assert rows["openrouter"]["remaining"] == 7.5
+    page = dash.get("/admin/balances")
+    assert page.status_code == 200 and "$7.50" in page.text

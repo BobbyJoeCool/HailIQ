@@ -1,12 +1,14 @@
 """Provider balances: what's left at each provider HailIQ has a key for (#38).
 
-Four providers report a balance through their API:
+Six providers report a balance through their API:
 - ElevenLabs: the plan's monthly credits, used and left, and the reset date. Read the same
   way as the transcription credit check (credits.elevenlabs_usage).
 - OpenRouter: credits bought and used on the account (GET /api/v1/credits). Not the key's
   own `limit_remaining` from /api/v1/key: a key with a $0 limit would always show nothing.
 - Venice: the account's dollar credit, from the key's rate-limits endpoint.
 - Deepgram: the project's dollar credit. The key needs permission to read billing.
+- Speechify: the workspace's dollar credit. The key needs `billing:read` or no limits.
+- DeepInfra: the account's prepaid dollars. The key needs `billing:read`.
 
 The others have no balance HailIQ knows how to read, so they show "not reported" and HailIQ's
 own logged spend this month instead. Each key slot has its own row, with its spend limit.
@@ -40,6 +42,8 @@ log = logging.getLogger("hailiq.balances")
 VENICE_LIMITS = PROVIDER_KEY_CHECKS["venice"]
 DEEPGRAM_PROJECTS = PROVIDER_KEY_CHECKS["deepgram"]
 OPENROUTER_CREDITS = "https://openrouter.ai/api/v1/credits"
+SPEECHIFY_BALANCE = "https://api.speechify.ai/v1/workspaces/current/balance"
+DEEPINFRA_CHECKLIST = "https://api.deepinfra.com/payment/checklist"
 CACHE_SECONDS = 300  # a good reading is reused this long
 RETRY_SECONDS = 60  # a failed check is retried no sooner than this
 READ_TIMEOUT_SECONDS = 20  # one provider's whole check (ElevenLabs makes two calls)
@@ -115,9 +119,15 @@ def _number(value) -> float:
     Raises:
         TypeError: The field is not a finite numeric value.
     """
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, int | float):
         raise TypeError("not a number")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:  # JSON allows whole numbers too big for a float
+        raise TypeError("not a number") from None
+    if not math.isfinite(number):
+        raise TypeError("not a number")
+    return number
 
 
 async def read_openrouter(client: httpx.AsyncClient, key: str, now: float) -> Reading:
@@ -201,7 +211,7 @@ async def _get_json(client: httpx.AsyncClient, url: str, headers: dict[str, str]
         raise creditlib.CheckFailed(outcome, r.status_code)
     try:
         return r.json()
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested too deeply to decode
         raise creditlib.CheckFailed("credit_check_failed", 200) from None
 
 
@@ -265,11 +275,70 @@ async def read_deepgram(client: httpx.AsyncClient, key: str, now: float) -> Read
     return Reading("USD", sum(amounts))
 
 
+async def read_speechify(client: httpx.AsyncClient, key: str, now: float) -> Reading:
+    """Read the dollar credit left in a Speechify workspace.
+
+    Args:
+        client: HTTP client used for the operation.
+        key: Provider credential for the request.
+        now: Current Unix time; unused.
+
+    Returns:
+        The credit that can be spent now, with a note when some is held back.
+
+    Raises:
+        CheckFailed: Speechify refuses the request, the key can't read billing (403), or the
+            reply isn't understood.
+    """
+    body = await _get_json(client, SPEECHIFY_BALANCE, {"Authorization": f"Bearer {key}"})
+    try:
+        left = _number(body["available_usd"])
+        held = _number(body["held_usd"])
+    except (KeyError, TypeError):
+        raise creditlib.CheckFailed("credit_check_failed", 200) from None
+    note = f"Plus ${held:,.2f} held until an overdue invoice is paid." if held > 0 else None
+    return Reading("USD", max(0.0, left), note=note)
+
+
+async def read_deepinfra(client: httpx.AsyncClient, key: str, now: float) -> Reading:
+    """Read the prepaid dollars left on a DeepInfra account.
+
+    Args:
+        client: HTTP client used for the operation.
+        key: Provider credential for the request.
+        now: Current Unix time; unused.
+
+    Returns:
+        Prepaid funds minus usage not invoiced yet, with a note when money is owed or the
+        account is suspended.
+
+    Raises:
+        CheckFailed: DeepInfra refuses the request, the key can't read billing (403), or the
+            reply isn't understood.
+    """
+    body = await _get_json(client, DEEPINFRA_CHECKLIST, {"Authorization": f"Bearer {key}"})
+    try:
+        # Both are dollars. `stripe_balance` is what the account owes, so prepaid funds are
+        # negative. It only moves when an invoice is made; `recent` is the usage since then.
+        owed = _number(_number(body["stripe_balance"]) + _number(body["recent"]))
+        suspended = body.get("suspended") is True
+    except (KeyError, TypeError):
+        raise creditlib.CheckFailed("credit_check_failed", 200) from None
+    notes = []
+    if owed >= 0.005:  # less than half a cent would read as "$0.00 owed"
+        notes.append(f"${owed:,.2f} owed to DeepInfra.")
+    if suspended:
+        notes.append("DeepInfra says this account is suspended.")
+    return Reading("USD", max(0.0, -owed), note=" ".join(notes) or None)
+
+
 Reader = Callable[[httpx.AsyncClient, str, float], Awaitable[Reading]]
 READERS: dict[str, Reader] = {
     "deepgram": read_deepgram,
+    "deepinfra": read_deepinfra,
     "elevenlabs": read_elevenlabs,
     "openrouter": read_openrouter,
+    "speechify": read_speechify,
     "venice": read_venice,
 }
 
@@ -387,6 +456,11 @@ class BalanceBook:
                     provider, status, checked_at=_iso(now), http_status=exc.http_status
                 )
             except TimeoutError:
+                balance = Balance(provider, "check_failed", checked_at=_iso(now))
+            except Exception as exc:
+                # One provider's surprise must not take down the whole report. Only the error's
+                # type is logged: its message could hold the key or the provider's text.
+                log.warning("Balance check for %s raised %s", provider, type(exc).__name__)
                 balance = Balance(provider, "check_failed", checked_at=_iso(now))
             if balance.status != "ok":
                 log.warning(
