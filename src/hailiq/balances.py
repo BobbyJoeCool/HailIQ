@@ -371,20 +371,24 @@ READERS: dict[str, Reader] = {
 FREE_READERS: dict[str, Reader] = {"openrouter": read_openrouter_free}
 
 
-def _kept_free(slot: str, credentials: dict[str, str | None], store) -> bool:
+def _kept_free(slot: str, credentials: dict[str, str | None], store, catalog) -> bool:
     """Tell whether a key is only for free models.
 
     Args:
         slot: Key slot to look at.
         credentials: Current key of every slot, None where there is none.
         store: Key store with the Free marks, or None when there isn't one.
+        catalog: Models and the key slot each one uses.
 
     Returns:
-        Whether the key is marked Free, or a separate paid key is set for its provider.
+        Whether the key is marked Free, or its provider has a separate paid key and no paid
+        model uses this one.
     """
     if store and store.is_free(slot):
         return True
-    return bool(credentials.get(f"{slot}__paid"))
+    if not credentials.get(f"{slot}__paid"):
+        return False
+    return not any(e.tier == "paid" and key_slot(e, catalog) == slot for e in catalog.models())
 
 
 def _iso(unix: float) -> str:
@@ -465,6 +469,10 @@ class BalanceBook:
         if entry is None or entry[0] != identity:
             return None
         _, at, balance = entry
+        # Yesterday's free requests say nothing about today's. Both times are UTC in the same
+        # format, so they compare as text.
+        if balance.unit == "requests" and _iso(self.clock()) >= balance.resets:
+            return None
         ttl = self.cache_seconds if balance.status == "ok" else self.retry_seconds
         return balance if self.clock() - at < ttl else None
 
@@ -555,7 +563,7 @@ async def balances_report(gw, settings, book: BalanceBook, client: httpx.AsyncCl
     store = settings.keystore
     readings = await asyncio.gather(
         *(
-            book.read(slot, key, client, free=_kept_free(slot, credentials, store))
+            book.read(slot, key, client, free=_kept_free(slot, credentials, store, gw.catalog))
             for slot, key in credentials.items()
             if key
         )

@@ -13,6 +13,7 @@ from pydantic import SecretStr
 
 from hailiq import admin, balances
 from hailiq.balances import BalanceBook
+from hailiq.catalog import Catalog, ModelEntry
 from hailiq.db import Attempt
 from hailiq.main import create_app
 from tests.conftest import CATALOG, GOOD_KEY, auth
@@ -1163,3 +1164,38 @@ def test_free_openrouter_row_has_no_dollar_balance(api, dash, settings, fake, ho
         assert page.count("$7.50") == 1
     else:
         assert "$7.50" not in page
+
+
+def test_main_key_with_a_paid_model_keeps_its_dollars(api, app, settings, fake):
+    """Keep showing dollars for a main key that paid models can still spend from.
+
+    Args:
+        api: API client.
+        app: Gateway application.
+        settings: Isolated gateway settings and temporary data paths.
+        fake: Stub provider with configurable responses and captured requests.
+    """
+    unmark_free(settings)
+    settings.keystore.set("openrouter__paid", "sk-or-paid-1234567890")
+    paid = ModelEntry("openrouter/example/paid", "paid", "no-train")
+    app.state.gateway.catalog = Catalog(aliases={"p": (paid,)}, monthly_paid_cap_usd=1)
+    rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
+    assert (rows["openrouter"]["unit"], rows["openrouter"]["remaining"]) == ("USD", 7.5)
+
+
+def test_free_requests_are_read_again_after_midnight(fake, clock):
+    """Drop a cached count when the UTC day ends, even if it is only seconds old.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+    """
+    book = BalanceBook(clock)
+    clock.now = 86_400.0 - 10
+    read_free(book, fake)
+    clock.now += 9
+    read_free(book, fake)
+    assert len(fake.calls) == 1  # still the same day: cached
+    clock.now += 1
+    assert read_free(book, fake).resets == "1970-01-03T00:00:00Z"
+    assert len(fake.calls) == 2
