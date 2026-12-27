@@ -34,11 +34,12 @@ from . import keys as appkeys
 from .apps import MODES, PRIVACY_LEVELS, AppRegistry
 from .balances import BalanceBook, balances_report
 from .billing import verification_issues
-from .config import PROVIDER_KEY_FIELDS
+from .catalog import secret_provider
+from .config import KEY_DETAILS, KEY_ONLY_PROVIDERS, KEY_SLOTS
 from .cooldown import provider_key
 from .db import now_iso
 from .keycheck import check_key
-from .keystore import KeyStoreError, clean_key
+from .keystore import KeyStoreError, clean_detail, clean_key
 from .modelcheck import ModelCheck
 from .reports import latest
 from .usage import usage_report
@@ -620,6 +621,8 @@ async def run_model_check(
 
 KEY_NOTICES = {
     "saved": "The provider accepted the new {provider} key. Free routes need billing verification.",
+    "stored": "The provider accepted the new {provider} key. It is stored for later: HailIQ can't "
+    "send requests to {provider} yet.",
     "unchecked": "The {provider} key is saved. Verify it in the provider console before use.",
     "removed": "The {provider} key is removed. Models from {provider} are skipped until a key "
     "is set again.",
@@ -627,18 +630,18 @@ KEY_NOTICES = {
 
 
 def _known_provider(provider: str) -> str:
-    """Validate the provider name from a dashboard route.
+    """Validate the key slot from a dashboard route.
 
     Args:
-        provider: Provider identifier.
+        provider: Provider identifier or a named slot such as `openrouter__paid`.
 
     Returns:
-        The supported provider identifier.
+        The supported slot.
 
     Raises:
         FormError: The provider is unknown.
     """
-    if provider not in PROVIDER_KEY_FIELDS:
+    if provider not in KEY_SLOTS:
         raise FormError(404, "HailIQ doesn't know that provider.")
     return provider
 
@@ -668,10 +671,15 @@ async def keys_page(
     state = request.app.state
     gw = state.gateway
     active = gw.cooldowns.active()
-    used_by: dict[str, list[str]] = {p: [] for p in PROVIDER_KEY_FIELDS}
+    used_by: dict[str, list[str]] = {}
     for alias, entries in gw.catalog.all_aliases().items():
-        for provider in dict.fromkeys(e.provider for e in entries):
-            used_by.setdefault(provider, []).append(alias)
+        # An entry uses its credential profile's slot, or the provider's main one without a profile.
+        slots = (
+            gw.catalog.credentials[e.credential].secret_ref if e.credential else e.provider
+            for e in entries
+        )
+        for slot in dict.fromkeys(slots):
+            used_by.setdefault(slot, []).append(alias)
     rows = [
         {
             "provider": k.provider,
@@ -679,7 +687,10 @@ async def keys_page(
             "last4": k.last4,
             "changed_at": k.changed_at,
             "aliases": used_by.get(k.provider, []),
-            "cooling": active.get(provider_key(k.provider)),
+            "cooling": active.get(provider_key(secret_provider(k.provider))),
+            "detail": k.detail,
+            "detail_label": KEY_DETAILS[k.provider].label if k.provider in KEY_DETAILS else None,
+            "key_only": k.provider in KEY_ONLY_PROVIDERS,
         }
         for k in state.settings.keystore.status()
     ]
@@ -720,7 +731,7 @@ async def keys(
         The provider keys page.
     """
     notice = None
-    if done in KEY_NOTICES and provider in PROVIDER_KEY_FIELDS:
+    if done in KEY_NOTICES and provider in KEY_SLOTS:
         notice = KEY_NOTICES[done].format(provider=provider)
     return await keys_page(request, session, notice=notice)
 
@@ -752,14 +763,20 @@ async def set_key(
     provider = _known_provider(provider)
     try:
         value = clean_key(provider, form.get("key", ""))
+        detail = clean_detail(provider, form.get("detail", ""))
+        if other := request.app.state.settings.keystore.same_key_elsewhere(provider, value):
+            raise KeyStoreError(
+                f"This key is already in {other}. Free and paid use need separate keys."
+            )
     except KeyStoreError as exc:
         await audit(request, "key_set", "invalid", provider)
         return await keys_page(
             request, session, error=str(exc), error_provider=provider, status=400
         )
     gw = request.app.state.gateway
+    base = secret_provider(provider)  # "openrouter" for the slot "openrouter__paid"
     async with request.app.state.admin_http() as client:
-        result = await check_key(provider, value, client)
+        result = await check_key(base, value, client, detail)
     if not result.ok:
         await audit(request, "key_set", result.outcome, provider)
         log.warning(
@@ -769,7 +786,7 @@ async def set_key(
             request, session, error=result.message, error_provider=provider, status=422
         )
     try:
-        request.app.state.settings.keystore.set(provider, value)
+        request.app.state.settings.keystore.set(provider, value, detail or "")
     except OSError as exc:
         await audit(request, "key_set", "write_failed", provider)
         log.error("Key for %s not saved: %s", provider, type(exc).__name__)
@@ -780,13 +797,16 @@ async def set_key(
             error_provider=provider,
             status=500,
         )
-    gw.cooldowns.clear_provider(provider)
+    gw.cooldowns.clear_provider(base)
     request.app.state.balances.forget(provider)  # the balance belonged to the old key
     await audit(
         request, "key_set", result.outcome if result.outcome == "unchecked" else "ok", provider
     )
     log.info("Key for %s replaced from the dashboard", provider)
-    done = "unchecked" if result.outcome == "unchecked" else "saved"
+    if result.outcome == "unchecked":
+        done = "unchecked"
+    else:
+        done = "stored" if provider in KEY_ONLY_PROVIDERS else "saved"
     return RedirectResponse(f"/admin/keys?done={done}&provider={provider}", status_code=303)
 
 
@@ -834,7 +854,7 @@ async def remove_key(
             status=500,
         )
     request.app.state.balances.forget(provider)
-    request.app.state.gateway.cooldowns.clear_provider(provider)
+    request.app.state.gateway.cooldowns.clear_provider(secret_provider(provider))
     await audit(request, "key_remove", "ok" if removed else "not_set", provider)
     if removed:
         log.info("Key for %s removed from the dashboard", provider)

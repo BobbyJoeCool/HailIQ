@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .catalog import secret_provider
-from .config import PROVIDER_KEY_FIELDS
+from .config import KEY_DETAILS, KEY_SLOTS, PROVIDER_KEY_FIELDS
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -49,12 +50,14 @@ class KeyStatus:
         is_set: Whether the slot holds a key.
         last4: Safe display suffix for a sufficiently long credential.
         changed_at: UTC time of the last recorded key replacement.
+        detail: The extra value stored with the key (KEY_DETAILS), if the provider needs one.
     """
 
     provider: str
     is_set: bool
     last4: str | None = None
     changed_at: str | None = None
+    detail: str | None = None
 
 
 def _now() -> str:
@@ -88,6 +91,28 @@ def clean_key(provider: str, value: str) -> str:
         raise KeyStoreError(f"The key is longer than {MAX_KEY_LENGTH} characters.")
     if any(ch.isspace() or not ch.isprintable() for ch in value):
         raise KeyStoreError("The key contains spaces or control characters.")
+    return value
+
+
+def clean_detail(provider: str, value: str) -> str | None:
+    """Normalize and validate the extra value some providers need next to their key.
+
+    Args:
+        provider: Provider or named credential slot.
+        value: Raw input, such as an Azure region or a Cloudflare account ID.
+
+    Returns:
+        The value to store, or None for a provider that needs none.
+
+    Raises:
+        KeyStoreError: The provider needs a value and this one is missing or malformed.
+    """
+    spec = KEY_DETAILS.get(provider)
+    if spec is None:
+        return None
+    value = value.strip().lower()
+    if not re.fullmatch(spec.pattern, value):
+        raise KeyStoreError(f"The {spec.label} is missing or isn't in the expected form.")
     return value
 
 
@@ -164,6 +189,35 @@ class KeyStore:
         """
         entry = self._entries.get(provider)
         return entry["key"] if entry else None
+
+    def detail(self, provider: str) -> str | None:
+        """Look up the extra value stored with a key.
+
+        Args:
+            provider: Provider or named credential slot.
+
+        Returns:
+            The stored value, or None if there is none.
+        """
+        return self._entries.get(provider, {}).get("detail")
+
+    def same_key_elsewhere(self, slot: str, value: str) -> str | None:
+        """Find another slot of the same provider that already holds this key.
+
+        A key in both a free and a paid slot would defeat keeping the two apart.
+
+        Args:
+            slot: Slot the key is meant for.
+            value: Cleaned key.
+
+        Returns:
+            The other slot's name, or None.
+        """
+        for other, entry in self._entries.items():
+            same_provider = secret_provider(other) == secret_provider(slot)
+            if other != slot and same_provider and entry["key"] == value:
+                return other
+        return None
 
     def identities(self) -> dict[str, bytes]:
         """Fingerprint current credential values for change detection.
@@ -264,7 +318,7 @@ class KeyStore:
             Credential status rows with at most the last four characters of any key.
         """
         out = []
-        for provider in PROVIDER_KEY_FIELDS:
+        for provider in KEY_SLOTS:
             entry = self._entries.get(provider)
             if entry:
                 key = entry["key"]
@@ -274,6 +328,7 @@ class KeyStore:
                         True,
                         key[-4:] if len(key) >= 12 else None,
                         entry.get("changed_at"),
+                        entry.get("detail"),
                     )
                 )
             else:
@@ -282,21 +337,25 @@ class KeyStore:
 
     # --- writing ------------------------------------------------------------
 
-    def set(self, provider: str, value: str) -> None:
+    def set(self, provider: str, value: str, detail: str = "") -> None:
         """Replace a credential and clear its earlier billing verification.
 
         Args:
             provider: Provider credential slot to replace.
             value: New provider key.
+            detail: Extra value for a provider in KEY_DETAILS; ignored for the others.
 
         Raises:
-            KeyStoreError: The slot or key is invalid.
+            KeyStoreError: The slot, key or extra value is invalid.
             OSError: The change could not be written.
         """
         value = clean_key(provider, value)
+        extra = clean_detail(provider, detail)
         with self._write_lock, _locked(self.path.with_name(self.path.name + ".lock")):
             entries = _parse(self.path)
             entries[provider] = {"key": value, "changed_at": _now()}
+            if extra is not None:
+                entries[provider]["detail"] = extra
             self._write(entries)
             self._entries = entries
 
@@ -432,6 +491,8 @@ def _parse(path: Path) -> dict[str, dict]:
             raise KeyStoreError(f"{path.name}: '{provider}' needs a string \"key\".")
         try:
             value = clean_key(provider, entry["key"])
+            detail = entry.get("detail")
+            detail = clean_detail(provider, detail if isinstance(detail, str) else "")
         except KeyStoreError as exc:
             raise KeyStoreError(f"{path.name}: '{provider}': {exc}") from None
         changed = entry.get("changed_at")
@@ -440,6 +501,8 @@ def _parse(path: Path) -> dict[str, dict]:
             "changed_at": changed if isinstance(changed, str) else "",
             "verified_free": _parse_verifications(entry.get("verified_free", {})),
         }
+        if detail is not None:
+            entries[provider]["detail"] = detail
     return entries
 
 

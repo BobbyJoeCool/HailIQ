@@ -51,6 +51,8 @@ Voyager. If the disk is lost, paste the keys again from each provider's console.
 anywhere lock everyone out). Wait, or `docker compose restart hailiq`, which also signs out
 every session. The audit log on the overview page shows each sign-in and change.
 
+**Going back to an older version.** HailIQ versions from before the Azure, Cloudflare, Deepgram, DeepInfra, Speechify and Venice slots won't start if `data/provider-keys.json` holds one of those keys. Remove them on the Provider keys page first.
+
 ## App registry
 
 Compose keeps the model catalog in the read-only `config/` mount and puts the app registry

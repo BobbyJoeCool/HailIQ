@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from hailiq.catalog import CatalogError, load_catalog, parse_catalog, read_catalog
+from hailiq.config import KEY_ONLY_PROVIDERS
 
 CONFIG = Path(__file__).parent.parent / "config"
 EXAMPLE_MODELS = CONFIG / "models.example.yaml"
@@ -354,3 +355,19 @@ def test_transcription_must_be_a_mapping():
     """Reject a non-mapping top-level transcription catalog section."""
     with pytest.raises(CatalogError, match="transcription must be a mapping"):
         parse_catalog(with_transcription([{"model": "groq/w"}]))
+
+
+@pytest.mark.parametrize("provider", KEY_ONLY_PROVIDERS)
+def test_key_only_providers_cannot_be_routed(provider):
+    """Refuse a model or a credential profile for a provider HailIQ can only store a key for.
+
+    Args:
+        provider: Provider without request support.
+    """
+    data = yaml.safe_load(EXAMPLE_MODELS.read_text())
+    with pytest.raises(CatalogError, match="can't send requests"):
+        profile = {"provider": provider, "secret_ref": provider}
+        parse_catalog(data | {"credentials": data["credentials"] | {"later": profile}})
+    entry = {"model": f"{provider}/some-model", "tier": "paid", "data": "may-train"}
+    with pytest.raises(CatalogError, match=provider):
+        parse_catalog(data | {"aliases": data["aliases"] | {"later": [entry]}})
