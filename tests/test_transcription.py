@@ -162,7 +162,9 @@ def test_filename_keeps_only_the_base_name(client, transcriber):
     assert transcriber.calls[0]["file"][0] == "meeting.wav"
 
 
-WEBM_HEAD = b"\x1aE\xdf\xa3\x9fB\x86\x81\x01B\xf7\x81"
+# How real files start, as written by ffmpeg.
+WEBM_HEAD = bytes.fromhex("1a45dfa39f4286810142f7810142f2810442f381084282847765626d42878104")
+MATROSKA_HEAD = bytes.fromhex("1a45dfa3a34286810142f7810142f2810442f381084282886d6174726f736b61")
 MP4_HEAD = b"\x00\x00\x00\x1cftypiso5"
 
 
@@ -176,6 +178,9 @@ MP4_HEAD = b"\x00\x00\x00\x1cftypiso5"
         ("wav", WEBM_HEAD, "wav.webm"),  # a name, not an extension
         ("blob", MP4_HEAD, "blob.m4a"),
         ("a.mp4", MP4_HEAD, "a.mp4"),
+        ("a.mov", b"\x00\x00\x00\x14ftypqt  ", "a.mov"),  # shares MP4's layout, but isn't one
+        ("a.3gp", b"\x00\x00\x00\x14ftyp3gp4", "a.3gp"),
+        ("a.mka", MATROSKA_HEAD, "a.mka"),  # starts like WebM, but isn't one
         ("blob", b"OggS" + bytes(8), "blob.ogg"),
         ("a.opus", b"OggS" + bytes(8), "a.opus"),
         ("blob", b"fLaC" + bytes(8), "blob.flac"),

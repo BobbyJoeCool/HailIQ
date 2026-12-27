@@ -307,7 +307,7 @@ def test_browser_recording_is_labelled_webm(gemini_alias, gemini, name):
         gemini: Fake Gemini server.
         name: Filename the app sent.
     """
-    content = b"\x1aE\xdf\xa3 the rest of a WebM file"
+    content = b"\x1aE\xdf\xa3\x9fB\x82\x84webm and the rest of a recording"
     response = gemini_alias.post(
         URL,
         headers=auth(GOOD_KEY),

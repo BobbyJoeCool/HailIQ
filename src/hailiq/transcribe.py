@@ -68,7 +68,7 @@ def named_for_format(filename: str, head: bytes) -> str:
 
     Args:
         filename: Name the app sent, without folders.
-        head: The file's first 12 bytes or more.
+        head: The file's first 64 bytes, or all of a shorter file.
 
     Returns:
         The same name, with the right extension added at the end when it was missing or wrong.
@@ -77,9 +77,12 @@ def named_for_format(filename: str, head: bytes) -> str:
     extension = filename.rpartition(".")[2].lower() if "." in filename else ""
     known = extension in GEMINI_AUDIO_TYPES
     # Each format's usual extension first, then the others that are also right for it.
-    if head.startswith(b"\x1aE\xdf\xa3"):  # Matroska, which WebM is a kind of
+    # WebM and Matroska (.mka, .mkv) start the same; the type is spelled out a little further in.
+    if head.startswith(b"\x1aE\xdf\xa3") and b"webm" in head:
         fits = ("webm",)
-    elif head[4:8] == b"ftyp":  # MP4, which Safari records
+    # MP4, which Safari records. QuickTime and 3GP files share the layout but name themselves
+    # "qt" or "3g..." right after it, and keep the name they came with.
+    elif head[4:8] == b"ftyp" and not head[8:12].startswith((b"qt", b"3g")):
         fits = ("m4a", "mp4")
     elif head.startswith(b"OggS"):
         fits = ("ogg", "oga", "opus")
@@ -88,8 +91,8 @@ def named_for_format(filename: str, head: bytes) -> str:
     elif head[:4] in (b"RIFF", b"RF64") and head[8:12] == b"WAVE":
         fits = ("wav",)
     # The formats below only fill in a missing extension, and never overrule one the app gave.
-    # An ID3 tag can sit in front of other formats, two bytes are weak evidence, and Groq
-    # doesn't take .aac or .aiff files by name.
+    # An ID3 tag is nearly always an MP3 but can sit in front of other formats, two bytes are
+    # weak evidence, and Groq doesn't take .aac or .aiff files by name.
     elif known:
         return filename
     elif head.startswith(b"FORM") and head[8:12] in (b"AIFF", b"AIFC"):
