@@ -5,9 +5,12 @@ Every provider is an httpx.MockTransport; the requests checked here follow their
 
 import asyncio
 import base64
+import io
 import json
 import logging
 import sqlite3
+import struct
+import wave
 import xml.etree.ElementTree as ET
 from contextlib import closing
 from dataclasses import replace
@@ -428,6 +431,68 @@ def test_speechify_speech(web):
         "output_format": "mp3_24000_128",
     }
     assert spoken == speech.Spoken(AUDIO, 7)
+
+
+def wav_file(samples, riff=None, data=None, extra=b""):
+    """Build a 24 kHz mono WAV file, whose header may lie about its length.
+
+    Args:
+        samples: Audio bytes.
+        riff: Size to claim for the whole file, or None for the real one.
+        data: Size to claim for the audio, or None for the real one.
+        extra: Whole chunks to put before the audio.
+
+    Returns:
+        The file.
+    """
+    fmt = b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 24000, 48000, 2, 16)
+    audio = b"data" + struct.pack("<I", len(samples) if data is None else data) + samples
+    body = b"WAVE" + fmt + extra + audio
+    return b"RIFF" + struct.pack("<I", len(body) if riff is None else riff) + body
+
+
+# A chunk with an odd size, so it is followed by a byte of padding.
+NOTE = b"LIST" + struct.pack("<I", 5) + b"INFOx\0"
+SAMPLES = b"\x01\x02" * 2400
+
+
+@pytest.mark.parametrize("extra", [b"", NOTE])
+@pytest.mark.parametrize(
+    ("riff", "data"),
+    [
+        (0xFFFFFFFF, 0xFFFFFFFF),  # as Speechify sends it
+        (0x7FFF0024, 0x7FFF0000),  # as Cloudflare sends it
+        (None, None),  # already right, so nothing changes
+    ],
+)
+def test_wav_header_gets_the_real_length(web, riff, data, extra):
+    """Replace a provider's placeholder lengths, leaving the audio as it was.
+
+    Args:
+        web: Fake internet.
+        riff: Size the provider claims for the file.
+        data: Size the provider claims for the audio.
+        extra: Chunks before the audio.
+    """
+    sent = wav_file(SAMPLES, riff, data, extra)
+    reply = httpx.Response(200, json={"audio_data": base64.b64encode(sent).decode()})
+    _, spoken = spoken_request(web, SPEECHIFY, reply, format="wav")
+    assert spoken.content == wav_file(SAMPLES, extra=extra)
+    with wave.open(io.BytesIO(spoken.content)) as file:
+        assert file.getnframes() == 2400 and file.readframes(9999) == SAMPLES
+
+
+@pytest.mark.parametrize("content", [AUDIO, b"RIFF", b"RIFF\0\0\0\0WAVE", wav_file(b"")[:30]])
+def test_odd_wav_replies_do_not_crash(web, content):
+    """Pass on bytes that aren't a whole WAV file without failing.
+
+    Args:
+        web: Fake internet.
+        content: What the provider sent.
+    """
+    reply = httpx.Response(200, json={"audio_data": base64.b64encode(content).decode()})
+    _, spoken = spoken_request(web, SPEECHIFY, reply, format="wav")
+    assert spoken.content[8:] == content[8:]
 
 
 # --- speech: the endpoint -----------------------------------------------------------------

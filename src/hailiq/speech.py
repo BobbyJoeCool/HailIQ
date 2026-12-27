@@ -5,9 +5,10 @@ own voice, so a fallback answers with that provider's version of the same voice.
 audio are never logged or stored.
 """
 
+import struct
 import unicodedata
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from xml.sax.saxutils import escape
 
 from . import media
@@ -380,6 +381,39 @@ def units(entry: ModelEntry, speech: Speech, spoken: Spoken | None = None) -> fl
     return (characters(entry, speech) if billed is None else billed) / 1e6
 
 
+def _with_real_length(content: bytes) -> bytes:
+    """Correct a WAV header that claims more audio than the file holds.
+
+    Some providers write the header before they know how long the speech will be, and leave a
+    huge placeholder there. Code that trusts the header then misreads the length.
+
+    Args:
+        content: Audio bytes.
+
+    Returns:
+        The same audio with its real lengths, or the bytes unchanged if the header is right or
+        this isn't a WAV file.
+    """
+    if content[:4] != b"RIFF" or content[8:12] != b"WAVE":
+        return content
+    fixed = bytearray(content)
+    # Bytes 4-8 hold the size of everything after them. Sizes are little-endian 32-bit numbers.
+    if struct.unpack_from("<I", content, 4)[0] > len(content) - 8:
+        struct.pack_into("<I", fixed, 4, len(content) - 8)
+    # The rest is a list of chunks: a 4-letter name, a size, then that many bytes. Other chunks,
+    # such as the encoder's name, can come before the audio.
+    at = 12
+    while at + 8 <= len(content):
+        size = struct.unpack_from("<I", content, at + 4)[0]
+        if content[at : at + 4] == b"data":
+            left = len(content) - at - 8
+            if size > left:
+                struct.pack_into("<I", fixed, at + 4, left)
+            break
+        at += 8 + size + size % 2  # a chunk with an odd size has one byte of padding
+    return bytes(fixed)
+
+
 async def call(entry: ModelEntry, speech: Speech, caller: media.Caller) -> Spoken:
     """Have a model read the text.
 
@@ -395,4 +429,7 @@ async def call(entry: ModelEntry, speech: Speech, caller: media.Caller) -> Spoke
         Exception: The provider refused or failed (see media.post).
     """
     voice = dict(entry.voices)[speech.voice]
-    return await ADAPTERS[entry.provider].send(entry, speech, voice, caller)
+    spoken = await ADAPTERS[entry.provider].send(entry, speech, voice, caller)
+    if speech.format == "wav":
+        return replace(spoken, content=_with_real_length(spoken.content))
+    return spoken

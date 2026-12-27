@@ -6,6 +6,7 @@
 - Text to speech: `POST /v1/audio/speech` (OpenAI format) through Azure Speech, Cloudflare,
   Deepgram, DeepInfra, Speechify and Venice. Aliases go under `speech:` in `models.yaml`, where
   `voices` maps the names apps use to each provider's own voices.
+  WAV files always state their real length, though some providers send a placeholder.
 - Images: `POST /v1/images/generations` (OpenAI format, one image as base64) through Cloudflare,
   DeepInfra and Venice. Aliases go under `image:`.
 - Transcription through Deepgram (with speaker labels), DeepInfra and Cloudflare, and paid
