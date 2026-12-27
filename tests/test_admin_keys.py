@@ -5,6 +5,7 @@ No real provider is called: key checks go through an httpx.MockTransport.
 
 import json
 import logging
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -519,3 +520,51 @@ def test_paid_key_is_kept_apart_from_the_free_one(dash, settings, fake, base):
     r = post(dash, f"/admin/keys/{base}__paid/remove", confirm=f"{base}__paid")
     assert r.status_code == 303
     assert (settings.key_for(base), settings.key_for(f"{base}__paid")) == (free, None)
+
+
+def test_overlapping_saves_cannot_put_one_key_in_both_slots(dash, settings, fake, monkeypatch):
+    """Refuse a paid key that landed in the free slot while the provider was being asked.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        fake: Stub provider with configurable responses and captured requests.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+    real = admin.check_key
+
+    async def other_save_wins(*args):
+        """Save the same key to the main slot, then finish this request's check.
+
+        Args:
+            *args: The key check's arguments.
+
+        Returns:
+            The key check's result.
+        """
+        settings.keystore.set("openrouter", NEW_KEY)
+        return await real(*args)
+
+    fake.good.add(NEW_KEY)
+    monkeypatch.setattr(admin, "check_key", other_save_wins)
+    r = post(dash, "/admin/keys/openrouter__paid", key=NEW_KEY)
+    assert r.status_code == 409 and "already in openrouter" in r.text and NEW_KEY not in r.text
+    assert settings.key_for("openrouter__paid") is None
+
+
+def test_alias_on_a_custom_slot_is_listed_under_its_provider(dash):
+    """Keep an alias visible when its credential profile uses a slot without its own card.
+
+    Args:
+        dash: Signed-in admin dashboard client.
+    """
+    gateway = dash.app.state.gateway
+    custom = {"secret_ref": "groq__free_project"}
+    profiles = {
+        name: replace(p, **custom) if p.provider == "groq" else p
+        for name, p in gateway.catalog.credentials.items()
+    }
+    gateway.catalog = replace(gateway.catalog, credentials=profiles)
+    page = dash.get("/admin/keys").text
+    card = page.split('id="groq"')[1].split("</section>")[0]
+    assert "Used by" in card and "fast" in card

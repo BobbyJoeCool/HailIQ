@@ -49,7 +49,7 @@ nav a[aria-current=page] { font-weight: 650; text-decoration: none; color: var(-
 .card header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 .card h2 { margin: 0; font-size: 1rem; }
 .card label { margin-top: .5rem; font-size: .9rem; }
-.row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.row { display: flex; gap: .5rem; align-items: center; }
 .row input { flex: 1; }
 .row button { margin-top: 0; white-space: nowrap; }
 .pill { font-size: .8rem; padding: .1rem .5rem; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }

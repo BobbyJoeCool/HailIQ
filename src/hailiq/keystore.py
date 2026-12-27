@@ -201,23 +201,25 @@ class KeyStore:
         """
         return self._entries.get(provider, {}).get("detail")
 
-    def same_key_elsewhere(self, slot: str, value: str) -> str | None:
-        """Find another slot of the same provider that already holds this key.
+    def refuse_duplicate(self, slot: str, value: str, entries: dict | None = None) -> None:
+        """Refuse a key that another slot of the same provider already holds.
 
-        A key in both a free and a paid slot would defeat keeping the two apart.
+        One key in both a free and a paid slot would defeat keeping the two apart.
 
         Args:
             slot: Slot the key is meant for.
             value: Cleaned key.
+            entries: Entries to check against; defaults to the ones in memory.
 
-        Returns:
-            The other slot's name, or None.
+        Raises:
+            KeyStoreError: Another slot holds this key.
         """
-        for other, entry in self._entries.items():
+        for other, entry in (self._entries if entries is None else entries).items():
             same_provider = secret_provider(other) == secret_provider(slot)
             if other != slot and same_provider and entry["key"] == value:
-                return other
-        return None
+                raise KeyStoreError(
+                    f"This key is already in {other}. Free and paid use need separate keys."
+                )
 
     def identities(self) -> dict[str, bytes]:
         """Fingerprint current credential values for change detection.
@@ -346,13 +348,16 @@ class KeyStore:
             detail: Extra value for a provider in KEY_DETAILS; ignored for the others.
 
         Raises:
-            KeyStoreError: The slot, key or extra value is invalid.
+            KeyStoreError: The slot, key or extra value is invalid, or another slot of the
+                provider holds the same key.
             OSError: The change could not be written.
         """
         value = clean_key(provider, value)
         extra = clean_detail(provider, detail)
         with self._write_lock, _locked(self.path.with_name(self.path.name + ".lock")):
             entries = _parse(self.path)
+            # Checked again here, on what is on disk now: two saves can overlap.
+            self.refuse_duplicate(provider, value, entries)
             entries[provider] = {"key": value, "changed_at": _now()}
             if extra is not None:
                 entries[provider]["detail"] = extra

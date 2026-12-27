@@ -36,15 +36,17 @@ the main one can stay free.</p>
     </p>
     <form method="post" action="/admin/keys/{{ row.provider }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
+      {% if row.detail_label %}
+      <label for="detail-{{ row.provider }}">{{ row.detail_label }}</label>
+      <div class="row">
+        <input id="detail-{{ row.provider }}" name="detail" type="text" autocomplete="off"
+               spellcheck="false" required maxlength="64" value="{{ row.detail or '' }}">
+      </div>
+      {% endif %}
       <label for="key-{{ row.provider }}">{% if row.is_set %}Replace key{% else %}Set key{% endif %}</label>
       <div class="row">
         <input id="key-{{ row.provider }}" name="key" type="password" autocomplete="off"
                spellcheck="false" required maxlength="512">
-        {% if row.detail_label %}
-        <input name="detail" type="text" autocomplete="off" spellcheck="false" required
-               maxlength="64" placeholder="{{ row.detail_label }}"
-               aria-label="{{ row.provider }} {{ row.detail_label }}" value="{{ row.detail or '' }}">
-        {% endif %}
         <button type="submit">{{ "Save" if row.provider == "nvidia_nim" else "Test and save" }}</button>
       </div>
     </form>

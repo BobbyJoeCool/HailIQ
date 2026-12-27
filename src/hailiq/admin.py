@@ -678,7 +678,9 @@ async def keys_page(
             gw.catalog.credentials[e.credential].secret_ref if e.credential else e.provider
             for e in entries
         )
-        for slot in dict.fromkeys(slots):
+        # A custom slot (deploy/OPERATIONS.md) has no card, so its provider's card lists it.
+        shown = (slot if slot in KEY_SLOTS else secret_provider(slot) for slot in slots)
+        for slot in dict.fromkeys(shown):
             used_by.setdefault(slot, []).append(alias)
     rows = [
         {
@@ -764,10 +766,7 @@ async def set_key(
     try:
         value = clean_key(provider, form.get("key", ""))
         detail = clean_detail(provider, form.get("detail", ""))
-        if other := request.app.state.settings.keystore.same_key_elsewhere(provider, value):
-            raise KeyStoreError(
-                f"This key is already in {other}. Free and paid use need separate keys."
-            )
+        request.app.state.settings.keystore.refuse_duplicate(provider, value)
     except KeyStoreError as exc:
         await audit(request, "key_set", "invalid", provider)
         return await keys_page(
@@ -787,6 +786,11 @@ async def set_key(
         )
     try:
         request.app.state.settings.keystore.set(provider, value, detail or "")
+    except KeyStoreError as exc:  # the file changed while the provider was being asked
+        await audit(request, "key_set", "invalid", provider)
+        return await keys_page(
+            request, session, error=str(exc), error_provider=provider, status=409
+        )
     except OSError as exc:
         await audit(request, "key_set", "write_failed", provider)
         log.error("Key for %s not saved: %s", provider, type(exc).__name__)
