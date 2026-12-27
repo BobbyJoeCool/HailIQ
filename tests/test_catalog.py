@@ -28,6 +28,8 @@ def test_example_catalog_is_valid():
     assert {"whisper", "scribe"} <= set(catalog.transcription)
     assert all(e.tools for e in catalog.aliases["agent"])
     policies = {e.provider: e.data for e in catalog.models()}
+    # Per entry: Venice also lists models that other companies run, which would be may-train.
+    assert policies.pop("venice") == "no-train"
     assert policies == {
         "groq": "no-train",
         "openai": "no-train",

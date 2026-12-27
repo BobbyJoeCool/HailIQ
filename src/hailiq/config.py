@@ -60,11 +60,15 @@ PROVIDER_KEY_FIELDS = {
     "nvidia_nim": "nvidia_nim_api_key",
     "openai": "openai_api_key",
     "elevenlabs": "elevenlabs_api_key",
+    "venice": "venice_api_key",
 }
+
+# Providers LiteLLM has no adapter for, but whose API follows OpenAI's: where to send the call.
+OPENAI_COMPATIBLE = {"venice": "https://api.venice.ai/api/v1"}
 
 # Providers whose key the dashboard can store, but that HailIQ can't send requests to yet.
 # models.yaml can't use them. Move one to PROVIDER_KEY_FIELDS when its calls are supported.
-KEY_ONLY_PROVIDERS = ("azure", "cloudflare", "deepgram", "deepinfra", "speechify", "venice")
+KEY_ONLY_PROVIDERS = ("azure", "cloudflare", "deepgram", "deepinfra", "speechify")
 
 # Every key the dashboard manages. A "__paid" slot holds a second key for a provider whose main
 # key must stay free: models.yaml picks it with `secret_ref: openrouter__paid`.
@@ -103,6 +107,7 @@ PROVIDER_MODEL_LISTS = {
     "cerebras": "https://api.cerebras.ai/v1/models",
     "nvidia_nim": "https://integrate.api.nvidia.com/v1/models",
     "openai": "https://api.openai.com/v1/models",
+    "venice": "https://api.venice.ai/api/v1/models?type=text",
 }
 
 # Where the dashboard test-calls a pasted key before saving it. A GET that needs a valid key
@@ -142,6 +147,7 @@ class Settings(BaseSettings):
     nvidia_nim_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     elevenlabs_api_key: SecretStr | None = None
+    venice_api_key: SecretStr | None = None
 
     hailiq_config_dir: Path = Path("config")
     hailiq_apps_path: Path | None = None

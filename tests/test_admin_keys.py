@@ -451,7 +451,6 @@ ACCOUNT = "0123456789abcdef0123456789abcdef"
         ("deepgram", None, "https://api.deepgram.com/v1/projects"),
         ("deepinfra", None, "https://api.deepinfra.com/v1/openai/models"),
         ("speechify", None, "https://api.speechify.ai/v1/voices"),
-        ("venice", None, "https://api.venice.ai/api/v1/api_keys/rate_limits"),
     ],
 )
 def test_key_for_a_later_provider_is_checked_and_stored(dash, settings, fake, slot, detail, url):

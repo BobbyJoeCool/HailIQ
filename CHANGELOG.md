@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- Chat through Venice: `venice/<model>` entries in `models.yaml` (a key alone was stored before).
+  They need a `price`, since LiteLLM has none. Venice's own system prompt and web search are
+  turned off. Tag an entry `no-train` only if Venice lists the model as private.
+- `min_p` and `repetition_penalty` on chat requests, passed to Venice and left out elsewhere.
 - The weekly model report on the dashboard: Overview shows the newest run's outcome with each
   failing model and why, and a Models page has the full report. It updates each time
   `hailiq-watch-models` runs, and says so when a weekly run was missed.

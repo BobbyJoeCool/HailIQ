@@ -23,6 +23,11 @@ PASSTHROUGH_PARAMS = (
     "user",
 )
 
+# Sampling options outside the OpenAI format that open models understand. Only providers known to
+# take them get them (providers.complete); for any other they are left out, since they only tune
+# the wording and a fallback must still be able to answer.
+SAMPLER_PARAMS = ("min_p", "repetition_penalty")
+
 # OpenAI parameters that change what comes back. HailIQ can't honour them across its
 # providers, so it refuses them rather than quietly returning something different.
 UNSUPPORTED_PARAMS = (
@@ -85,6 +90,8 @@ class ChatCompletionRequest(BaseModel):
     n: int | None = Field(None, ge=1, le=MAX_N)
     max_tokens: int | None = Field(None, ge=1)
     max_completion_tokens: int | None = Field(None, ge=1)
+    min_p: float | None = Field(None, ge=0, le=1)
+    repetition_penalty: float | None = Field(None, gt=0, le=2)
     tools: list[dict[str, Any]] | None = Field(None, max_length=128)
     # HailIQ-specific. Fall back to the X-HailIQ-* headers, then the app's defaults.
     mode: Literal["free", "free-first", "paid"] | None = None
@@ -176,4 +183,4 @@ class ChatCompletionRequest(BaseModel):
             Provider options with gateway and request framing fields removed.
         """
         data = self.model_dump(exclude_none=True)
-        return {k: data[k] for k in PASSTHROUGH_PARAMS if k in data}
+        return {k: data[k] for k in (*PASSTHROUGH_PARAMS, *SAMPLER_PARAMS) if k in data}

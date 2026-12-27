@@ -33,6 +33,10 @@ providers:
   groq:   { data: no-train }
   openai: { data: no-train }
   gemini: { data: may-train }
+  # Venice's list (GET /api/v1/models) marks each model. private: prompts aren't kept after the
+  # request. anonymized: another company runs it and sees the prompt, though not whose it is.
+  # So may-train by default, and data: no-train only on entries it lists as private.
+  venice: { data: may-train }
   # ElevenLabs needs a credit plan: HailIQ checks what's left this month before each upload.
   elevenlabs: { data: may-train, credits_per_minute: 66.7, reserve_minutes: 5 }
 
@@ -41,6 +45,7 @@ credentials:
   gemini_free: { provider: gemini, secret_ref: gemini, require_hard_zero_overage: true }
   elevenlabs_free: { provider: elevenlabs, secret_ref: elevenlabs, require_hard_zero_overage: true }
   openai_paid: { provider: openai, secret_ref: openai }
+  venice_paid: { provider: venice, secret_ref: venice }
 
 # Order matters: HailIQ tries each model in turn. Model IDs change often, so check these
 # against each provider's list before using them.
@@ -62,6 +67,11 @@ aliases:
   agent:
     - { model: groq/openai/gpt-oss-120b, tier: free, credential: groq_free, tools: true }
     - { model: gemini/gemini-3.5-flash-lite, tier: free, credential: gemini_free, tools: true }
+
+  # Only Venice here, so an app that asks for it knows where its text goes. Venice models need a
+  # price: LiteLLM has none for them.
+  venice:
+    - { model: venice/venice-uncensored-1-2, tier: paid, credential: venice_paid, data: no-train, price: { input: 0.10, output: 0.45 } }
 
 # Audio to text: POST /v1/audio/transcriptions. These aliases take audio only; chat aliases
 # above take messages only. Paid transcription models aren't supported yet.

@@ -10,6 +10,8 @@ from typing import Any
 import litellm
 
 from .catalog import ModelEntry
+from .config import OPENAI_COMPATIBLE
+from .schemas import SAMPLER_PARAMS
 
 log = logging.getLogger(__name__)
 litellm.telemetry = False
@@ -288,8 +290,22 @@ async def complete(
         "api_key": api_key,
         "timeout": timeout_s,
         "num_retries": 0,
-        **params,
+        **{k: v for k, v in params.items() if k not in SAMPLER_PARAMS},
     }
+    if entry.provider in OPENAI_COMPATIBLE:
+        # LiteLLM's OpenAI adapter, pointed at this provider. It takes the model's own name.
+        kwargs["model"] = "openai/" + entry.model.split("/", 1)[1]
+        kwargs["api_base"] = OPENAI_COMPATIBLE[entry.provider]
+    if entry.provider == "venice":
+        # Venice adds its own system prompt unless told not to, and can search the web with the
+        # user's words. An app gets only what it asked for.
+        kwargs["extra_body"] = {
+            "venice_parameters": {
+                "include_venice_system_prompt": False,
+                "enable_web_search": "off",
+            },
+            **{k: params[k] for k in SAMPLER_PARAMS if k in params},
+        }
     if entry.provider == "openrouter" and entry.price:
         # OpenRouter picks among many hosts with different prices. Refuse any that charge more
         # than models.yaml says, because the spending cap reserves money at that price.
