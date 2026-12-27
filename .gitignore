@@ -44,5 +44,10 @@ CLAUDE.md
 config/apps.yaml
 config/apps.yaml.lock
 
+# Model catalog: kept private (config/models.example.yaml shows the shape).
+# The second line covers the copies deploy/push-models.sh makes.
+config/models.yaml
+config/models.yaml.*
+
 # Local Codex review instructions (not committed)
 /AGENTS.md
