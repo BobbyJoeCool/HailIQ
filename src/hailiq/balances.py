@@ -457,6 +457,11 @@ class BalanceBook:
                 )
             except TimeoutError:
                 balance = Balance(provider, "check_failed", checked_at=_iso(now))
+            except Exception as exc:
+                # One provider's surprise must not take down the whole report. Only the error's
+                # type is logged: its message could hold the key or the provider's text.
+                log.warning("Balance check for %s raised %s", provider, type(exc).__name__)
+                balance = Balance(provider, "check_failed", checked_at=_iso(now))
             if balance.status != "ok":
                 log.warning(
                     "Balance check for %s: %s (HTTP %s)",

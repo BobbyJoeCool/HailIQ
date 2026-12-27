@@ -1002,3 +1002,42 @@ def test_undecodable_balance_reply_is_a_failed_check(clock, slot):
 
     balance = read(BalanceBook(clock), slot, nested)
     assert (balance.status, balance.http_status) == ("check_failed", 200)
+
+
+@pytest.mark.parametrize("slot", sorted(balances.READERS))
+def test_a_key_that_cannot_be_sent_is_a_failed_check(fake, clock, caplog, slot):
+    """Fail only the row of a key that doesn't fit in a header, and never log the key.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        caplog: Pytest log capture fixture.
+        slot: Key slot to read.
+    """
+    balance = read(BalanceBook(clock), slot, fake, key="secret\u201dkey")
+    assert (balance.status, balance.remaining, balance.http_status) == ("check_failed", None, None)
+    assert fake.calls == []
+    assert "UnicodeEncodeError" in caplog.text and "secret" not in caplog.text
+
+
+def test_one_bad_key_leaves_the_other_rows(api, dash, settings, fake, monkeypatch):
+    """Keep the report and the page working when one stored key can't be sent.
+
+    Args:
+        api: API client.
+        dash: Signed-in dashboard client.
+        settings: Isolated gateway settings and temporary data paths.
+        fake: Stub provider with configurable responses and captured requests.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+    key_for = type(settings).key_for
+    monkeypatch.setattr(
+        type(settings),
+        "key_for",
+        lambda self, slot: "bad\u201dkey" if slot == "speechify" else key_for(self, slot),
+    )
+    rows = by_provider(api.get("/balances", headers=auth(ADMIN_KEY)).json())
+    assert rows["speechify"]["status"] == "check_failed"
+    assert rows["openrouter"]["remaining"] == 7.5
+    page = dash.get("/admin/balances")
+    assert page.status_code == 200 and "$7.50" in page.text
