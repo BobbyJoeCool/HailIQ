@@ -5,9 +5,10 @@ own voice, so a fallback answers with that provider's version of the same voice.
 audio are never logged or stored.
 """
 
+import struct
 import unicodedata
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from xml.sax.saxutils import escape
 
 from . import media
@@ -22,6 +23,10 @@ FORMATS = {
     "wav": "audio/wav",
     "pcm": "audio/pcm",  # bare samples: 24 kHz, 16-bit, mono
 }
+
+# Providers that don't know a WAV's length yet write 0x7FFF0000 or 0xFFFFFFFF. A real length
+# can't be this big (2 GB), because media.py refuses replies far smaller than that.
+_WAV_PLACEHOLDER = 0x7FFF0000
 
 
 @dataclass(frozen=True)
@@ -380,6 +385,38 @@ def units(entry: ModelEntry, speech: Speech, spoken: Spoken | None = None) -> fl
     return (characters(entry, speech) if billed is None else billed) / 1e6
 
 
+def _with_real_length(content: bytes) -> bytes:
+    """Replace the placeholder length in a WAV header with the real one.
+
+    Some providers write the header before they know how long the speech will be, and leave a
+    huge number there. Code that trusts the header then misreads the length.
+
+    Args:
+        content: Audio bytes.
+
+    Returns:
+        The same audio with its real lengths. The bytes are unchanged if this isn't a WAV file or
+        its length isn't a placeholder: a file that was cut short must keep saying so.
+    """
+    if content[:4] != b"RIFF" or content[8:12] != b"WAVE":
+        return content
+    # After those 12 bytes comes a list of chunks: a 4-letter name, a size (little-endian, 32-bit),
+    # then that many bytes. Others, such as the encoder's name, can come before the audio.
+    at = 12
+    while at + 8 <= len(content):
+        size = struct.unpack_from("<I", content, at + 4)[0]
+        if content[at : at + 4] == b"data":
+            if size < _WAV_PLACEHOLDER:
+                return content
+            fixed = bytearray(content)
+            # Both sizes count the bytes that follow them: the whole file's, then the audio's.
+            struct.pack_into("<I", fixed, 4, len(content) - 8)
+            struct.pack_into("<I", fixed, at + 4, len(content) - at - 8)
+            return bytes(fixed)
+        at += 8 + size + size % 2  # a chunk with an odd size has one byte of padding
+    return content
+
+
 async def call(entry: ModelEntry, speech: Speech, caller: media.Caller) -> Spoken:
     """Have a model read the text.
 
@@ -395,4 +432,7 @@ async def call(entry: ModelEntry, speech: Speech, caller: media.Caller) -> Spoke
         Exception: The provider refused or failed (see media.post).
     """
     voice = dict(entry.voices)[speech.voice]
-    return await ADAPTERS[entry.provider].send(entry, speech, voice, caller)
+    spoken = await ADAPTERS[entry.provider].send(entry, speech, voice, caller)
+    if speech.format == "wav":
+        return replace(spoken, content=_with_real_length(spoken.content))
+    return spoken
