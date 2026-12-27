@@ -866,3 +866,75 @@ def test_each_key_has_its_own_row_with_its_limit(api, dash, app, settings, ledge
     page = dash.get("/admin/balances").text
     assert "$5.00" in page and "$0.2500 used" in page
     assert "used right now" in page  # Venice's own word on the key
+
+
+SPEECHIFY = ("api.speechify.ai", "speechify", "/v1/workspaces/current/balance")
+DEEPINFRA = ("api.deepinfra.com", "deepinfra", "/payment/checklist")
+
+
+@pytest.mark.parametrize(
+    ("provider", "reply", "remaining", "note"),
+    [
+        (SPEECHIFY, {"available_usd": 88.62, "held_usd": 0}, 88.62, None),
+        (SPEECHIFY, {"available_usd": 0, "held_usd": 5}, 0.0, "$5.00 held"),
+        # Prepaid funds are negative, and usage since the last invoice comes off them.
+        (DEEPINFRA, {"stripe_balance": -28.65, "recent": 26.29}, 2.36, None),
+        (DEEPINFRA, {"stripe_balance": -10, "recent": 0, "suspended": False}, 10.0, None),
+        (DEEPINFRA, {"stripe_balance": -1, "recent": 1}, 0.0, None),
+        (DEEPINFRA, {"stripe_balance": 3, "recent": 1.5}, 0.0, "$4.50 owed"),
+        (DEEPINFRA, {"stripe_balance": -2, "recent": 0, "suspended": True}, 2.0, "suspended"),
+    ],
+)
+def test_speechify_and_deepinfra_credit(fake, clock, provider, reply, remaining, note):
+    """Read the dollars left, and note money that is held or owed.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        provider: Provider host, key slot and balance path.
+        reply: Scripted JSON reply.
+        remaining: Expected dollars left.
+        note: Text expected in the note, or None for no note.
+    """
+    host, slot, path = provider
+    fake.others[host] = {path: (200, reply)}
+    balance = read(BalanceBook(clock), slot, fake, key="k-abc")
+    assert (balance.status, balance.unit) == ("ok", "USD")
+    assert balance.remaining == pytest.approx(remaining)
+    assert balance.note is None if note is None else note in balance.note
+    assert [c.headers["authorization"] for c in fake.calls] == ["Bearer k-abc"]
+
+
+@pytest.mark.parametrize("provider", [SPEECHIFY, DEEPINFRA])
+@pytest.mark.parametrize(
+    ("http_status", "reply", "status"),
+    [
+        (401, {"error": ERROR_TEXT}, "auth_failed"),
+        (403, {"error": ERROR_TEXT}, "check_failed"),
+        (200, {}, "check_failed"),
+        (200, [], "check_failed"),
+        (200, {"available_usd": "9", "held_usd": 0}, "check_failed"),
+        (200, {"stripe_balance": -9}, "check_failed"),  # usage missing: the total would be a guess
+        (200, {"stripe_balance": -9, "recent": None}, "check_failed"),
+    ],
+)
+def test_speechify_and_deepinfra_never_guess(
+    fake, clock, caplog, provider, http_status, reply, status
+):
+    """Report a refused or odd reply as a failed check, without the provider's text.
+
+    Args:
+        fake: Stub provider with configurable responses and captured requests.
+        clock: Controllable test clock.
+        caplog: Pytest log capture fixture.
+        provider: Provider host, key slot and balance path.
+        http_status: Scripted HTTP status.
+        reply: Scripted JSON reply.
+        status: Expected outcome.
+    """
+    host, slot, path = provider
+    fake.others[host] = {path: (http_status, reply)}
+    balance = read(BalanceBook(clock), slot, fake)
+    assert (balance.status, balance.remaining) == (status, None)
+    assert balance.http_status == http_status
+    assert ERROR_TEXT not in caplog.text
