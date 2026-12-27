@@ -110,38 +110,64 @@ def slow_paid(monkeypatch):
     return calls
 
 
-def test_concurrent_paid_requests_cannot_overshoot_the_cap(settings, registry, ledger, slow_paid):
+def test_concurrent_paid_requests_cannot_overshoot_the_cap(settings, registry, ledger, monkeypatch):
     """Admit only as many overlapping paid requests as the budget can reserve.
 
     Args:
         settings: Isolated gateway settings and temporary data paths.
         registry: App registry with fixture credentials and policies.
         ledger: Isolated SQLite ledger used for the test records.
-        slow_paid: Stub that delays paid completions and records each call.
+        monkeypatch: Pytest fixture used to install the provider stub.
     """
     settings.hailiq_max_inflight_per_app = 50
     app = create_app(settings, registry, BIG, ledger)
+    calls = []
 
     async def go():
-        """Submit multiple paid requests at once against the same monthly ledger cap.
+        """Hold every admitted call open until the other requests have been refused.
+
+        A call that finished early would free its reservation and rightly let another one in, so
+        the count would depend on how fast the machine is.
 
         Returns:
             Responses from all admitted and refused requests.
         """
+        release = asyncio.Event()
+
+        async def acompletion(**kw):
+            """Answer only once the test says so.
+
+            Args:
+                **kw: Paid provider completion parameters.
+
+            Returns:
+                A completion reporting a small actual charge.
+            """
+            calls.append(kw)
+            await release.wait()
+            return fake_reply(kw["model"], {"prompt_tokens": 10, "completion_tokens": 10})
+
+        monkeypatch.setattr(litellm, "acompletion", acompletion)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
-            return await asyncio.gather(
-                *(
+            tasks = [
+                asyncio.create_task(
                     c.post("/v1/chat/completions", json=PAID_BODY, headers=auth(SCRIBE_KEY))
-                    for _ in range(10)
                 )
-            )
+                for _ in range(10)
+            ]
+            # Each reservation is ~$0.22: four fit under $1.00 at once, the rest are refused.
+            # The time limit only matters when too many get in, which the asserts then report.
+            give_up = asyncio.get_running_loop().time() + 20
+            while sum(t.done() for t in tasks) < 6 and asyncio.get_running_loop().time() < give_up:
+                await asyncio.sleep(0.01)
+            release.set()
+            return await asyncio.gather(*tasks)
 
     results = asyncio.run(go())
     codes = sorted(r.status_code for r in results)
-    # Each reservation is ~$0.22: four fit under $1.00 at once, the rest are refused.
     assert codes.count(200) == 4 and codes.count(402) == 6
-    assert len(slow_paid) == 4
+    assert len(calls) == 4
     assert pending_spend(ledger) == pytest.approx(0.0)  # all settled
     assert asyncio.run(ledger.month_spend()) < 0.001  # real cost was tiny
 
