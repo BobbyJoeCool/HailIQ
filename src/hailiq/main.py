@@ -12,6 +12,7 @@ import math
 import os
 import re
 import signal
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -186,8 +187,10 @@ def create_app(
                     if entry.tier == "paid":
                         if paid_room is None:
                             paid_room = await gw.ledger.paid_room(gw.catalog.monthly_paid_cap_usd)
-                            if paid_room:
+                            try:
                                 slot_spend = await gw.ledger.slot_spend()
+                            except sqlite3.Error:
+                                paid_room = False  # free models can still be ready
                         if not paid_room:
                             continue
                         try:

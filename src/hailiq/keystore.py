@@ -256,6 +256,19 @@ class KeyStore:
         """
         return self._entries.get(slot, {}).get("limit_usd")
 
+    def billing_state(self, slot: str) -> str:
+        """Describe a key's billing settings, to notice that they changed.
+
+        Args:
+            slot: Provider or named credential slot.
+
+        Returns:
+            Text that differs whenever Free, its confirmations or the limit differ.
+        """
+        entry = self._entries.get(slot, {})
+        state = [entry.get("free", False), entry.get("limit_usd"), entry.get("verified_free", {})]
+        return json.dumps(state, sort_keys=True)
+
     def set_billing(
         self,
         slot: str,

@@ -16,6 +16,8 @@
 #                        (optional, paid chat models) dollars per million tokens. Needed when
 #                        LiteLLM has no price for the model or lists it at $0, and for every
 #                        paid OpenRouter model, where it is also the most a host may charge.
+#                        If long prompts cost more, give the highest price: it is what the cap
+#                        reserves. The cost logged is the provider's own figure when it sends one.
 # tools: true            (optional) the model returns valid tool calls. Only these models get
 #                        requests that send tools. Set it from hailiq-check-models --tools.
 

@@ -241,6 +241,23 @@ def classify(exc: Exception, entry: ModelEntry) -> Failure:
     return fail("unexpected", True, None, 502, "provider_error", f"Calling {who} failed.")
 
 
+def _has_images(messages: list[dict[str, Any]]) -> bool:
+    """Tell whether a conversation carries any image.
+
+    Args:
+        messages: OpenAI-compatible conversation.
+
+    Returns:
+        Whether some message has an image part.
+    """
+    return any(
+        isinstance(part, dict) and part.get("type") == "image_url"
+        for message in messages
+        if isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+
+
 async def complete(
     entry: ModelEntry,
     messages: list[dict[str, Any]],
@@ -277,10 +294,11 @@ async def complete(
         # OpenRouter picks among many hosts with different prices. Refuse any that charge more
         # than models.yaml says, because the spending cap reserves money at that price.
         prompt, completion = entry.price
-        kwargs["extra_body"] = {
-            # request: 0 refuses hosts that add a fixed fee per call, which isn't reserved.
-            "provider": {"max_price": {"prompt": prompt, "completion": completion, "request": 0}}
-        }
+        # request: 0 refuses hosts that add a fixed fee per call, which isn't reserved.
+        ceiling = {"prompt": prompt, "completion": completion, "request": 0}
+        if _has_images(messages):
+            ceiling["image"] = 0  # the same, for a separate fee per image
+        kwargs["extra_body"] = {"provider": {"max_price": ceiling}}
     if stream:
         kwargs["stream"] = True
         kwargs["stream_options"] = {"include_usage": True}

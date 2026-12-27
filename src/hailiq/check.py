@@ -8,6 +8,7 @@ Transcription models get one second of silence instead of a prompt.
 
 import argparse
 import asyncio
+import contextlib
 import io
 import json
 import sqlite3
@@ -157,6 +158,10 @@ async def _check(
             admitted = False
         if not admitted:
             return ProbeResult("no paid budget available for this probe", outcome="cap_reached")
+        if not await _still_allowed(entry, settings, catalog, key, limit):
+            with contextlib.suppress(sqlite3.Error):  # it then stays booked, which is safe
+                await ledger.refuse_paid(reservation)
+            return ProbeResult("its key or limit just changed; run again", outcome="key_changed")
 
     t0 = time.monotonic()
     outcome, status = "client_disconnected", None
@@ -190,6 +195,36 @@ async def _check(
     ms = int((time.monotonic() - t0) * 1000)
     result = judge_tool_reply(reply) if tools and entry.kind == "chat" else "ok"
     return ProbeResult(result, ms, "ok" if result == "ok" else "tool_failed")
+
+
+async def _still_allowed(
+    entry: ModelEntry, settings: Settings, catalog: Catalog, key: str, limit: float | None
+) -> bool:
+    """Check a paid probe's key and limit again, just before sending it.
+
+    Reads the keys file afresh: the dashboard changes it from another process.
+
+    Args:
+        entry: Paid model about to be probed.
+        settings: Active provider key store.
+        catalog: Catalog containing the model's credential profile.
+        key: Credential the reservation was made for.
+        limit: Limit the reservation was checked against.
+
+    Returns:
+        Whether nothing changed.
+    """
+    store = settings.keystore
+    if store is None:
+        return True
+    try:
+        await asyncio.to_thread(store.reload)
+    except KeyStoreError:
+        return False
+    return (
+        route_key(entry, settings, catalog)[0] == key
+        and store.limit_for(key_slot(entry, catalog)) == limit
+    )
 
 
 async def _settle_probe(

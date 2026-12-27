@@ -651,8 +651,8 @@ def _known_provider(provider: str) -> str:
     return provider
 
 
-def _review_token(session: Session, slot: str, identity: bytes, routes: dict) -> str:
-    """Fingerprint what a billing form shows: the exact key and the free models it covers.
+def _review_token(session: Session, slot: str, identity: bytes, routes: dict, billing: str) -> str:
+    """Fingerprint what a billing form shows: the key, the models it covers and its settings.
 
     Args:
         session: Admin session; its CSRF token keys the hash, so the page gives away nothing
@@ -660,11 +660,13 @@ def _review_token(session: Session, slot: str, identity: bytes, routes: dict) ->
         slot: Key slot.
         identity: Digest of the key in the slot.
         routes: Free models that use the key, by credential profile.
+        billing: The key's current billing settings, so a form left open in another tab can't
+            bring back a Free tick that was withdrawn.
 
     Returns:
         A hex token to send with the form and compare on save.
     """
-    shown = json.dumps([slot, identity.hex(), routes], sort_keys=True).encode()
+    shown = json.dumps([slot, identity.hex(), routes, billing], sort_keys=True).encode()
     return hmac.new(session.csrf.encode(), shown, hashlib.sha256).hexdigest()
 
 
@@ -730,7 +732,13 @@ async def keys_page(
             "free_lapsed": k.free and k.provider in unconfirmed,
             "free_until": k.free_until,
             "free_models": sorted({m for models in routes[k.provider].values() for m in models}),
-            "review": _review_token(session, k.provider, identities[k.provider], routes[k.provider])
+            "review": _review_token(
+                session,
+                k.provider,
+                identities[k.provider],
+                routes[k.provider],
+                state.settings.keystore.billing_state(k.provider),
+            )
             if k.provider in identities
             else "",
             "limit": k.limit_usd,
@@ -889,10 +897,13 @@ async def set_billing(
     try:
         if identity is None:
             raise KeyStoreError("Set a key first.")
-        # A tick only counts for the key and the models that were on the page.
-        expected = _review_token(session, provider, identity, routes)
+        # A tick only counts for the key, the models and the settings that were on the page.
+        billing = state.settings.keystore.billing_state(provider)
+        expected = _review_token(session, provider, identity, routes, billing)
         if not hmac.compare_digest(form.get("review", "").encode(), expected.encode()):
-            raise KeyStoreError("The key or its models changed meanwhile. Check and try again.")
+            raise KeyStoreError(
+                "The key, its models or its settings changed meanwhile. Check and try again."
+            )
         # The box shows unticked once a confirmation has run out. Saving it that way must not
         # quietly let paid calls use a key that was marked Free.
         lapsed = any(

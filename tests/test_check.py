@@ -327,6 +327,41 @@ def test_rotated_free_credential_blocks_both_route_and_probe(client, settings, p
     assert {a["outcome"] for a in response.json()["error"]["attempts"]} == {"billing_unverified"}
 
 
+def test_paid_probe_stops_when_its_limit_changes(settings, ledger, provider, monkeypatch):
+    """Don't send a paid probe when the dashboard lowered its limit during the reservation.
+
+    Args:
+        settings: Isolated gateway settings and temporary data paths.
+        ledger: Isolated SQLite ledger used for the test records.
+        provider: Stub chat provider with a programmable response and call history.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+    from hailiq.keystore import KeyStore
+    from tests.conftest import OPENAI
+
+    real = ledger.reserve_paid
+
+    async def reserve_then_change(*args):
+        """Reserve, then lower the limit the way the server's own process would.
+
+        Args:
+            *args: The reservation's arguments.
+
+        Returns:
+            Whether the probe was admitted.
+        """
+        admitted = await real(*args)
+        other = KeyStore.open(settings.keys_file)
+        identity = other.identities()["openai"]
+        other.set_billing("openai", identity=identity, free=False, limit_usd=0.0, routes={})
+        return admitted
+
+    monkeypatch.setattr(ledger, "reserve_paid", reserve_then_change)
+    result = asyncio.run(check._check(OPENAI, settings, 30, catalog=CATALOG, ledger=ledger))
+    assert result.outcome == "key_changed" and provider.calls == []
+    assert asyncio.run(ledger.slot_spend())["openai"] == 0
+
+
 def test_paid_probe_respects_durable_cap(settings, ledger, provider):
     """A paid probe checks the same persistent budget as gateway traffic.
 

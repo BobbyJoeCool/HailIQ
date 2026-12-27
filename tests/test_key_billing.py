@@ -158,6 +158,53 @@ def test_openrouter_is_told_the_highest_price(client, provider):
     assert "extra_body" not in provider.calls[-1]
 
 
+def test_images_add_no_unreserved_fee(client, provider):
+    """Refuse OpenRouter hosts that charge separately for images, only when there are any.
+
+    Args:
+        client: Signed-in gateway client.
+        provider: Stub chat provider with a call history.
+    """
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    body = {
+        "model": "paid",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, image]}],
+        "mode": "paid",
+        "privacy": "open",
+    }
+    r = client.post("/v1/chat/completions", headers=auth(SCRIBE_KEY), json=body)
+    assert r.is_success, r.text
+    assert provider.calls[-1]["extra_body"]["provider"]["max_price"]["image"] == 0
+
+
+def test_health_survives_an_unreadable_key_spend(client, monkeypatch):
+    """Keep reporting free models as ready when spend per key can't be read.
+
+    Args:
+        client: Signed-in gateway client.
+        monkeypatch: Pytest fixture used to install isolated test replacements.
+    """
+
+    async def broken():
+        """Fail like a damaged log.
+
+        Raises:
+            sqlite3.Error: Always.
+        """
+        raise sqlite3.OperationalError("no such column")
+
+    gateway = client.app.state.gateway
+    gateway.catalog = replace(gateway.catalog, aliases={"paid": (PAID,), "fast": (GROQ,)})
+    registry = client.app.state.registry
+    caller = next(a for a in registry.apps() if a.paid_allowed)
+    paying = replace(caller, default_mode="free-first", default_privacy="open")
+    monkeypatch.setattr(registry, "apps", lambda: [paying])
+    assert client.get("/health").json()["aliases_available"] == 2
+    monkeypatch.setattr(gateway.ledger, "slot_spend", broken)
+    r = client.get("/health")
+    assert r.status_code == 200 and r.json()["aliases_available"] == 1
+
+
 def _catalog(**entry):
     """Parse a one-model catalog.
 
@@ -405,9 +452,9 @@ def test_a_paid_slot_cannot_be_marked_free(client, settings):
     assert not settings.keystore.is_free("openrouter__paid")
 
 
-@pytest.mark.parametrize("change", ["key", "models"])
+@pytest.mark.parametrize("change", ["key", "models", "withdrawn"])
 def test_free_only_covers_what_was_on_the_page(client, settings, change):
-    """Refuse a tick made while looking at an older key or an older list of models.
+    """Refuse a tick made while looking at an older key, list of models or settings.
 
     Args:
         client: Signed-in gateway client.
@@ -421,6 +468,12 @@ def test_free_only_covers_what_was_on_the_page(client, settings, change):
     review = re.search(r'name="review" value="([^"]*)"', card).group(1)
     if change == "key":  # within the same second, so its time alone can't tell them apart
         settings.keystore.set("openrouter", "sk-or-other-key-123456")
+    elif change == "withdrawn":  # ticked and unticked in another tab
+        assert save(client, "openrouter", free="1").is_redirect
+        page = client.get("/admin/keys").text
+        card = page.split('action="/admin/keys/openrouter/billing"')[1].split("</form>")[0]
+        review = re.search(r'name="review" value="([^"]*)"', card).group(1)
+        assert save(client, "openrouter").is_redirect
     else:
         gateway = client.app.state.gateway
         added = replace(OPENROUTER, model="openrouter/vendor/new:free")
