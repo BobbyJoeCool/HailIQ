@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Image editing through Cloudflare Workers AI, on its free allowance: models under `edit:` can be
+  `cloudflare/...`. The request needs a `size`, and the picture must be smaller than 512x512.
+
 ## 1.3.0 (Dec 27, 2026)
 
 ### Before you upgrade

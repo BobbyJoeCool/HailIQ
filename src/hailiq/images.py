@@ -75,10 +75,15 @@ def refusal(entry: ModelEntry, image: Image) -> tuple[str, str] | None:
     longest = MAX_PROMPTS.get(entry.provider, MAX_PROMPT)
     if len(image.prompt) > longest:
         return "input_too_long", f"{entry.provider} takes prompts up to {longest} characters."
-    if image.source is not None and image.size not in ("auto", *EDIT_RATIOS):
+    if image.source is None:
+        if entry.provider == "cloudflare" and image.size != "1024x1024":
+            return "image_options_unavailable", "cloudflare only makes 1024x1024 images."
+    elif entry.provider == "cloudflare":
+        # Left to itself it makes a fixed shape, not the source's, so the app has to choose.
+        if image.size == "auto":
+            return "image_options_unavailable", "cloudflare needs a size to edit into."
+    elif image.size not in ("auto", *EDIT_RATIOS):
         return "image_options_unavailable", f"{entry.provider} can't edit into {image.size}."
-    if entry.provider == "cloudflare" and image.size != "1024x1024":
-        return "image_options_unavailable", "cloudflare only makes 1024x1024 images."
     if entry.provider != "venice":
         if image.format:
             return "image_options_unavailable", f"{entry.provider} has no output_format setting."
@@ -138,7 +143,24 @@ async def _fetch(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes
         Exception: The provider refused or failed (see media.post).
     """
     name = entry.model.split("/", 1)[1]
-    if image.source is not None:  # Venice is the only provider in the edit section
+    if image.source is not None and entry.provider == "cloudflare":
+        width, height = image.size.split("x")
+        # Its edit models take a form, with up to four pictures numbered from 0.
+        reply = await media.post(
+            entry,
+            caller,
+            media.cloudflare_url(caller, name),
+            form={"prompt": image.prompt, "width": width, "height": height},
+            files={
+                "input_image_0": (
+                    "image",
+                    image.source,
+                    f"image/{file_format(image.source)}",
+                )
+            },
+        )
+        return _cloudflare_image(entry, reply)
+    if image.source is not None:  # Venice, the other provider in the edit section
         edit = {
             "model": name,
             "prompt": image.prompt,
@@ -155,10 +177,7 @@ async def _fetch(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes
     if entry.provider == "cloudflare":
         url = media.cloudflare_url(caller, name)
         reply = await media.post(entry, caller, url, json_body={"prompt": image.prompt})
-        if reply.content_type.startswith("image/"):  # some models send the file itself
-            return reply.content
-        result = reply.json(entry).get("result")
-        return media.decode(result.get("image") if isinstance(result, dict) else None, entry)
+        return _cloudflare_image(entry, reply)
 
     body = {
         "model": name,
@@ -175,6 +194,25 @@ async def _fetch(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes
     data = (await media.post(entry, caller, url, json_body=body)).json(entry).get("data")
     first = data[0] if isinstance(data, list) and data else None
     return media.decode(first.get("b64_json") if isinstance(first, dict) else None, entry)
+
+
+def _cloudflare_image(entry: ModelEntry, reply: media.Reply) -> bytes:
+    """Take the image out of either kind of answer Cloudflare's models give.
+
+    Args:
+        entry: Model that answered, for errors.
+        reply: Its answer.
+
+    Returns:
+        The image file, not checked yet.
+
+    Raises:
+        litellm.APIError: There is no image in the answer.
+    """
+    if reply.content_type.startswith("image/"):  # some models send the file itself
+        return reply.content
+    result = reply.json(entry).get("result")
+    return media.decode(result.get("image") if isinstance(result, dict) else None, entry)
 
 
 def file_format(content: bytes) -> str | None:

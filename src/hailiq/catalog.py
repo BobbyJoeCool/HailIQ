@@ -25,7 +25,7 @@ KIND_PROVIDERS = {
     "transcription": frozenset(PROVIDERS) - {"azure", "speechify", "venice"},
     "speech": frozenset({"azure", "cloudflare", "deepgram", "deepinfra", "speechify", "venice"}),
     "image": frozenset({"cloudflare", "deepinfra", "venice"}),
-    "edit": frozenset({"venice"}),
+    "edit": frozenset({"cloudflare", "venice"}),
     "design": frozenset({"deepinfra"}),
     "clone": frozenset({"deepinfra"}),
 }

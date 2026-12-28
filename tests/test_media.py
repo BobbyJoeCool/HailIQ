@@ -95,6 +95,7 @@ VENICE_IMAGE = picture("venice", "paint-a")
 DEEPINFRA_IMAGE = picture("deepinfra", "vendor/paint-b")
 CLOUDFLARE_IMAGE = picture("cloudflare", "@cf/vendor/paint-c")
 VENICE_EDIT = replace(picture("venice", "edit-a"), kind="edit")
+CLOUDFLARE_EDIT = replace(picture("cloudflare", "@cf/vendor/edit-b"), kind="edit")
 
 NOVA = ModelEntry(
     "deepgram/nova-x",
@@ -126,7 +127,7 @@ MEDIA_CATALOG = Catalog(
         "azure": (AZURE,),
     },
     image={"picture": (VENICE_IMAGE, DEEPINFRA_IMAGE), "edge-picture": (CLOUDFLARE_IMAGE,)},
-    edit={"repaint": (VENICE_EDIT,)},
+    edit={"repaint": (VENICE_EDIT,), "edge-repaint": (CLOUDFLARE_EDIT,)},
     monthly_paid_cap_usd=1.0,
     request_timeout_seconds=5,
 )
@@ -945,6 +946,43 @@ def test_venice_edit(api, web, settings, caplog):
     assert "aspect_ratio" not in sent and sent["safe_mode"] is True
 
 
+def test_cloudflare_edit(api, web, settings):
+    """Send Cloudflare the picture as a form, with the size it should make.
+
+    Args:
+        api: API client.
+        web: Fake internet.
+        settings: Settings naming the database.
+    """
+    web.answers["api.cloudflare.com"] = httpx.Response(200, json={"result": {"image": b64(JPEG)}})
+    r = repaint(api, model="edge-repaint", size="1024x1536")
+    assert r.status_code == 200
+    assert base64.b64decode(r.json()["data"][0]["b64_json"]) == JPEG
+    (request,) = web.calls
+    assert request.url.path == f"/client/v4/accounts/{ACCOUNT}/ai/run/@cf/vendor/edit-b"
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    for name, value in (("prompt", "a red kite"), ("width", "1024"), ("height", "1536")):
+        assert f'name="{name}"\r\n\r\n{value}\r\n'.encode() in request.content
+    assert b'name="input_image_0"' in request.content and PNG in request.content
+    assert b"Content-Type: image/png" in request.content
+    # Priced by area, like the pictures it makes from words.
+    assert logged(settings)["cost_usd"] == pytest.approx(0.02 * 1.5)
+
+
+def test_cloudflare_edit_limits(api, web):
+    """Refuse what Cloudflare's edit models have no setting for, before any call.
+
+    Args:
+        api: API client.
+        web: Fake internet.
+    """
+    for fields in ({}, {"size": "1024x1024", "output_format": "png"}, {"moderation": "low"}):
+        r = repaint(api, model="edge-repaint", **fields)
+        assert r.status_code == 400
+        assert r.json()["error"]["code"] == "image_options_unavailable"
+    assert web.calls == []
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -1514,6 +1552,7 @@ def test_example_catalog_has_every_kind():
     used = {(e.kind, e.provider) for e in catalog.models()}
     assert {("speech", p) for p in speech.ADAPTERS} <= used
     assert {("image", p) for p in ("venice", "deepinfra", "cloudflare")} <= used
+    assert {("edit", p) for p in ("venice", "cloudflare")} <= used
     assert {("transcription", p) for p in ("deepgram", "deepinfra", "cloudflare")} <= used
     assert {("chat", p) for p in ("venice", "deepinfra", "cloudflare")} <= used
 
