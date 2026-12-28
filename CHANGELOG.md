@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 (Dec 28, 2026)
+
+### Before you upgrade
+- **Free ready-made voices are off until you confirm them.** After upgrading, open the Provider keys
+  page and save the card of each free key (Azure, Cloudflare, ElevenLabs, Speechify) once more with
+  **Free** ticked, if that key can't be charged for any of the provider's voices. Models in
+  `models.yaml` keep working meanwhile.
 
 ### Added
 - Every ready-made voice of every provider: `GET /v1/audio/voices` reads them live from Azure,
@@ -8,8 +14,6 @@
   (language, gender, styles, tags, a preview), what it costs, and whether the calling app can use
   it. `POST /v1/audio/speech` speaks with one when `model` and `voice` are sent as listed, with an
   optional `style`. They don't have to be in `models.yaml`, and all of them count as `may-train`.
-  A Free confirmation made before this version doesn't cover them: save the key's card once more
-  with **Free** ticked.
 - Speech through ElevenLabs, with the voices in the account. It uses the plan's monthly credits
   and leaves the transcription reserve alone.
 - Image editing through Cloudflare Workers AI, on its free tier only: models under `edit:` can be
