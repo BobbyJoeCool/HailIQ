@@ -4,9 +4,11 @@ Providers are a scripted httpx.MockTransport. The lists have the shape the real 
 Dec 28, 2026, cut down to a few voices.
 """
 
+import asyncio
 import io
 import json
 import logging
+import time
 import wave
 import xml.etree.ElementTree as ET
 from dataclasses import replace
@@ -17,7 +19,8 @@ from fastapi.testclient import TestClient
 
 from hailiq import voicelist
 from hailiq.apps import App, AppRegistry, hash_key
-from hailiq.catalog import CredentialProfile, CreditPlan, ModelEntry
+from hailiq.billing import free_routes
+from hailiq.catalog import VOICE_PROVIDERS, CredentialProfile, CreditPlan, ModelEntry
 from hailiq.cooldown import Cooldowns
 from hailiq.main import create_app
 
@@ -33,7 +36,7 @@ CATALOG = replace(
     MEDIA_CATALOG,
     credentials={
         name: CredentialProfile(name.removesuffix("_free"), name.removesuffix("_free"), True)
-        for name in ("azure_free", "elevenlabs_free", "speechify_free")
+        for name in ("azure_free", "elevenlabs_free", "groq_free", "speechify_free")
     },
     aliases={"fast": (GROQ,)},
     transcription={"scribe": (SCRIBE,)},
@@ -263,6 +266,23 @@ def world():
     return Providers()
 
 
+def confirm(store, slot, catalog=CATALOG):
+    """Tick Free for a key, as the dashboard does.
+
+    Args:
+        store: Key store.
+        slot: Key slot.
+        catalog: Catalog that decides what the tick covers.
+    """
+    store.set_billing(
+        slot,
+        identity=store.identities()[slot],
+        free=True,
+        limit_usd=None,
+        routes=free_routes(slot, catalog),
+    )
+
+
 @pytest.fixture
 def store(settings):
     """Set a key for every provider that has voices.
@@ -278,7 +298,9 @@ def store(settings):
     store.set("cloudflare", "cloudflare-test-key-1234", ACCOUNT)
     for name in ("deepgram", "deepinfra", "elevenlabs", "speechify", "venice"):
         store.set(name, f"{name}-test-key-1234")
-    verify_catalog(settings, CATALOG)
+    for profile in CATALOG.credentials.values():
+        if profile.secret_ref in store.identities():
+            confirm(store, profile.secret_ref)
     return store
 
 
@@ -808,3 +830,222 @@ def test_elevenlabs_needs_a_credit_plan(make, world):
     r = say(api, "elevenlabs/eleven_v4", "ZF6FPAbjXT4488VcRRnw")
     assert r.status_code == 503 and r.json()["error"]["code"] == "no_credit_plan"
     assert not world.spoken()
+
+
+# --- what the operator confirmed, and what the provider reported ------------------------------
+
+
+def test_an_older_confirmation_doesnt_cover_voices(api, world, settings, store):
+    """Ask for a new tick instead of stretching one from before HailIQ listed voices.
+
+    Args:
+        api: API client.
+        world: Fake providers.
+        settings: Isolated gateway settings.
+        store: Key store.
+    """
+    verify_catalog(settings, CATALOG)  # confirms the catalog's models and nothing else
+    assert store.is_free("azure")
+    voices, _ = listed(api, provider="azure")
+    assert {v["reason"] for v in voices.values()} == {"billing_unverified"}
+    assert say(api, "azure/neural", "en-US-AvaNeural").status_code == 503
+    assert not world.spoken()
+    assert say(api, "azure", "guide").status_code == 200  # the alias goes on working
+    confirm(store, "azure")
+    assert say(api, "azure/neural", "en-US-AvaNeural").status_code == 200
+
+
+def test_every_reader_is_covered_by_the_confirmation():
+    """Keep the providers with a reader and the ones a Free tick asks about the same."""
+    assert tuple(voicelist.SOURCES) == VOICE_PROVIDERS
+
+
+def test_paid_speech_and_free_transcription_on_two_keys(make, world, store):
+    """Bill a voice the way models.yaml bills speech, whatever else the provider does for free.
+
+    Args:
+        make: Gateway builder.
+        world: Fake providers.
+        store: Key store.
+    """
+    store.set("deepgram__paid", "deepgram-paid-key-1234")
+    catalog = replace(
+        CATALOG,
+        credentials=CATALOG.credentials
+        | {
+            "deepgram_free": CredentialProfile("deepgram", "deepgram", True),
+            "deepgram_paid": CredentialProfile("deepgram", "deepgram__paid", False),
+        },
+        transcription=CATALOG.transcription
+        | {
+            "nova": (
+                ModelEntry(
+                    "deepgram/nova",
+                    "free",
+                    "may-train",
+                    kind="transcription",
+                    credential="deepgram_free",
+                ),
+            )
+        },
+        speech=CATALOG.speech
+        | {
+            "deep": (
+                ModelEntry(
+                    "deepgram/aura-2",
+                    "paid",
+                    "may-train",
+                    kind="speech",
+                    credential="deepgram_paid",
+                    unit_price=30.0,
+                    voices=(("guide", "thalia-en"),),
+                ),
+            )
+        },
+    )
+    confirm(store, "deepgram", catalog)
+    api = make(catalog)
+    voices, _ = listed(api, provider="deepgram")
+    agathe = voices["deepgram/aura-2", "agathe-fr"]
+    assert (agathe["tier"], agathe["price_per_million_characters"]) == ("paid", 30.0)
+    assert say(api, "deepgram/aura-2", "agathe-fr", mode="paid").status_code == 200
+    assert world.spoken()[0].headers["authorization"] == "Token deepgram-paid-key-1234"
+
+
+@pytest.mark.parametrize("price", [0, -1, None, "62.5", True, float("inf"), float("nan")])
+def test_a_price_that_isnt_one(price):
+    """Never take a voice's price from something that isn't a positive number.
+
+    Args:
+        price: What the provider listed.
+    """
+    voice = voicelist.Voice("venice/tts-orpheus", "leo", "Leo", price=price)
+    (kept,) = voicelist._tidy([voice]).values()
+    assert kept.price is None
+
+
+def test_a_zero_price_is_never_spoken_for_free(api, world):
+    """Refuse a paid voice whose provider lists it at $0.
+
+    Args:
+        api: API client.
+        world: Fake providers.
+    """
+    model = LISTS["api.venice.ai/api/v1/models"]["data"][0]
+    spec = model["model_spec"] | {"pricing": {"input": {"usd": 0}}}
+    world.lists["api.venice.ai/api/v1/models"] = {"data": [model | {"model_spec": spec}]}
+    assert listed(api)[0]["venice/tts-orpheus", "leo"]["reason"] == "no_price"
+    assert say(api, "venice/tts-orpheus", "leo").status_code == 503
+    assert not world.spoken()
+
+
+def test_an_old_price_is_not_used(make, world, clock):
+    """Show old voices when the list can't be read, but don't spend money at their old price.
+
+    Args:
+        make: Gateway builder.
+        world: Fake providers.
+        clock: Controllable clock.
+    """
+    api = make()
+    assert say(api, "venice/tts-orpheus", "leo").status_code == 200
+    assert say(api, "azure/neural", "en-US-AvaNeural").status_code == 200
+    clock.now += voicelist.KEEP_SECONDS
+    for address in LISTS:
+        world.lists[address] = httpx.Response(500)
+    voices, _ = listed(api)
+    leo = voices["venice/tts-orpheus", "leo"]
+    assert (leo["usable"], leo["reason"]) == (False, "no_price")
+    assert say(api, "venice/tts-orpheus", "leo").status_code == 503
+    assert say(api, "azure/neural", "en-US-AvaNeural").status_code == 200  # free has no price
+    assert len(world.spoken()) == 3
+
+
+def test_one_model_that_cant_be_read(api, world, clock):
+    """Go on with a provider's other models when the details of one can't be read.
+
+    Args:
+        api: API client.
+        world: Fake providers.
+        clock: Controllable clock.
+    """
+    address = "api.deepinfra.com/models/vendor/zero"
+    world.lists[address] = httpx.Response(404)
+    voices, status = listed(api, provider="deepinfra")
+    assert status == {"deepinfra": "partial"}
+    assert set(voices) == {("deepinfra/hexgrad/Kokoro-82M", "bf_emma")}
+    assert say(api, "deepinfra/hexgrad/Kokoro-82M", "bf_emma").status_code == 200
+    # HailIQ can't tell whether this voice exists, so it doesn't say that it doesn't.
+    r = say(api, "deepinfra/vendor/zero", "Vivian")
+    assert r.status_code == 503 and r.json()["error"]["code"] == "voice_list_unavailable"
+    world.lists[address] = LISTS[address]
+    clock.now += voicelist.RETRY_SECONDS
+    assert listed(api, provider="deepinfra")[1] == {"deepinfra": "ok"}
+
+
+def test_an_alias_with_the_name_of_a_listed_model(make, world):
+    """Mark listed voices that an alias of the same name hides.
+
+    Args:
+        make: Gateway builder.
+        world: Fake providers.
+    """
+    api = make(replace(CATALOG, speech=CATALOG.speech | {"azure/neural": (VENICE,)}))
+    voices, _ = listed(api, provider="azure")
+    assert {v["reason"] for v in voices.values()} == {"alias_has_this_name"}
+
+
+def test_elevenlabs_without_transcription(make, world, store):
+    """Speak with only a key, a credit plan and a free credential profile in models.yaml.
+
+    Args:
+        make: Gateway builder.
+        world: Fake providers.
+        store: Key store.
+    """
+    catalog = replace(CATALOG, transcription={})
+    confirm(store, "elevenlabs", catalog)
+    r = say(make(catalog), "elevenlabs/eleven_v4", "ZF6FPAbjXT4488VcRRnw")
+    assert r.status_code == 200, r.text
+
+
+def test_an_app_at_its_limit_waits_for_no_list(api, world):
+    """Turn a request away before reading a provider's list when the app has too many running.
+
+    Args:
+        api: API client.
+        world: Fake providers.
+    """
+    slots = api.app.state.gateway.slots
+    held = [slots.take("paid-app") for _ in range(slots.limit)]
+    assert say(api, "azure/neural", "en-US-AvaNeural").status_code == 429
+    assert not world.calls
+    for release in held:
+        release()
+
+
+def test_a_slow_list_counts_toward_the_deadline(make, world):
+    """Give up at the request's own deadline when a provider's list hangs.
+
+    Args:
+        make: Gateway builder.
+        world: Fake providers.
+    """
+    api = make(replace(CATALOG, total_timeout_seconds=0.2))
+
+    class Hanging(httpx.AsyncBaseTransport):
+        """A provider that never answers."""
+
+        async def handle_async_request(self, request):
+            """Wait far longer than the deadline.
+
+            Args:
+                request: Outgoing HTTP request.
+            """
+            await asyncio.sleep(30)
+
+    api.app.state.gateway.http = lambda: httpx.AsyncClient(transport=Hanging())
+    started = time.monotonic()
+    r = say(api, "azure/neural", "en-US-AvaNeural")
+    assert r.status_code == 503 and r.json()["error"]["code"] == "deadline"
+    assert time.monotonic() - started < 5

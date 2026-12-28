@@ -27,7 +27,7 @@ import anyio
 import httpx
 
 from . import images, media, providers, speech, transcribe, voices
-from .billing import key_slot, route_key
+from .billing import free_routes, key_slot, route_key
 from .catalog import Catalog, ModelEntry, load_catalog
 from .config import Settings, get_settings
 from .db import Attempt, Ledger, RequestRecord
@@ -462,7 +462,7 @@ def _verify_free(name: str) -> int:
         if profile is None or not profile.require_hard_zero_overage:
             raise KeyStoreError("Use a catalog profile that requires hard zero overage.")
         store = settings.attach_keystore()
-        models = [e.model for e in catalog.models() if e.credential == name and e.tier == "free"]
+        models = free_routes(profile.secret_ref, catalog).get(name, [])
         store.verify_free(profile.secret_ref, name, models)
     except (KeyStoreError, OSError) as exc:
         print(f"Could not record billing verification ({type(exc).__name__}).", file=sys.stderr)

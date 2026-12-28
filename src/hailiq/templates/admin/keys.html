@@ -71,6 +71,9 @@ the main one can stay free.</p>
         <ul class="small">{% for model in row.free_models %}<li>{{ model }}</li>{% endfor %}</ul>
       </details>
       {% endif %}
+      {% if row.voices_confirmed %}<p class="muted small">Also covers every ready-made voice the provider lists.</p>
+      {% elif row.voices_confirmed is false %}<p class="muted small">{% if row.free %}Doesn't cover the provider's ready-made voices yet. Save again with Free ticked{% else %}Ticking Free also covers every ready-made voice the provider lists. Tick it only{% endif %} if none of them can be charged either.</p>
+      {% endif %}
       {% if row.free and row.free_until %}<p class="muted small">Until {{ row.free_until[:10] }}. Save again to renew.</p>{% endif %}
       {% endif %}
       <label for="limit-{{ row.provider }}">Monthly limit in dollars{% if row.can_be_free %}, if not free{% endif %}</label>

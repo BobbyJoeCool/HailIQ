@@ -7,7 +7,7 @@ expire, so the alert job, the startup log and the dashboard can warn before free
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from .catalog import Catalog, ModelEntry
+from .catalog import VOICE_PROVIDERS, Catalog, ModelEntry
 from .config import Settings
 
 # Warn this many days before an approval expires: enough time to re-check the provider's
@@ -125,6 +125,21 @@ def key_slot(entry: ModelEntry, catalog: Catalog) -> str:
     return profile.secret_ref if profile else entry.provider
 
 
+def voices_route(provider: str) -> str:
+    """Name a provider's ready-made voices in a Free confirmation.
+
+    They aren't in models.yaml, so they get one line of their own. A confirmation from before
+    HailIQ listed voices doesn't have it, and so doesn't cover them.
+
+    Args:
+        provider: Provider identifier.
+
+    Returns:
+        The line, which can't be a real model ID.
+    """
+    return f"{provider}/*"
+
+
 def free_routes(slot: str, catalog: Catalog) -> dict[str, list[str]]:
     """List the free models a confirmation for one key has to cover.
 
@@ -133,7 +148,8 @@ def free_routes(slot: str, catalog: Catalog) -> dict[str, list[str]]:
         catalog: Active catalog.
 
     Returns:
-        Exact free model IDs by credential profile; empty when no free model uses the key.
+        Exact free model IDs by credential profile, and voices_route() for a provider with
+        ready-made voices. Empty when nothing free can use the key.
     """
     routes: dict[str, set[str]] = {}
     for entries in catalog.all_aliases().values():
@@ -143,6 +159,10 @@ def free_routes(slot: str, catalog: Catalog) -> dict[str, list[str]]:
             profile = catalog.credentials[entry.credential]
             if profile.secret_ref == slot and profile.require_hard_zero_overage:
                 routes.setdefault(entry.credential, set()).add(entry.model)
+    for name, profile in catalog.credentials.items():
+        listed = profile.provider in VOICE_PROVIDERS and profile.require_hard_zero_overage
+        if listed and profile.secret_ref == slot:
+            routes.setdefault(name, set()).add(voices_route(profile.provider))
     return {name: sorted(models) for name, models in routes.items()}
 
 
@@ -167,12 +187,8 @@ def route_key(entry: ModelEntry, settings: Settings, catalog: Catalog) -> tuple[
     if entry.tier == "free":
         if not profile or not profile.require_hard_zero_overage or settings.keystore is None:
             return None, "billing_unverified"
-        # Only this exact model, on this exact key, for as long as the confirmation lasts. A voice
-        # read from the provider's list isn't in the confirmation by name. It counts as covered by
-        # a catalog model on the same key, but only while the operator says that key can't be
-        # charged for anything.
-        if entry.approved_as and not settings.keystore.is_free(ref):
-            return None, "billing_unverified"
+        # Only this exact model, on this exact key, for as long as the confirmation lasts. The
+        # provider's ready-made voices are confirmed together, under a name of their own.
         approved = entry.approved_as or entry.model
         verified = settings.keystore.verified_free_key(ref, entry.credential, approved)
         if verified != key:

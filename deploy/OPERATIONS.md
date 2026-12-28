@@ -131,7 +131,8 @@ speech or image model also needs a `price` in `models.yaml` (see the comments in
 Record it by ticking **Free** on the key's card on the Provider keys page. That covers every free
 model that uses the key, takes effect at once, and makes HailIQ refuse paid calls with that key.
 It also covers every ready-made voice the provider lists (`GET /v1/audio/voices`), whether or not
-`models.yaml` names it, so tick it only for a key that can't be charged for anything.
+`models.yaml` names it, so tick it only for a key that can't be charged for those either. A
+confirmation from before HailIQ listed voices doesn't cover them until you save the card again.
 Unticking it turns those free models off. The command does the same for one profile:
 
 ```bash

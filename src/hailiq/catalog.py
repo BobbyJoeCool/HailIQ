@@ -42,6 +42,16 @@ PRICE_UNITS = {
 # Providers whose remaining monthly credits HailIQ can read (credits.py). A transcription model
 # from one of these needs a credit plan under providers:, so every upload is checked first.
 CREDIT_PROVIDERS = ("elevenlabs",)
+# Providers whose ready-made voices HailIQ can list (voicelist.py has a reader for each).
+VOICE_PROVIDERS = (
+    "azure",
+    "cloudflare",
+    "deepgram",
+    "deepinfra",
+    "elevenlabs",
+    "speechify",
+    "venice",
+)
 AUDIO_CAPABILITIES = {
     "elevenlabs": frozenset({"diarization", "num_speakers"}),
     "gemini": frozenset({"diarization"}),
@@ -102,8 +112,8 @@ class ModelEntry:
         price: Dollars per million input and output tokens, or None to use LiteLLM's prices.
         unit_price: Dollars per unit (PRICE_UNITS) of a paid model that isn't priced by token.
         voices: For speech, pairs of the voice name apps ask for and the provider's own name.
-        approved_as: For a free voice that isn't in models.yaml (voicelist.py), the catalog model
-            on the same key whose Free confirmation covers it.
+        approved_as: For a free listed voice (voicelist.py), the line of the key's Free
+            confirmation that covers it, instead of the model itself (billing.voices_route).
         credits_per_character: For speech at a provider with monthly credits, what a character uses.
     """
 

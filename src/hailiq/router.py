@@ -113,7 +113,7 @@ class Job:
         item: The upload, text or prompt of a request that isn't chat, kept only for the request.
         request_id: Request correlation identifier returned to the caller.
         only_provider: The one provider the app allows this request to go to, if it named one.
-        direct: The listed voice this request names (voicelist.py), instead of an alias.
+        listed: Whether the model is one from the providers' voice lists, not an alias.
     """
 
     app: App
@@ -128,7 +128,7 @@ class Job:
     item: providers.Item | None = None  # every kind but chat; never logged
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     only_provider: str | None = None
-    direct: ModelEntry | None = None
+    listed: bool = False
 
 
 @dataclass
@@ -182,7 +182,10 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
     """
     section = gw.catalog.section(job.kind)
     # A listed voice is the only candidate: another one would answer in a different voice.
-    entries = (job.direct,) if job.direct else section.get(job.alias)
+    if job.listed:
+        entries = (await voicelist.resolve(gw, job.item, job.alias),)
+    else:
+        entries = section.get(job.alias)
     if entries is None:
         names = ", ".join(sorted(section)) or "(none configured)"
         other = next((k for k in KINDS if job.alias in gw.catalog.section(k)), None)
@@ -536,11 +539,20 @@ async def run(gw: Gateway, job: Job, *, release_slot: Callable[[], None] | None 
     handed_to_stream = False
     try:
         try:
-            chosen = await candidates(gw, job)
-        except GatewayError as exc:
+            # Only a voice list that has to be read first can take long here.
+            with anyio.fail_after(max(0, deadline - time.monotonic())):
+                chosen = await candidates(gw, job)
+        except (GatewayError, TimeoutError) as exc:
+            if isinstance(exc, TimeoutError):
+                exc = GatewayError(
+                    503,
+                    "HailIQ ran out of time before it could send this request.",
+                    "api_error",
+                    "deadline",
+                )
             exc.headers |= _headers(job, None, attempts)
             await _save(gw, record("error", error=exc.code))
-            raise
+            raise exc from None
         result = await _try_models(gw, job, chosen, attempts, record, carry, deadline, release_slot)
         handed_to_stream = isinstance(result, StreamingResponse)
         return result

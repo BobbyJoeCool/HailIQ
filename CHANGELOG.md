@@ -8,6 +8,8 @@
   (language, gender, styles, tags, a preview), what it costs, and whether the calling app can use
   it. `POST /v1/audio/speech` speaks with one when `model` and `voice` are sent as listed, with an
   optional `style`. They don't have to be in `models.yaml`, and all of them count as `may-train`.
+  A Free confirmation made before this version doesn't cover them: save the key's card once more
+  with **Free** ticked.
 - Speech through ElevenLabs, with the voices in the account. It uses the plan's monthly credits
   and leaves the transcription reserve alone.
 - Image editing through Cloudflare Workers AI, on its free tier only: models under `edit:` can be

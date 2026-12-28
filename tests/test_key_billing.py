@@ -424,6 +424,46 @@ def test_free_tick_turns_free_models_on_and_off(client, settings, provider):
     assert "key_free" in client.get("/admin").text
 
 
+def test_free_tick_says_whether_it_covers_ready_made_voices(client, settings):
+    """Show that an older confirmation leaves out the provider's voices, until it is saved again.
+
+    Args:
+        client: Signed-in gateway client.
+        settings: Isolated gateway settings and temporary data paths.
+    """
+
+    def card(slot):
+        """Read one key's card.
+
+        Args:
+            slot: Key slot.
+
+        Returns:
+            Its HTML.
+        """
+        return client.get("/admin/keys").text.split(f'id="{slot}"')[1].split("</section>")[0]
+
+    speech = ModelEntry("azure/neural", "free", "may-train", kind="speech", credential="azure_free")
+    gateway = client.app.state.gateway
+    gateway.catalog = replace(
+        gateway.catalog,
+        credentials=gateway.catalog.credentials
+        | {"azure_free": CredentialProfile("azure", "azure", True)},
+        speech={"voice": (speech,)},
+    )
+    store = settings.keystore
+    store.set("azure", "azure-test-key-1234", "eastus")
+    assert "Ticking Free also covers every ready-made voice" in card("azure")
+    store.verify_free("azure", "azure_free", ["azure/neural"])  # as an older version did
+    before = card("azure")
+    assert " checked" in before and "Doesn't cover the provider's ready-made voices yet" in before
+    assert save(client, "azure", free="1").is_redirect
+    after = card("azure")
+    assert "Also covers every ready-made voice" in after and "azure/*" not in after
+    assert store.verified_free_key("azure", "azure_free", "azure/*")
+    assert "ready-made" not in card("openrouter")  # HailIQ lists no voices there
+
+
 def test_a_free_key_is_never_used_for_paid_calls(client, settings, provider):
     """Refuse a paid model whose key the operator marked as free.
 

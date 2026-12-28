@@ -12,6 +12,7 @@ Each list is kept for a day. Only provider names, counts and outcomes are logged
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterable
@@ -23,7 +24,7 @@ import httpx
 
 from . import speech
 from .apps import App
-from .billing import key_slot, route_key
+from .billing import route_key, voices_route
 from .catalog import Catalog, ModelEntry
 from .errors import GatewayError
 
@@ -36,6 +37,7 @@ DATA_POLICY = "may-train"
 KEEP_SECONDS = 24 * 3600
 RETRY_SECONDS = 60  # after a failed read, so a provider that is down isn't asked on every request
 READ_SECONDS = 25  # for one provider's whole list, however many pages it has
+CALL_SECONDS = 10  # for one call, so one that hangs leaves time for the rest
 MAX_LIST_BYTES = 16 * 1024 * 1024
 MAX_PAGES = 50
 # Names go back to the provider in a URL, JSON or markup, so odd ones are left out of the list.
@@ -109,6 +111,31 @@ class Reader:
         self.client = client
         self.headers = headers
         self.detail = detail
+        self.partial = False  # whether each() had to leave something out
+
+    async def each(self, requests: list[tuple[str, dict[str, Any]]]) -> list[Any]:
+        """Read several documents at once, doing without the ones that fail.
+
+        Args:
+            requests: Address and query parameters of each.
+
+        Returns:
+            Each decoded document, or None for one that couldn't be read. Sets `partial` then.
+
+        Raises:
+            ListError: None of them could be read.
+            httpx.HTTPError: None of them could be reached.
+        """
+        answers = await asyncio.gather(
+            *(self.get(url, **params) for url, params in requests), return_exceptions=True
+        )
+        failed = [a for a in answers if isinstance(a, BaseException)]
+        # Anything else that goes wrong is a mistake in HailIQ, and mustn't be hidden.
+        broken = next((e for e in failed if not isinstance(e, ListError | httpx.HTTPError)), None)
+        if broken or (failed and len(failed) == len(answers)):
+            raise broken or failed[0]
+        self.partial = self.partial or bool(failed)
+        return [None if isinstance(a, BaseException) else a for a in answers]
 
     async def get(self, url: str, **params: Any) -> Any:
         """Read one JSON document.
@@ -125,7 +152,7 @@ class Reader:
             httpx.HTTPError: The provider couldn't be reached.
         """
         async with self.client.stream(
-            "GET", url, headers=self.headers, params=params or None, timeout=READ_SECONDS
+            "GET", url, headers=self.headers, params=params or None, timeout=CALL_SECONDS
         ) as reply:
             if reply.status_code != 200:
                 refused = reply.status_code in (401, 403)
@@ -191,6 +218,19 @@ def _link(value: Any) -> str | None:
     """
     good = isinstance(value, str) and value.startswith("https://") and len(value) <= 1000
     return value if good else None
+
+
+def _amount(value: Any) -> float | None:
+    """Accept only a real, positive number as a price or a rate.
+
+    Args:
+        value: Whatever the provider sent.
+
+    Returns:
+        The number, or None for anything else: zero isn't a price HailIQ can count with.
+    """
+    number = isinstance(value, int | float) and not isinstance(value, bool)
+    return value if number and math.isfinite(value) and value > 0 else None
 
 
 async def _azure(read: Reader) -> list[Voice]:
@@ -269,8 +309,10 @@ async def _cloudflare(read: Reader) -> list[Voice]:
     base = f"https://api.cloudflare.com/client/v4/accounts/{read.detail}/ai/models"
     models = await read.get(f"{base}/search", task="Text-to-Speech", per_page=100)
     found = []
-    for m in models["result"]:
-        schema = await read.get(f"{base}/schema", model=m["name"])
+    schemas = await read.each([(f"{base}/schema", {"model": m["name"]}) for m in models["result"]])
+    for m, schema in zip(models["result"], schemas, strict=True):
+        if schema is None:
+            continue
         speakers = schema["result"]["input"].get("properties", {}).get("speaker", {}).get("enum")
         prices = [p["value"] for p in m.get("properties", []) if p.get("property_id") == "price"]
         price = next(
@@ -381,17 +423,19 @@ async def _deepinfra(read: Reader) -> list[Voice]:
         and MODEL_ID.fullmatch(m["model_name"])
         and not (m.get("deprecated") and m["deprecated"] <= time.time())
     ]
-    schemas = await asyncio.gather(
-        *(read.get(f"https://api.deepinfra.com/models/{m['model_name']}") for m in models)
+    schemas = await read.each(
+        [(f"https://api.deepinfra.com/models/{m['model_name']}", {}) for m in models]
     )
     found = []
     for m, schema in zip(models, schemas, strict=True):
+        if schema is None:
+            continue
         cents = (m.get("pricing") or {}).get("cents_per_input_chars")
         for kind, values in ((schema.get("in_schema") or {}).get("definitions") or {}).items():
             if not kind.endswith("Voice"):
                 continue
             for name in values.get("enum", []):
-                price = cents * 1e6 / 100 if cents else None
+                price = cents * 1e6 / 100 if _amount(cents) else None
                 found.append(_plain_voice(f"deepinfra/{m['model_name']}", name, price=price))
     return found
 
@@ -439,7 +483,7 @@ async def _elevenlabs(read: Reader) -> list[Voice]:
         for v in page["voices"]:
             about = v.get("labels") or {}
             for m in models:
-                rate = (m.get("model_rates") or {}).get("character_cost_multiplier")
+                rate = _amount((m.get("model_rates") or {}).get("character_cost_multiplier"))
                 found.append(
                     Voice(
                         f"elevenlabs/{m['model_id']}",
@@ -454,7 +498,7 @@ async def _elevenlabs(read: Reader) -> list[Voice]:
                         description=v.get("description"),
                         preview_url=v.get("preview_url"),
                         # Never count less than the provider might: an unknown rate is a full one.
-                        credits_per_character=rate if rate else 1.0,
+                        credits_per_character=rate or 1.0,
                     )
                 )
         if not page.get("has_more"):
@@ -519,6 +563,7 @@ def _tidy(voices: Iterable[Voice]) -> dict[tuple[str, str], Voice]:
             language=_text(v.language, 20),
             description=_text(v.description, 300),
             preview_url=_link(v.preview_url),
+            price=_amount(v.price),
         )
     return kept
 
@@ -529,7 +574,7 @@ class Listing:
 
     Attributes:
         provider: Provider identifier.
-        status: `ok`, `no_key`, or a ListError status.
+        status: `ok`, `partial` (some models couldn't be read), `no_key`, or a ListError status.
         voices: Voices by model and name. After a failed read, the ones from the read before.
         fetched_at: When the voices were read, in Unix time.
     """
@@ -539,48 +584,84 @@ class Listing:
     voices: dict[tuple[str, str], Voice] = field(default_factory=dict)
     fetched_at: float | None = None
 
+    @property
+    def current(self) -> bool:
+        """Tell whether the voices come from the last try, so their prices still hold.
 
-def _template(catalog: Catalog, provider: str) -> ModelEntry | None:
-    """Find the catalog model whose key and billing a provider's listed voices share.
+        Returns:
+            False for voices kept from an earlier read.
+        """
+        return self.status in ("ok", "partial")
 
-    A free one is preferred, and a speech model over another kind.
+
+def _account(catalog: Catalog, provider: str, model: str | None = None) -> tuple[str, str | None]:
+    """Decide which of a provider's keys a listed voice uses, and whether it is free there.
+
+    Follows what models.yaml says about the same speech model, else about another speech model,
+    else about anything else from the provider. Free comes first where both are listed.
 
     Args:
         catalog: Active catalog.
         provider: Provider identifier.
+        model: The voice's model; None asks for the provider in general.
 
     Returns:
-        The model, or None when the catalog uses nothing from this provider.
+        The tier, and the credential profile or None for the provider's own key slot.
     """
     mine = [e for es in catalog.all_aliases().values() for e in es if e.provider == provider]
     # False sorts before True.
-    return min(mine, key=lambda e: (e.tier != "free", e.kind != "speech"), default=None)
+    best = min(
+        mine,
+        key=lambda e: (
+            e.kind != "speech" or e.model != model,
+            e.kind != "speech",
+            e.tier != "free",
+        ),
+        default=None,
+    )
+    if best:
+        return best.tier, best.credential
+    # Nothing in the catalog uses the provider, but a free credential profile is enough.
+    for name, profile in catalog.credentials.items():
+        if profile.provider == provider and profile.require_hard_zero_overage:
+            return "free", name
+    return "paid", None
 
 
-def entry_for(catalog: Catalog, voice: Voice) -> ModelEntry:
+def entry_for(catalog: Catalog, voice: Voice, *, current: bool = True) -> ModelEntry:
     """Describe a listed voice as a model the router can send a request to.
 
     Args:
         catalog: Active catalog, which decides the key and whether it is free.
         voice: Listed voice.
+        current: Whether the voice comes from the last read. The provider's price may have changed
+            since an older one, so only the operator's own price counts then.
 
     Returns:
         An entry with this one voice.
     """
     provider = voice.model.split("/", 1)[0]
-    template = _template(catalog, provider)
-    free = template is not None and template.tier == "free"
-    known = next((e for e in catalog.models() if e.model == voice.model and e.unit_price), None)
+    tier, credential = _account(catalog, provider, voice.model)
+    free = tier == "free"
+    known = next(
+        (
+            e.unit_price
+            for es in catalog.speech.values()
+            for e in es
+            if e.model == voice.model and e.unit_price
+        ),
+        None,
+    )
     return ModelEntry(
         voice.model,
-        "free" if free else "paid",
+        tier,
         DATA_POLICY,
         kind="speech",
-        credential=template.credential if template else None,
+        credential=credential,
         # The operator's own price wins over the provider's list.
-        unit_price=None if free else (known.unit_price if known else voice.price),
+        unit_price=None if free else known or (voice.price if current else None),
         voices=((voice.voice, voice.voice),),
-        approved_as=template.model if free else None,
+        approved_as=voices_route(provider) if free else None,
         credits_per_character=voice.credits_per_character,
     )
 
@@ -596,6 +677,8 @@ def obstacle(gw: "Gateway", app: App, entry: ModelEntry) -> str | None:
     Returns:
         A short code, or None when it can.
     """
+    if entry.model in gw.catalog.speech:
+        return "alias_has_this_name"  # a request with this name goes to the alias
     if app.min_privacy == "no-train":
         return "privacy_below_app_minimum"
     if entry.tier == "paid" and not app.paid_allowed:
@@ -633,8 +716,9 @@ class VoiceLists:
         """
         # One read at a time: requests that arrive meanwhile wait for it and share the answer.
         async with self._locks.setdefault(provider, asyncio.Lock()):
-            template = _template(gw.catalog, provider)
-            slot = key_slot(template, gw.catalog) if template else provider
+            _, credential = _account(gw.catalog, provider)
+            profile = gw.catalog.credentials.get(credential) if credential else None
+            slot = profile.secret_ref if profile else provider
             key, detail = gw.settings.key_for(slot), gw.settings.detail_for(slot)
             if not key:
                 self._kept.pop(provider, None)
@@ -644,7 +728,7 @@ class VoiceLists:
             if kept and kept[0] == identity and self.clock() < kept[1]:
                 return kept[2]
             listing = await self._read(gw, provider, key, detail)
-            if listing.status != "ok" and kept and kept[0] == identity:
+            if not listing.current and kept and kept[0] == identity:
                 # An old list is better than none; its date and the status tell the app.
                 listing.voices, listing.fetched_at = kept[2].voices, kept[2].fetched_at
             wait = KEEP_SECONDS if listing.status == "ok" else RETRY_SECONDS
@@ -667,7 +751,8 @@ class VoiceLists:
         try:
             with anyio.fail_after(READ_SECONDS):
                 async with gw.http() as client:
-                    found = await source.read(Reader(client, source.headers(key), detail))
+                    reader = Reader(client, source.headers(key), detail)
+                    found = await source.read(reader)
             voices = _tidy(found)
             if not voices:
                 raise ListError("unexpected")
@@ -679,7 +764,8 @@ class VoiceLists:
             status = "unexpected"  # the reply doesn't have the shape it had when this was written
         else:
             log.info("Read %d voices from %s", len(voices), provider)
-            return Listing(provider, "ok", voices, self.clock())
+            status = "partial" if reader.partial else "ok"
+            return Listing(provider, status, voices, self.clock())
         log.warning("Couldn't read the voices from %s: %s", provider, status)
         return Listing(provider, status)
 
@@ -702,7 +788,7 @@ async def report(gw: "Gateway", app: App, providers: Iterable[str]) -> dict[str,
         checked: dict[str, tuple[ModelEntry, str | None]] = {}
         for v in listing.voices.values():
             if v.model not in checked:
-                entry = entry_for(gw.catalog, v)
+                entry = entry_for(gw.catalog, v, current=listing.current)
                 checked[v.model] = entry, obstacle(gw, app, entry)
             entry, why = checked[v.model]
             adapter = speech.ADAPTERS[listing.provider]
@@ -786,6 +872,14 @@ async def resolve(gw: "Gateway", item: speech.Speech, model: str) -> ModelEntry:
             "voice_list_unavailable",
         )
     voice = listing.voices.get((model, item.voice))
+    if voice is None and listing.status == "partial":
+        raise GatewayError(
+            503,
+            f"HailIQ couldn't read all voices of {provider}, and this one is not among those it "
+            "did, so nothing was sent.",
+            "api_error",
+            "voice_list_unavailable",
+        )
     if voice is None:
         raise refuse(
             f"{provider} lists no such voice for this model. See GET /v1/audio/voices.",
@@ -813,4 +907,4 @@ async def resolve(gw: "Gateway", item: speech.Speech, model: str) -> ModelEntry:
             "api_error",
             "no_credit_plan",
         )
-    return entry_for(gw.catalog, voice)
+    return entry_for(gw.catalog, voice, current=listing.current)

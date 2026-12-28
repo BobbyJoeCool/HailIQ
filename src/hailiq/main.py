@@ -456,9 +456,8 @@ def create_app(
             only = body.only_provider or _only(request)
             if only and only != body.model.split("/", 1)[0]:
                 raise _bad(f"This model is not from {only}, so nothing was sent.", "model")
-            entry = await voicelist.resolve(gw, item, body.model)
             job = media_job(body, item, request, caller, "speech")
-            return await router.run(gw, replace(job, direct=entry))
+            return await router.run(gw, replace(job, listed=True))
         if item.style:
             raise _bad("style works only with a voice from GET /v1/audio/voices", "style")
         return await router.run(gw, media_job(body, item, request, caller, "speech"))

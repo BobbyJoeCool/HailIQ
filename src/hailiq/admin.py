@@ -35,7 +35,7 @@ from . import __version__
 from . import keys as appkeys
 from .apps import MODES, PRIVACY_LEVELS, AppRegistry
 from .balances import BalanceBook, balances_report
-from .billing import free_routes, verification_issues
+from .billing import free_routes, verification_issues, voices_route
 from .catalog import secret_provider
 from .config import KEY_DETAILS, KEY_SLOTS
 from .cooldown import provider_key
@@ -649,6 +649,25 @@ def _known_provider(provider: str) -> str:
     return provider
 
 
+def _voices_confirmed(state: Any, slot: str, routes: dict[str, list[str]]) -> bool | None:
+    """Tell whether a key's Free confirmation covers the provider's ready-made voices.
+
+    Args:
+        state: Application state.
+        slot: Key slot.
+        routes: What a confirmation for the key has to cover, from free_routes().
+
+    Returns:
+        None when a confirmation of this key has no voices to cover.
+    """
+    route = voices_route(secret_provider(slot))
+    names = [name for name, models in routes.items() if route in models]
+    store = state.settings.keystore
+    if not names:
+        return None
+    return all(store.verified_free_key(slot, name, route) for name in names)
+
+
 def _review_token(session: Session, slot: str, identity: bytes, routes: dict, billing: str) -> str:
     """Fingerprint what a billing form shows: the key, the models it covers and its settings.
 
@@ -729,7 +748,12 @@ async def keys_page(
             "free": k.free and k.provider not in unconfirmed,
             "free_lapsed": k.free and k.provider in unconfirmed,
             "free_until": k.free_until,
-            "free_models": sorted({m for models in routes[k.provider].values() for m in models}),
+            "free_models": sorted(
+                {m for models in routes[k.provider].values() for m in models}
+                - {voices_route(secret_provider(k.provider))}
+            ),
+            # None when the key has no ready-made voices, else whether Free covers them yet.
+            "voices_confirmed": _voices_confirmed(state, k.provider, routes[k.provider]),
             "review": _review_token(
                 session,
                 k.provider,
