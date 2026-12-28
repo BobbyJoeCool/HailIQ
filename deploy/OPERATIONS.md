@@ -51,7 +51,21 @@ Voyager. If the disk is lost, paste the keys again from each provider's console.
 anywhere lock everyone out). Wait, or `docker compose restart hailiq`, which also signs out
 every session. The audit log on the overview page shows each sign-in and change.
 
-**Going back to an older version.** HailIQ versions from before the Azure, Cloudflare, Deepgram, DeepInfra, Speechify and Venice slots won't start if `data/provider-keys.json` holds one of those keys. Remove them on the Provider keys page first.
+**Going back to an older version.** Version 1.1.0 reads fewer keys and keeps two files in other
+places. Before checking it out:
+
+1. On the Provider keys page, remove every key 1.1.0 doesn't know, or it won't start: Azure,
+   Cloudflare, Deepgram, DeepInfra, Speechify, Venice, and the separate paid keys for OpenRouter
+   and Gemini.
+2. Stop HailIQ: `docker compose stop hailiq`.
+3. Copy `config/models.yaml` somewhere outside the checkout, and keep it private. Checking out
+   `v1.1.0` replaces it with the copy that version had in git.
+4. Copy the app registry back to where 1.1.0 looks for it. An older `config/apps.yaml` can hold
+   replaced keys or apps you have since turned off:
+   `sudo install -m 0600 -o 10001 data/apps/apps.yaml config/apps.yaml`
+
+Version 1.1.0 ignores app budgets, key limits and the Free checkbox, so all spending counts toward
+the one overall cap.
 
 ## App registry
 

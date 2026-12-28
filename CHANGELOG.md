@@ -3,14 +3,17 @@
 ## 1.2.0 (Dec 27, 2026)
 
 ### Before you upgrade
-- **Free models need a confirmation.** HailIQ uses a free model only when its key is marked Free,
-  which records that the provider can't bill you for it. Until you mark each free key on the
-  Provider keys page, its free models are skipped. The confirmation lasts 30 days, and
-  `hailiq-alert` warns before it runs out.
 - **Save `config/models.yaml` before pulling.** It is no longer in git, so pulling deletes it from
   an existing checkout. See "Model catalog" in `deploy/OPERATIONS.md`.
-- **Going back to 1.1.0:** first remove the keys of the six new providers on the dashboard. Older
-  versions don't start while the keys file holds them.
+- **Free models need two things, or they are skipped.** In `models.yaml`, each free model needs a
+  `credential` whose profile (under `credentials:`) has `require_hard_zero_overage: true`;
+  `config/models.example.yaml` shows how. Then, once you have checked that the provider can't
+  bill that key, tick Free for it on the Provider keys page. The confirmation lasts 30 days, and
+  `hailiq-alert` warns before it runs out.
+- **Every paid OpenRouter model needs a `price` in `models.yaml`,** or it is skipped. The price is
+  also the most HailIQ lets a host charge.
+- **Going back to 1.1.0 takes a few steps,** for the keys, the app registry and `models.yaml`. See
+  "Going back to an older version" in `deploy/OPERATIONS.md`.
 
 ### Added
 - Text to speech: `POST /v1/audio/speech` (OpenAI format) through Azure Speech, Cloudflare,
@@ -70,8 +73,9 @@
   audio request.
 - Audio uploads up to 25 MB (`HAILIQ_MAX_AUDIO_BYTES`); a larger file gets a 413
   `audio_too_large` that says to compress or split it. Chat keeps its 4 MB limit.
-- An upload whose name has no extension, or the wrong one, is sent under the format its first
-  bytes show, so a browser recording named `blob` isn't taken for a WAV.
+- An upload whose name has no extension HailIQ knows is sent under the format its first bytes
+  show, so a browser recording named `blob` isn't taken for a WAV. A wrong extension is corrected
+  only for WebM, MP4, Ogg, FLAC and WAV files.
 - The request log fills `audio_seconds` for transcriptions, and `/usage` totals it. No audio,
   file name or transcript text is stored.
 - `hailiq-check-models` probes transcription models with one second of silence.
@@ -101,8 +105,8 @@
 ### Changed
 - Paid calls set aside their worst-case cost in the database before they are sent. What has been
   spent or set aside still counts after a restart, and months follow UTC.
-- A paid model with no known price is skipped, since the cap can't cover it. LiteLLM lists some
-  paid OpenRouter models at $0; those need a `price` in `models.yaml`.
+- A paid model with no known price is skipped, since the cap can't cover it. Give it a `price` in
+  `models.yaml`.
 - A provider that answers 402 (out of credit) no longer ends the request: HailIQ tries the next
   model. A rejected paid key no longer pauses the free models of the same provider.
 - In Docker, the app registry lives at `data/apps/apps.yaml`, copied from `config/apps.yaml` on
