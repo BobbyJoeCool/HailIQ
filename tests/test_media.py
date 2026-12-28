@@ -48,6 +48,20 @@ PNG = b"\x89PNG\r\n\x1a\nfake"
 JPEG = b"\xff\xd8\xfffake"
 
 
+def png(width, height):
+    """Build the start of a PNG, which is all HailIQ reads.
+
+    Args:
+        width: Width in pixels.
+        height: Height in pixels.
+
+    Returns:
+        The signature and the header.
+    """
+    sides = width.to_bytes(4, "big") + height.to_bytes(4, "big")
+    return b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + sides + b"rest"
+
+
 def voice(provider, model, name, tier="paid", data="no-train", **extra):
     """Build a speech entry with one voice called `guide`.
 
@@ -95,6 +109,9 @@ VENICE_IMAGE = picture("venice", "paint-a")
 DEEPINFRA_IMAGE = picture("deepinfra", "vendor/paint-b")
 CLOUDFLARE_IMAGE = picture("cloudflare", "@cf/vendor/paint-c")
 VENICE_EDIT = replace(picture("venice", "edit-a"), kind="edit")
+CLOUDFLARE_EDIT = ModelEntry(
+    "cloudflare/@cf/vendor/edit-b", "free", "no-train", kind="edit", credential="cloudflare_free"
+)
 
 NOVA = ModelEntry(
     "deepgram/nova-x",
@@ -129,6 +146,14 @@ MEDIA_CATALOG = Catalog(
     edit={"repaint": (VENICE_EDIT,)},
     monthly_paid_cap_usd=1.0,
     request_timeout_seconds=5,
+)
+# Its Cloudflare key is a free one, which paid Cloudflare models may not use: hence its own catalog.
+FREE_EDITS = replace(
+    MEDIA_CATALOG,
+    credentials={"cloudflare_free": CredentialProfile("cloudflare", "cloudflare", True)},
+    speech={},
+    image={},
+    edit={"edge-repaint": (CLOUDFLARE_EDIT,), "either": (CLOUDFLARE_EDIT, VENICE_EDIT)},
 )
 
 
@@ -215,6 +240,27 @@ def api(settings, registry, ledger, clock, web):
         store.set(name, f"{name}-test-key-1234")
     verify_catalog(settings, MEDIA_CATALOG)
     app = create_app(settings, registry, MEDIA_CATALOG, ledger, Cooldowns(clock))
+    app.state.gateway.http = web.client
+    return TestClient(app)
+
+
+@pytest.fixture
+def free_api(api, settings, registry, ledger, clock, web):
+    """Create a gateway whose Cloudflare key may only be used for free edits.
+
+    Args:
+        api: Gateway whose setup stored the keys.
+        settings: Isolated gateway settings.
+        registry: App registry.
+        ledger: Isolated request log.
+        clock: Controllable clock for cooldowns.
+        web: Fake internet.
+
+    Returns:
+        An in-process API client.
+    """
+    verify_catalog(settings, FREE_EDITS)
+    app = create_app(settings, registry, FREE_EDITS, ledger, Cooldowns(clock))
     app.state.gateway.http = web.client
     return TestClient(app)
 
@@ -945,6 +991,91 @@ def test_venice_edit(api, web, settings, caplog):
     assert "aspect_ratio" not in sent and sent["safe_mode"] is True
 
 
+def test_cloudflare_edit(free_api, web, settings):
+    """Send Cloudflare the picture as a form, with the size it should make.
+
+    Args:
+        free_api: Gateway with free edits.
+        web: Fake internet.
+        settings: Settings naming the database.
+    """
+    web.answers["api.cloudflare.com"] = httpx.Response(200, json={"result": {"image": b64(JPEG)}})
+    source = png(340, 511)
+    r = repaint(free_api, source, model="edge-repaint", size="1024x1536")
+    assert r.status_code == 200
+    assert base64.b64decode(r.json()["data"][0]["b64_json"]) == JPEG
+    (request,) = web.calls
+    assert request.url.path == f"/client/v4/accounts/{ACCOUNT}/ai/run/@cf/vendor/edit-b"
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    for name, value in (("prompt", "a red kite"), ("width", "1024"), ("height", "1536")):
+        assert f'name="{name}"\r\n\r\n{value}\r\n'.encode() in request.content
+    assert b'name="input_image_0"' in request.content and source in request.content
+    assert b"Content-Type: image/png" in request.content
+    assert logged(settings)["cost_usd"] == 0
+
+
+def test_cloudflare_edit_limits(free_api, web):
+    """Refuse what Cloudflare's edit models have no setting for, before any call.
+
+    Args:
+        free_api: Gateway with free edits.
+        web: Fake internet.
+    """
+    square = {"size": "1024x1024"}
+    for content, fields, reason in (
+        (png(300, 300), {}, "needs a size"),
+        (png(300, 300), square | {"output_format": "png"}, "output_format"),
+        (png(300, 300), square | {"moderation": "low"}, "moderation"),
+        (png(300, 512), square, "under 512x512"),
+        (PNG, square, "under 512x512"),  # no size to be found in it
+    ):
+        r = repaint(free_api, content, model="edge-repaint", **fields)
+        assert r.status_code == 400
+        assert r.json()["error"]["code"] == "image_options_unavailable"
+        assert reason in r.json()["error"]["message"]
+    assert web.calls == []
+
+
+def test_a_large_picture_skips_cloudflare_only(free_api, web):
+    """Let the next model behind the alias edit what Cloudflare can't take.
+
+    Args:
+        free_api: Gateway with free edits.
+        web: Fake internet.
+    """
+    web.answers["api.venice.ai"] = httpx.Response(200, content=JPEG)
+    r = repaint(free_api, png(512, 512), model="either", size="1024x1024", mode="free-first")
+    assert r.status_code == 200 and r.json()["model"] == VENICE_EDIT.model
+    assert [c.url.host for c in web.calls] == ["api.venice.ai"]
+
+
+@pytest.mark.parametrize(
+    ("content", "sides"),
+    [
+        (png(300, 200), (300, 200)),
+        # An unrelated part and a padding byte come before the one with the size.
+        (
+            b"\xff\xd8\xff\xe0\x00\x04ab\xff\xff\xc2\x00\x11\x08\x00\xc8\x01\x2c\x03",
+            (300, 200),
+        ),
+        (b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\x2b\x01\0\xc7\0\0", (300, 200)),
+        (b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f\x2b\xc1\x31\0rest..", (300, 200)),
+        (b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a\x2c\x41\xc8\0", (300, 200)),
+        (JPEG, None),
+        (PNG, None),
+        (b"RIFF\0\0\0\0WEBPVP8X", None),
+    ],
+)
+def test_dimensions(content, sides):
+    """Read the size of each kind of picture an app may send.
+
+    Args:
+        content: Start of an image file.
+        sides: Width and height, or None when they aren't there.
+    """
+    assert images.dimensions(content) == sides
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -1492,6 +1623,11 @@ def test_error_explanations(body, message):
         ("image", {}, "needs price"),
         ("image", {"tier": "free", "price": {"image": 1}}, "only applies to paid"),
         ("transcription", {}, "needs price"),
+        (
+            "edit",
+            {"model": "cloudflare/x", "price": {"image": 0.01}},
+            "only edit images on the free",
+        ),
     ],
 )
 def test_bad_media_entries_are_refused(section, fields, message):
@@ -1514,6 +1650,7 @@ def test_example_catalog_has_every_kind():
     used = {(e.kind, e.provider) for e in catalog.models()}
     assert {("speech", p) for p in speech.ADAPTERS} <= used
     assert {("image", p) for p in ("venice", "deepinfra", "cloudflare")} <= used
+    assert {("edit", p) for p in ("venice", "cloudflare")} <= used
     assert {("transcription", p) for p in ("deepgram", "deepinfra", "cloudflare")} <= used
     assert {("chat", p) for p in ("venice", "deepinfra", "cloudflare")} <= used
 

@@ -135,6 +135,9 @@ image:
 
 # A picture and an instruction to a new picture: POST /v1/images/edits. price is per picture.
 edit:
+  # Cloudflare's takes pictures under 512x512, and needs a size in the request.
+  repaint-free:
+    - { model: cloudflare/@cf/black-forest-labs/flux-2-klein-4b, tier: free, credential: cloudflare_free }
   repaint:
     - { model: venice/qwen-edit-uncensored, tier: paid, credential: venice_paid, data: no-train, price: { image: 0.04 } }
 

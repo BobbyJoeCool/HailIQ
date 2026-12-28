@@ -25,7 +25,7 @@ KIND_PROVIDERS = {
     "transcription": frozenset(PROVIDERS) - {"azure", "speechify", "venice"},
     "speech": frozenset({"azure", "cloudflare", "deepgram", "deepinfra", "speechify", "venice"}),
     "image": frozenset({"cloudflare", "deepinfra", "venice"}),
-    "edit": frozenset({"venice"}),
+    "edit": frozenset({"cloudflare", "venice"}),
     "design": frozenset({"deepinfra"}),
     "clone": frozenset({"deepinfra"}),
 }
@@ -592,6 +592,9 @@ def _parse_section(
             if tier not in TIERS:
                 raise CatalogError(f"{where}: {model} tier must be one of {TIERS}")
             # A credit plan and a price per minute would count the same upload twice.
+            # Cloudflare also bills the picture sent in, which a price per finished picture misses.
+            if kind == "edit" and tier == "paid" and provider == "cloudflare":
+                raise CatalogError(f"{where}: {model} can only edit images on the free tier")
             if kind == "transcription" and tier == "paid" and provider in CREDIT_PROVIDERS:
                 raise CatalogError(
                     f"{where}: {model}: {provider} is used through its monthly credits, not as paid"

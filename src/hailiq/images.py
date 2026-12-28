@@ -32,6 +32,9 @@ EDIT_RATIOS = {
     "1024x1536": "2:3",
 }
 
+# Cloudflare's edit models take pictures with both sides under this many pixels.
+CLOUDFLARE_MAX_SOURCE = 512
+
 
 @dataclass(frozen=True)
 class Image:
@@ -75,10 +78,20 @@ def refusal(entry: ModelEntry, image: Image) -> tuple[str, str] | None:
     longest = MAX_PROMPTS.get(entry.provider, MAX_PROMPT)
     if len(image.prompt) > longest:
         return "input_too_long", f"{entry.provider} takes prompts up to {longest} characters."
-    if image.source is not None and image.size not in ("auto", *EDIT_RATIOS):
+    if image.source is None:
+        if entry.provider == "cloudflare" and image.size != "1024x1024":
+            return "image_options_unavailable", "cloudflare only makes 1024x1024 images."
+    elif entry.provider == "cloudflare":
+        # Left to itself it makes a fixed shape, not the source's, so the app has to choose.
+        if image.size == "auto":
+            return "image_options_unavailable", "cloudflare needs a size to edit into."
+        sides = dimensions(image.source)
+        # Checked here, so an alias with another model behind it goes on to that one.
+        if sides is None or max(sides) >= CLOUDFLARE_MAX_SOURCE:
+            limit = f"{CLOUDFLARE_MAX_SOURCE}x{CLOUDFLARE_MAX_SOURCE}"
+            return "image_options_unavailable", f"cloudflare only edits pictures under {limit}."
+    elif image.size not in ("auto", *EDIT_RATIOS):
         return "image_options_unavailable", f"{entry.provider} can't edit into {image.size}."
-    if entry.provider == "cloudflare" and image.size != "1024x1024":
-        return "image_options_unavailable", "cloudflare only makes 1024x1024 images."
     if entry.provider != "venice":
         if image.format:
             return "image_options_unavailable", f"{entry.provider} has no output_format setting."
@@ -138,7 +151,24 @@ async def _fetch(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes
         Exception: The provider refused or failed (see media.post).
     """
     name = entry.model.split("/", 1)[1]
-    if image.source is not None:  # Venice is the only provider in the edit section
+    if image.source is not None and entry.provider == "cloudflare":
+        width, height = image.size.split("x")
+        # Its edit models take a form, with up to four pictures numbered from 0.
+        reply = await media.post(
+            entry,
+            caller,
+            media.cloudflare_url(caller, name),
+            form={"prompt": image.prompt, "width": width, "height": height},
+            files={
+                "input_image_0": (
+                    "image",
+                    image.source,
+                    f"image/{file_format(image.source)}",
+                )
+            },
+        )
+        return _cloudflare_image(entry, reply)
+    if image.source is not None:  # Venice, the other provider in the edit section
         edit = {
             "model": name,
             "prompt": image.prompt,
@@ -155,10 +185,7 @@ async def _fetch(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes
     if entry.provider == "cloudflare":
         url = media.cloudflare_url(caller, name)
         reply = await media.post(entry, caller, url, json_body={"prompt": image.prompt})
-        if reply.content_type.startswith("image/"):  # some models send the file itself
-            return reply.content
-        result = reply.json(entry).get("result")
-        return media.decode(result.get("image") if isinstance(result, dict) else None, entry)
+        return _cloudflare_image(entry, reply)
 
     body = {
         "model": name,
@@ -177,6 +204,25 @@ async def _fetch(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes
     return media.decode(first.get("b64_json") if isinstance(first, dict) else None, entry)
 
 
+def _cloudflare_image(entry: ModelEntry, reply: media.Reply) -> bytes:
+    """Take the image out of either kind of answer Cloudflare's models give.
+
+    Args:
+        entry: Model that answered, for errors.
+        reply: Its answer.
+
+    Returns:
+        The image file, not checked yet.
+
+    Raises:
+        litellm.APIError: There is no image in the answer.
+    """
+    if reply.content_type.startswith("image/"):  # some models send the file itself
+        return reply.content
+    result = reply.json(entry).get("result")
+    return media.decode(result.get("image") if isinstance(result, dict) else None, entry)
+
+
 def file_format(content: bytes) -> str | None:
     """Recognize an image file by its first bytes.
 
@@ -192,6 +238,47 @@ def file_format(content: bytes) -> str | None:
         return "jpeg"
     if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
         return "webp"
+    return None
+
+
+def dimensions(content: bytes) -> tuple[int, int] | None:
+    """Read an image's width and height from its header, without decoding it.
+
+    Args:
+        content: Image file.
+
+    Returns:
+        Width and height in pixels, or None when the header can't be read.
+    """
+    kind = file_format(content)
+    if kind == "png" and content[12:16] == b"IHDR" and len(content) >= 24:
+        return int.from_bytes(content[16:20], "big"), int.from_bytes(content[20:24], "big")
+    if kind == "webp" and len(content) >= 30:
+        # The first part's name says which of the three kinds of WebP this is.
+        if content[12:16] == b"VP8X":  # stores each side minus one, in 3 bytes
+            width, height = content[24:27], content[27:30]
+            return int.from_bytes(width, "little") + 1, int.from_bytes(height, "little") + 1
+        if content[12:16] == b"VP8L":  # each side minus one, in 14 bits after a marker byte
+            bits = int.from_bytes(content[21:25], "little")
+            return (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1
+        if content[12:16] == b"VP8 ":  # 14 bits each; the top two are a scaling hint
+            width, height = content[26:28], content[28:30]
+            return (
+                int.from_bytes(width, "little") & 0x3FFF,
+                int.from_bytes(height, "little") & 0x3FFF,
+            )
+    if kind == "jpeg":
+        at = 2
+        while at + 9 <= len(content) and content[at] == 0xFF:
+            marker = content[at + 1]
+            if marker == 0xFF:  # padding before a marker
+                at += 1
+                continue
+            # C0 to CF start the picture and hold its size, except these three, which are tables.
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                height, width = content[at + 5 : at + 7], content[at + 7 : at + 9]
+                return int.from_bytes(width, "big"), int.from_bytes(height, "big")
+            at += 2 + int.from_bytes(content[at + 2 : at + 4], "big")
     return None
 
 
