@@ -5,11 +5,14 @@ own voice, so a fallback answers with that provider's version of the same voice.
 audio are never logged or stored.
 """
 
+import io
+import math
 import struct
 import unicodedata
+import wave
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 
 from . import media
 from .catalog import ModelEntry
@@ -38,12 +41,14 @@ class Speech:
         voice: Voice name from models.yaml.
         format: Audio format, a key of FORMATS.
         speed: Speaking rate, where 1 is normal.
+        style: Speaking style, for a voice whose provider lists it.
     """
 
     text: str
     voice: str
     format: str = "mp3"
     speed: float = 1.0
+    style: str | None = None
 
 
 @dataclass(frozen=True)
@@ -190,18 +195,23 @@ _AZURE_FORMATS = {
 
 
 def _ssml(speech: Speech) -> str:
-    """Write the part of Azure's markup that carries the text and its speed.
+    """Write the part of Azure's markup that carries the text, its speed and its style.
 
     Args:
-        speech: Text and speaking rate.
+        speech: Text, speaking rate and style.
 
     Returns:
-        The text with markup characters escaped, wrapped in a rate tag when it isn't normal.
+        The text with markup characters escaped, wrapped in a tag for a rate that isn't normal and
+        one for a style.
     """
     # XML has no way to write control characters, so Azure would refuse the whole text.
     text = "".join(c for c in speech.text if c in "\t\n\r" or unicodedata.category(c) != "Cc")
     text = escape(text)
-    return text if speech.speed == 1 else f'<prosody rate="{speech.speed:g}">{text}</prosody>'
+    if speech.speed != 1:
+        text = f'<prosody rate="{speech.speed:g}">{text}</prosody>'
+    if speech.style:
+        text = f"<mstts:express-as style={quoteattr(speech.style)}>{text}</mstts:express-as>"
+    return text
 
 
 async def _azure(entry: ModelEntry, speech: Speech, voice: str, caller: media.Caller) -> Spoken:
@@ -221,7 +231,8 @@ async def _azure(entry: ModelEntry, speech: Speech, voice: str, caller: media.Ca
     """
     locale = "-".join(voice.split("-")[:2])
     body = (
-        f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="{locale}">'
+        '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
+        f'xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="{locale}">'
         f'<voice name="{voice}">{_ssml(speech)}</voice></speak>'
     )
     reply = await media.post(
@@ -281,6 +292,62 @@ async def _speechify(entry: ModelEntry, speech: Speech, voice: str, caller: medi
     )
 
 
+_ELEVENLABS_FORMATS = {
+    "mp3": "mp3_44100_128",
+    "opus": "opus_48000_64",
+    "wav": "pcm_24000",  # HailIQ adds the header
+    "pcm": "pcm_24000",
+}
+
+
+async def _elevenlabs(
+    entry: ModelEntry, speech: Speech, voice: str, caller: media.Caller
+) -> Spoken:
+    """Call ElevenLabs, which bills the plan's monthly credits (credits.py checks them first).
+
+    Args:
+        entry: Model to call.
+        speech: Text and audio options.
+        voice: ElevenLabs' voice ID.
+        caller: Credentials, time limit and HTTP client.
+
+    Returns:
+        The audio.
+
+    Raises:
+        Exception: The provider refused or failed (see media.post).
+    """
+    reply = await media.post(
+        entry,
+        caller,
+        f"https://api.elevenlabs.io/v1/text-to-speech/{voice}",
+        headers={"xi-api-key": caller.key},
+        params={"output_format": _ELEVENLABS_FORMATS[speech.format]},
+        json_body={"text": speech.text, "model_id": _name(entry)},
+    )
+    content = audio(entry, reply)
+    return Spoken(_wav(content, 24000) if speech.format == "wav" else content)
+
+
+def _wav(samples: bytes, rate: int) -> bytes:
+    """Put bare samples in a WAV file.
+
+    Args:
+        samples: 16-bit mono samples.
+        rate: Samples per second.
+
+    Returns:
+        The WAV file.
+    """
+    out = io.BytesIO()
+    with wave.open(out, "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(rate)
+        file.writeframes(samples)
+    return out.getvalue()
+
+
 def audio(entry: ModelEntry, reply: media.Reply) -> bytes:
     """Take the audio from a reply that should be nothing but audio.
 
@@ -309,6 +376,8 @@ ADAPTERS = {
     # in Chinese or Japanese, which take the longest to read out per character.
     "azure": Adapter(_azure, tuple(_AZURE_FORMATS), max_text=2000, speeds=(0.75, 2.0)),
     "speechify": Adapter(_speechify, tuple(_SPEECHIFY_FORMATS), max_text=2000),
+    # Only for voices from its own list (voicelist.py), not in models.yaml.
+    "elevenlabs": Adapter(_elevenlabs, tuple(_ELEVENLABS_FORMATS)),
 }
 
 
@@ -368,6 +437,19 @@ def characters(entry: ModelEntry, speech: Speech) -> int:
     # Azure also bills the markup, and counts each Chinese, Japanese or Korean character as two.
     markup = _ssml(speech)
     return len(markup) + sum(unicodedata.east_asian_width(c) in "WF" for c in markup)
+
+
+def credits_needed(entry: ModelEntry, speech: Speech) -> int:
+    """Count the monthly credits a request uses at a provider that has them.
+
+    Args:
+        entry: Model that will read the text.
+        speech: Text and audio options.
+
+    Returns:
+        Credits, rounded up.
+    """
+    return math.ceil(len(speech.text) * entry.credits_per_character)
 
 
 def units(entry: ModelEntry, speech: Speech, spoken: Spoken | None = None) -> float:

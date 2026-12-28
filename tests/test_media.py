@@ -24,7 +24,14 @@ from fastapi.testclient import TestClient
 from openai import OpenAI
 
 from hailiq import check, images, media, providers, speech, transcribe
-from hailiq.catalog import Catalog, CatalogError, CredentialProfile, ModelEntry, parse_catalog
+from hailiq.catalog import (
+    KIND_PROVIDERS,
+    Catalog,
+    CatalogError,
+    CredentialProfile,
+    ModelEntry,
+    parse_catalog,
+)
 from hailiq.cooldown import Cooldowns
 from hailiq.main import create_app
 
@@ -1648,7 +1655,7 @@ def test_example_catalog_has_every_kind():
     """Keep a working example of each kind and each new provider."""
     catalog = parse_catalog(yaml.safe_load(EXAMPLE_MODELS.read_text()))
     used = {(e.kind, e.provider) for e in catalog.models()}
-    assert {("speech", p) for p in speech.ADAPTERS} <= used
+    assert {("speech", p) for p in KIND_PROVIDERS["speech"]} <= used
     assert {("image", p) for p in ("venice", "deepinfra", "cloudflare")} <= used
     assert {("edit", p) for p in ("venice", "cloudflare")} <= used
     assert {("transcription", p) for p in ("deepgram", "deepinfra", "cloudflare")} <= used

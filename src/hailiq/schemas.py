@@ -254,6 +254,8 @@ class SpeechRequest(_SpokenRequest):
     response_format: Literal[*speech.FORMATS] = "mp3"
     speed: float = Field(1.0, ge=0.25, le=4.0)
     stream_format: Literal["audio"] = "audio"
+    # HailIQ-specific: a speaking style of a voice from GET /v1/audio/voices.
+    style: str | None = Field(None, min_length=1, max_length=60)
 
     def item(self) -> speech.Speech:
         """Pick the fields a provider call needs.
@@ -261,7 +263,7 @@ class SpeechRequest(_SpokenRequest):
         Returns:
             The text and audio options.
         """
-        return speech.Speech(self.input, self.voice, self.response_format, self.speed)
+        return speech.Speech(self.input, self.voice, self.response_format, self.speed, self.style)
 
 
 class DesignRequest(_SpokenRequest):

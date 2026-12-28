@@ -26,7 +26,7 @@ from pydantic import ValidationError
 from starlette.datastructures import FormData, UploadFile
 from starlette.exceptions import HTTPException
 
-from . import __version__, admin, images, providers, router, transcribe, voices
+from . import __version__, admin, images, providers, router, transcribe, voicelist, voices
 from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
 from .auth import require_admin, require_app
 from .balances import balances_report
@@ -376,15 +376,15 @@ def create_app(
         )
 
     async def run_media(
-        body: SpeechRequest | ImageRequest | DesignRequest, request: Request, caller: App, kind: str
+        body: ImageRequest | DesignRequest, request: Request, caller: App, kind: str
     ):
-        """Dispatch a speech, image or voice design job through the gateway.
+        """Dispatch an image or voice design job through the gateway.
 
         Args:
             body: Validated request.
             request: Incoming request with optional HailIQ headers.
             caller: Authenticated app whose defaults and permissions apply.
-            kind: Endpoint kind, `speech`, `image` or `design`.
+            kind: Endpoint kind, `image` or `design`.
 
         Returns:
             The audio or the image reply.
@@ -449,7 +449,39 @@ def create_app(
         Raises:
             GatewayError: Policy validation or provider routing fails.
         """
-        return await run_media(body, request, caller, "speech")
+        gw: router.Gateway = app.state.gateway
+        item = body.item()
+        # A model with a provider in its name is a voice from GET /v1/audio/voices, not an alias.
+        if "/" in body.model and body.model not in gw.catalog.speech:
+            only = body.only_provider or _only(request)
+            if only and only != body.model.split("/", 1)[0]:
+                raise _bad(f"This model is not from {only}, so nothing was sent.", "model")
+            job = media_job(body, item, request, caller, "speech")
+            return await router.run(gw, replace(job, listed=True))
+        if item.style:
+            raise _bad("style works only with a voice from GET /v1/audio/voices", "style")
+        return await router.run(gw, media_job(body, item, request, caller, "speech"))
+
+    @app.get("/v1/audio/voices")
+    async def list_voices(
+        caller: Annotated[App, Depends(require_app)], provider: str | None = None
+    ):
+        """List the ready-made voices of every provider with a key, read from the providers.
+
+        Args:
+            caller: Authenticated app; it decides which voices are marked usable.
+            provider: Only this provider's voices.
+
+        Returns:
+            How reading each provider went, and the voices.
+
+        Raises:
+            GatewayError: HailIQ can't list voices for that provider.
+        """
+        if provider is not None and provider not in voicelist.SOURCES:
+            raise _bad(f"provider must be one of: {', '.join(voicelist.SOURCES)}", "provider")
+        chosen = [provider] if provider else voicelist.SOURCES
+        return await voicelist.report(app.state.gateway, caller, chosen)
 
     @app.post("/v1/audio/voices/design")
     async def voice_design(
