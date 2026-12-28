@@ -95,6 +95,8 @@ Deepgram takes `diarize=true` too, without `num_speakers`. A paid transcription 
 
 **Speech.** `POST /v1/audio/speech` reads a text out loud. Speech aliases live in the `speech:` section of `models.yaml`, where every model lists `voices`: the names apps ask for, and what its provider calls each one. A fallback to another provider therefore answers with that provider's version of the voice. A model that lacks the voice, format, speed or length a request asks for is skipped, and if none fits the app gets a 400 that says why. Azure, Cloudflare, Deepgram and Speechify take up to 2,000 characters, DeepInfra and Venice 4,096; only Azure (0.75 to 2), DeepInfra and Venice (0.25 to 4) can change `speed`. The audio comes back whole, not streamed.
 
+**Designed voices.** `POST /v1/audio/voices/design` makes up a voice from a `description` and returns a clip of it reading `input`, through the `design:` section. The app keeps the clip. `POST /v1/audio/speech/clone` (multipart) then reads any `input` in the voice of that clip, sent as `reference` (WAV or MP3), through the `clone:` section; `exaggeration` and `cfg` (0 to 1) set how expressive it is and how closely it keeps to the clip's pace. Both return WAV unless `response_format` says otherwise, and both use DeepInfra, the only provider so far, which has paid models only. DeepInfra has to store a clip before it can copy the voice, so HailIQ deletes it there after every request, including one that failed; if the deletion fails, the log names the voice to delete by hand. The whole upload can be 4 MB. Send only voices you may use.
+
 **Images.** `POST /v1/images/generations` makes one image from a prompt, from the `image:` section of `models.yaml`. The image comes back as base64 (`b64_json`), never as a link, because HailIQ keeps no images. Sizes go up to 1792x1024; Cloudflare makes only 1024x1024. `output_format` and `moderation` work with Venice only. `POST /v1/images/edits` (multipart) changes a PNG, JPEG or WebP you send along, or uses it as a reference, through the `edit:` section; only Venice's edit models so far, one picture in and one out, at most 4 MB. With `size` it takes that shape (1:1, 3:2 or 2:3, so not 1792x1024), without it the shape of the picture you sent. Making video isn't supported.
 
 **Logging.** One SQLite row per request, plus one per model tried: app, alias, mode, model used, attempts, tokens, response time, result and cost. Prompts, response text, audio and images are not logged.
@@ -123,9 +125,11 @@ HailIQ speaks the OpenAI request format, so an app using an OpenAI SDK only chan
 | `POST /v1/chat/completions` | Chat and text generation |
 | `POST /v1/audio/transcriptions` | Audio in (multipart, up to 25 MB), text plus segment and word timestamps out; speaker labels from ElevenLabs, Gemini or Deepgram with `diarize=true` |
 | `POST /v1/audio/speech` | Text in (up to 4,096 characters), one audio file out: `mp3`, `opus`, `aac`, `flac`, `wav` or `pcm` |
+| `POST /v1/audio/voices/design` | A description of a voice and a text in, one clip of that voice out |
+| `POST /v1/audio/speech/clone` | A clip of a voice (multipart) and a text in, the text in that voice out |
 | `POST /v1/images/generations` | A description in, one image out as base64 |
 | `POST /v1/images/edits` | An image (multipart, up to 4 MB) and an instruction in, one image out as base64 |
-| `GET /v1/models` | The aliases, the models behind each one, and the voices of a speech alias |
+| `GET /v1/models` | The aliases, the models behind each one, the voices of a speech alias, and whether the calling app may use paid models |
 | `GET /health` | Up/down check: version, whether the log can be written, how many models are cooling down (no key, no details) |
 | `GET /usage` | Requests, errors, tokens and spend per app and model, busy or out-of-quota models, spend against the cap, and each app's own budget (admin key; `?since=2026-12-01`) |
 | `GET /balances` | What's left at each provider with a key, where the provider reports it, and HailIQ's logged spend there this month (admin key; the Balances page as JSON) |

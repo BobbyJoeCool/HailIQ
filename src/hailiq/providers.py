@@ -11,7 +11,7 @@ from typing import Any
 import anyio
 import litellm
 
-from . import images, media, speech, transcribe
+from . import images, media, speech, transcribe, voices
 from .catalog import ModelEntry
 from .config import OPENAI_COMPATIBLE
 from .schemas import SAMPLER_PARAMS
@@ -326,7 +326,7 @@ async def complete(
     return await litellm.acompletion(**kwargs)
 
 
-Item = transcribe.Audio | speech.Speech | images.Image
+Item = transcribe.Audio | speech.Speech | images.Image | voices.Design | voices.Clone
 
 
 async def send(entry: ModelEntry, item: Item, caller: media.Caller) -> Any:
@@ -351,6 +351,8 @@ async def send(entry: ModelEntry, item: Item, caller: media.Caller) -> Any:
                 return await transcribe.call(entry, item, caller)
             if isinstance(item, speech.Speech):
                 return await speech.call(entry, item, caller)
+            if isinstance(item, voices.Design | voices.Clone):
+                return await voices.call(entry, item, caller)
             return await images.call(entry, item, caller)
     except TimeoutError:
         raise litellm.Timeout("no answer in time", entry.model, entry.provider) from None
@@ -393,6 +395,8 @@ async def estimate_item_cost(entry: ModelEntry, item: Item) -> float:
         units = await asyncio.to_thread(transcribe.max_minutes, item)
     elif isinstance(item, speech.Speech):
         units = speech.units(entry, item)
+    elif isinstance(item, voices.Design | voices.Clone):
+        units = voices.units(item)
     else:
         units = images.units(entry, item)
     return unit_cost(entry, units) * ESTIMATE_MARGIN
@@ -415,6 +419,8 @@ def item_cost(entry: ModelEntry, item: Item, answer: Any) -> float | None:
         units = transcribe.billed_minutes(answer)
     elif isinstance(item, speech.Speech):
         units = speech.units(entry, item, answer)
+    elif isinstance(item, voices.Design | voices.Clone):
+        units = voices.units(item)
     else:
         units = images.units(entry, item)
     return None if units is None else unit_cost(entry, units)

@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from . import images, speech
+from . import images, speech, voices
 from .config import PROVIDERS
 
 # OpenAI chat parameters HailIQ passes through to the provider.
@@ -191,7 +191,7 @@ class ChatCompletionRequest(BaseModel):
         return {k: data[k] for k in (*PASSTHROUGH_PARAMS, *SAMPLER_PARAMS) if k in data}
 
 
-class _MediaRequest(BaseModel):
+class MediaRequest(BaseModel):
     """The fields every JSON request that isn't chat shares.
 
     Unknown fields are refused: silently ignoring an option would return something the app
@@ -223,14 +223,10 @@ class _MediaRequest(BaseModel):
         return data
 
 
-class SpeechRequest(_MediaRequest):
-    """Model the OpenAI speech request fields and HailIQ-specific routing options."""
+class _SpokenRequest(MediaRequest):
+    """The text every request for spoken audio has."""
 
     input: str = Field(min_length=1, max_length=speech.MAX_TEXT)
-    voice: str = Field(min_length=1, max_length=100)
-    response_format: Literal[*speech.FORMATS] = "mp3"
-    speed: float = Field(1.0, ge=0.25, le=4.0)
-    stream_format: Literal["audio"] = "audio"
 
     @field_validator("input")
     @classmethod
@@ -250,6 +246,15 @@ class SpeechRequest(_MediaRequest):
             raise ValueError("input has no text")
         return value
 
+
+class SpeechRequest(_SpokenRequest):
+    """Model the OpenAI speech request fields and HailIQ-specific routing options."""
+
+    voice: str = Field(min_length=1, max_length=100)
+    response_format: Literal[*speech.FORMATS] = "mp3"
+    speed: float = Field(1.0, ge=0.25, le=4.0)
+    stream_format: Literal["audio"] = "audio"
+
     def item(self) -> speech.Speech:
         """Pick the fields a provider call needs.
 
@@ -259,7 +264,47 @@ class SpeechRequest(_MediaRequest):
         return speech.Speech(self.input, self.voice, self.response_format, self.speed)
 
 
-class ImageRequest(_MediaRequest):
+class DesignRequest(_SpokenRequest):
+    """Model a request for a clip of a voice made up from a description.
+
+    WAV unless asked otherwise, because the clip is kept and copied from.
+    """
+
+    description: str = Field(min_length=1, max_length=voices.MAX_DESCRIPTION, pattern=r"\S")
+    response_format: Literal[*speech.FORMATS] = "wav"
+
+    def item(self) -> voices.Design:
+        """Pick the fields a provider call needs.
+
+        Returns:
+            The text, the description and the audio format.
+        """
+        return voices.Design(self.input, self.description, self.response_format)
+
+
+class CloneRequest(_SpokenRequest):
+    """Model the text fields of a request to speak in the voice of an uploaded clip."""
+
+    # The widest range any model takes; voices.refusal() knows each provider's own.
+    exaggeration: float | None = Field(None, ge=0, le=2)
+    cfg: float | None = Field(None, ge=0, le=1)
+    response_format: Literal[*speech.FORMATS] = "wav"
+
+    def item(self, reference: bytes) -> voices.Clone:
+        """Pick the fields a provider call needs.
+
+        Args:
+            reference: The uploaded clip.
+
+        Returns:
+            The text, the clip and the audio options.
+        """
+        return voices.Clone(
+            self.input, reference, self.exaggeration, self.cfg, self.response_format
+        )
+
+
+class ImageRequest(MediaRequest):
     """Model the OpenAI image request fields and HailIQ-specific routing options.
 
     Fields with one allowed value are there because apps send that value explicitly.

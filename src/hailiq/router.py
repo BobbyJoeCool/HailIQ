@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from . import credits as creditlib
-from . import images, media, providers, speech, transcribe
+from . import images, media, providers, speech, transcribe, voices
 from .apps import App
 from .billing import key_slot, route_key
 from .catalog import KINDS, Catalog, ModelEntry
@@ -28,6 +28,15 @@ from .errors import GatewayError, error_body
 
 log = logging.getLogger("hailiq.router")
 _background: set[asyncio.Task] = set()
+# What says, for each kind but chat and transcription, why a model can't do what a request asks.
+REFUSALS = {
+    "speech": speech.refusal,
+    "image": images.refusal,
+    "edit": images.refusal,
+    "design": voices.refusal,
+    "clone": voices.refusal,
+}
+
 _NOT_CALLED = (
     "skipped_cooldown",
     "no_key",
@@ -209,7 +218,7 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
         # In a thread, because reading a large file's length would hold up every other request.
         refusals = [await asyncio.to_thread(transcribe.refusal, e, job.item) for e in chosen]
     else:
-        check = speech.refusal if job.kind == "speech" else images.refusal
+        check = REFUSALS[job.kind]
         refusals = [check(e, job.item) for e in chosen]
     fits = [e for e, why in zip(chosen, refusals, strict=True) if why is None]
     if not fits:
@@ -926,7 +935,7 @@ def _media_reply(job: Job, entry: ModelEntry, answer: Any, headers: dict[str, st
     """
     if job.kind == "transcription":
         return transcribe.reply(answer, job.item, headers)
-    if job.kind == "speech":
+    if job.kind in ("speech", "design", "clone"):
         media_type = speech.FORMATS[job.item.format]
         return Response(answer.content, media_type=media_type, headers=headers)
     body = images.reply(answer, job.item, entry, int(time.time()))

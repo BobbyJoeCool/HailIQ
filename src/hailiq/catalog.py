@@ -1,8 +1,9 @@
 """Model catalog: aliases -> ordered model lists, with cost tier and data policy (models.yaml).
 
 Each kind of request has its own section: chat under `aliases:`, then `transcription:`, `speech:`,
-`image:` (a picture from a description) and `edit:` (a picture from another picture). They never
-mix: a chat alias can't be sent audio, and a transcription alias can't be sent messages.
+`image:` (a picture from a description), `edit:` (a picture from another picture), `design:` (a
+voice from a description) and `clone:` (speech in the voice of a clip). They never mix: a chat
+alias can't be sent audio, and a transcription alias can't be sent messages.
 """
 
 import hashlib
@@ -17,7 +18,7 @@ from .config import PROVIDERS
 
 TIERS = ("free", "paid")
 DATA_POLICIES = ("no-train", "may-train")
-KINDS = ("chat", "transcription", "speech", "image", "edit")
+KINDS = ("chat", "transcription", "speech", "image", "edit", "design", "clone")
 # Which providers HailIQ can call for each kind of request.
 KIND_PROVIDERS = {
     "chat": frozenset(PROVIDERS) - {"azure", "deepgram", "speechify"},
@@ -25,6 +26,8 @@ KIND_PROVIDERS = {
     "speech": frozenset({"azure", "cloudflare", "deepgram", "deepinfra", "speechify", "venice"}),
     "image": frozenset({"cloudflare", "deepinfra", "venice"}),
     "edit": frozenset({"venice"}),
+    "design": frozenset({"deepinfra"}),
+    "clone": frozenset({"deepinfra"}),
 }
 # What a paid model's `price` counts, for the kinds that aren't priced per token: the key it is
 # given under in models.yaml, and what it means.
@@ -33,6 +36,8 @@ PRICE_UNITS = {
     "speech": ("characters", "dollars per million characters"),
     "image": ("image", "dollars per 1024x1024 image"),
     "edit": ("image", "dollars per edited image"),
+    "design": ("characters", "dollars per million characters"),
+    "clone": ("characters", "dollars per million characters"),
 }
 # Providers whose remaining monthly credits HailIQ can read (credits.py). A transcription model
 # from one of these needs a credit plan under providers:, so every upload is checked first.
@@ -139,6 +144,8 @@ class Catalog:
         speech: Ordered text-to-speech model entries by alias.
         image: Ordered image generation model entries by alias.
         edit: Ordered image editing model entries by alias.
+        design: Ordered voice design model entries by alias.
+        clone: Ordered model entries that speak in a clip's voice, by alias.
     """
 
     aliases: dict[str, tuple[ModelEntry, ...]]
@@ -155,6 +162,8 @@ class Catalog:
     speech: dict[str, tuple[ModelEntry, ...]] = field(default_factory=dict)
     image: dict[str, tuple[ModelEntry, ...]] = field(default_factory=dict)
     edit: dict[str, tuple[ModelEntry, ...]] = field(default_factory=dict)
+    design: dict[str, tuple[ModelEntry, ...]] = field(default_factory=dict)
+    clone: dict[str, tuple[ModelEntry, ...]] = field(default_factory=dict)
 
     def section(self, kind: str) -> dict[str, tuple[ModelEntry, ...]]:
         """Select the alias mapping for an endpoint.
@@ -171,6 +180,8 @@ class Catalog:
             "speech": self.speech,
             "image": self.image,
             "edit": self.edit,
+            "design": self.design,
+            "clone": self.clone,
         }[kind]
 
     def all_aliases(self) -> dict[str, tuple[ModelEntry, ...]]:
@@ -441,6 +452,8 @@ def parse_catalog(data: dict) -> Catalog:
         speech=sections["speech"],
         image=sections["image"],
         edit=sections["edit"],
+        design=sections["design"],
+        clone=sections["clone"],
         credit_plans=credit_plans,
         credentials=credentials,
         cooldown_seconds=_number(data, "cooldown_seconds", 300.0),

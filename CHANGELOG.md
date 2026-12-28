@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Voice design: `POST /v1/audio/voices/design` makes a clip of a voice from a description, through
+  DeepInfra. Aliases go under `design:`, with a price per million characters.
+- Speech in a clip's voice: `POST /v1/audio/speech/clone` (multipart), with `exaggeration` and
+  `cfg`, through DeepInfra. Aliases go under `clone:`. The clip is deleted at the provider after
+  every request.
+  The DeepInfra key needs the `voice` scope as well as `inference`.
+- `GET /v1/models` says in `paid_allowed` whether the calling app may use paid models.
+
 ## 1.2.0 (Dec 27, 2026)
 
 ### Before you upgrade
