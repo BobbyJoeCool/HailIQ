@@ -95,7 +95,7 @@ Deepgram takes `diarize=true` too, without `num_speakers`. A paid transcription 
 
 **Speech.** `POST /v1/audio/speech` reads a text out loud. Speech aliases live in the `speech:` section of `models.yaml`, where every model lists `voices`: the names apps ask for, and what its provider calls each one. A fallback to another provider therefore answers with that provider's version of the voice. A model that lacks the voice, format, speed or length a request asks for is skipped, and if none fits the app gets a 400 that says why. Azure, Cloudflare, Deepgram and Speechify take up to 2,000 characters, DeepInfra and Venice 4,096; only Azure (0.75 to 2), DeepInfra and Venice (0.25 to 4) can change `speed`. The audio comes back whole, not streamed.
 
-**Images.** `POST /v1/images/generations` makes one image from a prompt, from the `image:` section of `models.yaml`. The image comes back as base64 (`b64_json`), never as a link, because HailIQ keeps no images. Sizes go up to 1792x1024; Cloudflare makes only 1024x1024. `output_format` and `moderation` work with Venice only. Editing images and making video aren't supported.
+**Images.** `POST /v1/images/generations` makes one image from a prompt, from the `image:` section of `models.yaml`. The image comes back as base64 (`b64_json`), never as a link, because HailIQ keeps no images. Sizes go up to 1792x1024; Cloudflare makes only 1024x1024. `output_format` and `moderation` work with Venice only. `POST /v1/images/edits` (multipart) changes a PNG, JPEG or WebP you send along, or uses it as a reference, through the `edit:` section; only Venice's edit models so far, one picture in and one out, at most 4 MB. With `size` it takes that shape, without it the shape of the picture you sent. Making video isn't supported.
 
 **Logging.** One SQLite row per request, plus one per model tried: app, alias, mode, model used, attempts, tokens, response time, result and cost. Prompts, response text, audio and images are not logged.
 
@@ -124,12 +124,13 @@ HailIQ speaks the OpenAI request format, so an app using an OpenAI SDK only chan
 | `POST /v1/audio/transcriptions` | Audio in (multipart, up to 25 MB), text plus segment and word timestamps out; speaker labels from ElevenLabs, Gemini or Deepgram with `diarize=true` |
 | `POST /v1/audio/speech` | Text in (up to 4,096 characters), one audio file out: `mp3`, `opus`, `aac`, `flac`, `wav` or `pcm` |
 | `POST /v1/images/generations` | A description in, one image out as base64 |
+| `POST /v1/images/edits` | An image (multipart, up to 4 MB) and an instruction in, one image out as base64 |
 | `GET /v1/models` | The aliases, the models behind each one, and the voices of a speech alias |
 | `GET /health` | Up/down check: version, whether the log can be written, how many models are cooling down (no key, no details) |
 | `GET /usage` | Requests, errors, tokens and spend per app and model, busy or out-of-quota models, spend against the cap, and each app's own budget (admin key; `?since=2026-12-01`) |
 | `GET /balances` | What's left at each provider with a key, where the provider reports it, and HailIQ's logged spend there this month (admin key; the Balances page as JSON) |
 
-The HailIQ-specific fields `mode` and `privacy` go in the request body or in the `X-HailIQ-Mode` and `X-HailIQ-Privacy` headers. The response's `model` field names the `models.yaml` entry that answered, and the `X-HailIQ-Provider`, `X-HailIQ-Attempts` and `X-HailIQ-Request-Id` headers say where it went, how many tries it took, and which log line to look for.
+The HailIQ-specific fields `mode` and `privacy` go in the request body or in the `X-HailIQ-Mode` and `X-HailIQ-Privacy` headers. `only_provider` (or `X-HailIQ-Only-Provider`) keeps a request with one provider, such as `venice`: every other model behind the alias is skipped, fallbacks included, and if none is left nothing is sent. The response's `model` field names the `models.yaml` entry that answered, and the `X-HailIQ-Provider`, `X-HailIQ-Attempts` and `X-HailIQ-Request-Id` headers say where it went, how many tries it took, and which log line to look for.
 
 `min_p` and `repetition_penalty` (outside OpenAI's format) go to Venice models; other providers are called without them.
 

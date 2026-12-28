@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from . import images, speech
+from .config import PROVIDERS
 
 # OpenAI chat parameters HailIQ passes through to the provider.
 PASSTHROUGH_PARAMS = (
@@ -98,6 +99,8 @@ class ChatCompletionRequest(BaseModel):
     # HailIQ-specific. Fall back to the X-HailIQ-* headers, then the app's defaults.
     mode: Literal["free", "free-first", "paid"] | None = None
     privacy: Literal["open", "no-train"] | None = None
+    # Send this request to this provider or to none, whatever else is behind the alias.
+    only_provider: Literal[*PROVIDERS] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -201,6 +204,8 @@ class _MediaRequest(BaseModel):
     # HailIQ-specific. Fall back to the X-HailIQ-* headers, then the app's defaults.
     mode: Literal["free", "free-first", "paid"] | None = None
     privacy: Literal["open", "no-train"] | None = None
+    # Send this request to this provider or to none, whatever else is behind the alias.
+    only_provider: Literal[*PROVIDERS] | None = None
 
     @model_validator(mode="before")
     @classmethod

@@ -103,6 +103,7 @@ class Job:
         kind: Request endpoint kind.
         item: The upload, text or prompt of a request that isn't chat, kept only for the request.
         request_id: Request correlation identifier returned to the caller.
+        only_provider: The one provider the app allows this request to go to, if it named one.
     """
 
     app: App
@@ -116,6 +117,7 @@ class Job:
     kind: str = "chat"  # one of catalog.KINDS
     item: providers.Item | None = None  # every kind but chat; never logged
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    only_provider: str | None = None
 
 
 @dataclass
@@ -175,6 +177,17 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
         else:
             message = f"Unknown model '{job.alias}'. Use one of: {names}."
         raise GatewayError(400, message, "invalid_request_error", "model_not_found")
+
+    if job.only_provider:
+        # Every attempt, fallbacks included, comes from this list, so nothing goes anywhere else.
+        entries = tuple(e for e in entries if e.provider == job.only_provider)
+        if not entries:
+            raise GatewayError(
+                503,
+                f"No model behind '{job.alias}' is from {job.only_provider}, so nothing was sent.",
+                "api_error",
+                "provider_excluded_all",
+            )
 
     chosen = policy_candidates(
         job.app,

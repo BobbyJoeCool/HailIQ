@@ -94,6 +94,7 @@ def picture(provider, model, **extra):
 VENICE_IMAGE = picture("venice", "paint-a")
 DEEPINFRA_IMAGE = picture("deepinfra", "vendor/paint-b")
 CLOUDFLARE_IMAGE = picture("cloudflare", "@cf/vendor/paint-c")
+VENICE_EDIT = replace(picture("venice", "edit-a"), kind="edit")
 
 NOVA = ModelEntry(
     "deepgram/nova-x",
@@ -125,6 +126,7 @@ MEDIA_CATALOG = Catalog(
         "azure": (AZURE,),
     },
     image={"picture": (VENICE_IMAGE, DEEPINFRA_IMAGE), "edge-picture": (CLOUDFLARE_IMAGE,)},
+    edit={"repaint": (VENICE_EDIT,)},
     monthly_paid_cap_usd=1.0,
     request_timeout_seconds=5,
 )
@@ -892,6 +894,118 @@ def test_image_reply_without_an_image(api, web, body):
     assert r.status_code == 503 and r.json()["error"]["code"] == "all_models_failed"
 
 
+def repaint(api, content=PNG, **fields):
+    """Ask for a change to a picture.
+
+    Args:
+        api: API client.
+        content: The picture to send, or None to leave it out.
+        **fields: Form fields to add or replace.
+
+    Returns:
+        The HTTP response.
+    """
+    files = {"image": ("a.png", content)} if content is not None else {"other": ("a.png", PNG)}
+    data = {"model": "repaint", "prompt": "a red kite"} | fields
+    return api.post("/v1/images/edits", data=data, files=files, headers=auth(SCRIBE_KEY))
+
+
+def test_venice_edit(api, web, settings, caplog):
+    """Send the picture and the instruction to Venice, and return its file in OpenAI's shape.
+
+    Args:
+        api: API client.
+        web: Fake internet.
+        settings: Settings naming the database.
+        caplog: Captured log lines.
+    """
+    caplog.set_level(logging.DEBUG)
+    web.answers["api.venice.ai"] = httpx.Response(
+        200, content=JPEG, headers={"content-type": "image/jpeg"}
+    )
+    r = repaint(api, size="1024x1536", output_format="jpeg", moderation="low", n="1")
+    data = r.json()
+    assert r.status_code == 200 and base64.b64decode(data["data"][0]["b64_json"]) == JPEG
+    assert data["output_format"] == "jpeg" and data["model"] == VENICE_EDIT.model
+    (request,) = web.calls
+    assert str(request.url) == "https://api.venice.ai/api/v1/image/edit"
+    assert json.loads(request.content) == {
+        "model": "edit-a",
+        "prompt": "a red kite",
+        "image": b64(PNG),
+        "output_format": "jpeg",
+        "safe_mode": False,
+        "aspect_ratio": "2:3",
+    }
+    assert logged(settings)["cost_usd"] == pytest.approx(0.02)
+    assert "red kite" not in caplog.text and b64(PNG) not in caplog.text
+    # Without a size the picture keeps its shape, and the filter is on unless asked otherwise.
+    repaint(api)
+    sent = json.loads(web.calls[-1].content)
+    assert "aspect_ratio" not in sent and sent["safe_mode"] is True
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"content": None},
+        {"content": b"not a picture"},
+        {"n": "2"},
+        {"size": "4096x4096"},
+        {"mask": "x"},
+        {"prompt": ""},
+        {"prompt": ["one", "two"]},
+        {"model": "picture"},
+        {"only_provider": "nobody"},
+    ],
+)
+def test_invalid_edits(api, web, fields):
+    """Refuse an edit HailIQ can't pass on, before any call.
+
+    Args:
+        api: API client.
+        web: Fake internet.
+        fields: What is wrong with it.
+    """
+    r = repaint(api, **fields)
+    assert r.status_code == 400 and r.json()["error"]["type"] == "invalid_request_error"
+    assert web.calls == []
+
+
+def test_only_provider(api, web, provider):
+    """Keep a request with the provider the app named, fallbacks included.
+
+    Args:
+        api: API client.
+        web: Fake internet.
+        provider: Fake chat provider.
+    """
+    web.answers["api.venice.ai"] = httpx.Response(429, json={})
+    web.answers["api.deepinfra.com"] = httpx.Response(200, json={"data": [{"b64_json": b64(PNG)}]})
+    # Venice fails and DeepInfra would answer, but the app allows only Venice.
+    assert draw(api, only_provider="venice").status_code == 503
+    assert [c.url.host for c in web.calls] == ["api.venice.ai"]
+    assert draw(api, only_provider="deepinfra").status_code == 200
+    assert web.calls[-1].url.host == "api.deepinfra.com"
+    before = len(web.calls)
+    r = draw(api, only_provider="cloudflare")
+    assert r.status_code == 503 and r.json()["error"]["code"] == "provider_excluded_all"
+    body = {"model": "fast", "messages": [{"role": "user", "content": "hi"}]}
+    for extra, header in (
+        ({"only_provider": "venice"}, {}),
+        ({}, {"X-HailIQ-Only-Provider": "venice"}),
+    ):
+        r = api.post("/v1/chat/completions", json=body | extra, headers=auth(SCRIBE_KEY) | header)
+        assert r.json()["error"]["code"] == "provider_excluded_all"
+    assert len(web.calls) == before
+
+
+def test_edit_probe_is_a_picture():
+    """Give the model check a real picture to change."""
+    item = check._probe_item(VENICE_EDIT)
+    assert images.file_format(item.source) == "png" and item.source.endswith(b"IEND\xaeB`\x82")
+
+
 def test_openai_sdk(api, web):
     """Serve the official SDK's speech and image calls unchanged.
 
@@ -906,6 +1020,9 @@ def test_openai_sdk(api, web):
     web.answers["api.venice.ai"] = httpx.Response(200, json={"data": [{"b64_json": b64(PNG)}]})
     made = sdk.images.generate(model="picture", prompt="a red kite", size="1024x1024")
     assert base64.b64decode(made.data[0].b64_json) == PNG and made.output_format == "png"
+    web.answers["api.venice.ai"] = httpx.Response(200, content=PNG)
+    edited = sdk.images.edit(model="repaint", image=("a.png", PNG), prompt="a red kite")
+    assert base64.b64decode(edited.data[0].b64_json) == PNG
 
 
 # --- transcription ------------------------------------------------------------------------

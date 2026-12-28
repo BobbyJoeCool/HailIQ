@@ -132,3 +132,8 @@ image:
     - { model: cloudflare/@cf/black-forest-labs/flux-1-schnell, tier: free, credential: cloudflare_free }
     - { model: venice/z-image-turbo, tier: paid, credential: venice_paid, data: no-train, price: { image: 0.01 } }
     - { model: deepinfra/black-forest-labs/FLUX-2-klein-4b, tier: paid, credential: deepinfra_paid, price: { image: 0.014 } }
+
+# A picture and an instruction to a new picture: POST /v1/images/edits. price is per picture.
+edit:
+  repaint:
+    - { model: venice/qwen-edit-uncensored, tier: paid, credential: venice_paid, data: no-train, price: { image: 0.04 } }
