@@ -10,6 +10,10 @@
   every request.
   The DeepInfra key needs the `voice` scope as well as `inference`.
 - `GET /v1/models` says in `paid_allowed` whether the calling app may use paid models.
+- Image editing: `POST /v1/images/edits` (OpenAI format, one picture in and one out) through
+  Venice. Aliases go under `edit:`.
+- `only_provider` on every request (or the `X-HailIQ-Only-Provider` header): the request goes to
+  that provider or nowhere, whatever else is behind the alias.
 
 ## 1.2.0 (Dec 27, 2026)
 
@@ -33,10 +37,6 @@
   A WAV states its real length even when the provider sent a placeholder.
 - Images: `POST /v1/images/generations` (OpenAI format, one image as base64) through Cloudflare,
   DeepInfra and Venice. Aliases go under `image:`.
-- Image editing: `POST /v1/images/edits` (OpenAI format, one picture in and one out) through
-  Venice. Aliases go under `edit:`.
-- `only_provider` on every request (or the `X-HailIQ-Only-Provider` header): the request goes to
-  that provider or nowhere, whatever else is behind the alias.
 - Transcription through Deepgram (with speaker labels), DeepInfra and Cloudflare, and paid
   transcription models. A paid one needs `price: { minute: ... }`.
 - Chat through DeepInfra and Cloudflare Workers AI.
