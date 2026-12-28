@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 (Dec 27, 2026)
+
+### Before you upgrade
+- **Image editing, voice design and speech in a clip's voice are off until you add them.** Copy the
+  `edit:`, `design:` and `clone:` sections you want from `config/models.example.yaml` into your
+  `models.yaml`, once the new version is running.
 
 ### Added
 - Voice design: `POST /v1/audio/voices/design` makes a clip of a voice from a description, through
