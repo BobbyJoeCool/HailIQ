@@ -1,11 +1,11 @@
-"""Image generation: one OpenAI-shaped request, and one reply shape for every provider.
+"""Image generation and editing: OpenAI-shaped requests, and one reply shape for every provider.
 
-An app gets one image, as base64, whichever model answered. The prompt and the image are never
+An app gets one image, as base64, whichever model answered. The prompt and the images are never
 logged or stored.
 """
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import media
 from .catalog import ModelEntry
@@ -23,6 +23,14 @@ FORMATS = ("png", "jpeg", "webp")
 # Longest prompt each provider takes, in characters. DeepInfra gives no limit.
 MAX_PROMPTS = {"venice": 1500, "cloudflare": 2048}
 MAX_PROMPT = 4000
+# Venice's edit models take a shape instead of a size. 1792x1024 (7:4) isn't one of theirs.
+EDIT_RATIOS = {
+    "256x256": "1:1",
+    "512x512": "1:1",
+    "1024x1024": "1:1",
+    "1536x1024": "3:2",
+    "1024x1536": "2:3",
+}
 
 
 @dataclass(frozen=True)
@@ -34,12 +42,15 @@ class Image:
         size: Width and height, one of SIZES.
         format: File format the app needs, or None for whatever the provider sends.
         moderation: OpenAI's setting: `auto`, or `low` for less filtering.
+        source: The picture to edit, or None to make one from the prompt alone. An edit's size can
+            be `auto`: the shape of the source.
     """
 
     prompt: str
     size: str = "1024x1024"
     format: str | None = None
     moderation: str = "auto"
+    source: bytes | None = field(default=None, repr=False)
 
     def megapixels(self) -> float:
         """Measure the image against a 1024x1024 one.
@@ -64,6 +75,8 @@ def refusal(entry: ModelEntry, image: Image) -> tuple[str, str] | None:
     longest = MAX_PROMPTS.get(entry.provider, MAX_PROMPT)
     if len(image.prompt) > longest:
         return "input_too_long", f"{entry.provider} takes prompts up to {longest} characters."
+    if image.source is not None and image.size not in ("auto", *EDIT_RATIOS):
+        return "image_options_unavailable", f"{entry.provider} can't edit into {image.size}."
     if entry.provider == "cloudflare" and image.size != "1024x1024":
         return "image_options_unavailable", "cloudflare only makes 1024x1024 images."
     if entry.provider != "venice":
@@ -125,6 +138,20 @@ async def _fetch(entry: ModelEntry, image: Image, caller: media.Caller) -> bytes
         Exception: The provider refused or failed (see media.post).
     """
     name = entry.model.split("/", 1)[1]
+    if image.source is not None:  # Venice is the only provider in the edit section
+        edit = {
+            "model": name,
+            "prompt": image.prompt,
+            "image": base64.b64encode(image.source).decode(),
+            "output_format": image.format or "png",
+            # Venice's name for the filter that `moderation` sets when it makes a new image.
+            "safe_mode": image.moderation != "low",
+        }
+        if image.size != "auto":
+            edit["aspect_ratio"] = EDIT_RATIOS[image.size]
+        url = "https://api.venice.ai/api/v1/image/edit"
+        # The answer is the file itself, not JSON.
+        return (await media.post(entry, caller, url, json_body=edit)).content
     if entry.provider == "cloudflare":
         url = media.cloudflare_url(caller, name)
         reply = await media.post(entry, caller, url, json_body={"prompt": image.prompt})

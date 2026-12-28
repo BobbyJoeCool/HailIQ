@@ -15,21 +15,23 @@ import signal
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Annotated
 
 import anyio
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from starlette.datastructures import FormData, UploadFile
 from starlette.exceptions import HTTPException
 
-from . import __version__, admin, providers, router, transcribe
+from . import __version__, admin, images, providers, router, transcribe
 from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
 from .auth import require_admin, require_app
 from .balances import balances_report
 from .billing import key_slot, verification_issues
 from .catalog import KINDS, Catalog, read_catalog
-from .config import Settings, get_settings
+from .config import PROVIDERS, Settings, get_settings
 from .cooldown import Cooldowns
 from .db import Ledger, parse_since
 from .errors import BodyLimit, BodyLimitError, GatewayError, SafeHTTP, install_handlers
@@ -328,6 +330,7 @@ def create_app(
             params=body.provider_params(),
             stream=body.stream,
             wants_usage=body.wants_usage,
+            only_provider=body.only_provider or _only(request),
         )
         return await router.run(app.state.gateway, job)
 
@@ -358,6 +361,7 @@ def create_app(
             stream=False,
             kind=kind,
             item=body.item(),
+            only_provider=body.only_provider or _only(request),
         )
         return await router.run(app.state.gateway, job)
 
@@ -398,6 +402,54 @@ def create_app(
             GatewayError: Policy validation or provider routing fails.
         """
         return await run_media(body, request, caller, "image")
+
+    @app.post("/v1/images/edits")
+    async def image_edits(request: Request, caller: Annotated[App, Depends(require_app)]):
+        """Make one image from another one and an instruction.
+
+        Args:
+            request: Multipart upload in OpenAI's format, with optional HailIQ headers.
+            caller: Authenticated app whose defaults and permissions apply.
+
+        Returns:
+            An OpenAI JSON response with the image as base64.
+
+        Raises:
+            GatewayError: Admission, validation or provider routing fails.
+        """
+        gw: router.Gateway = app.state.gateway
+        # Taken before the upload is read, so an app at its limit can't fill memory with pictures.
+        release = gw.slots.take(caller.name)
+        try:
+            # The whole upload stays under the general request limit (BodyLimit).
+            try:
+                form = await request.form(max_files=1, max_fields=len(EDIT_FIELDS))
+            except BodyLimitError:
+                raise
+            except HTTPException:
+                raise _bad(
+                    "Send multipart/form-data with one image, a prompt and a model."
+                ) from None
+            try:
+                body, source = await _edit_form(form)
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await form.close()
+            job = router.Job(
+                app=caller,
+                alias=body.model,
+                mode=body.mode or _header(request, "x-hailiq-mode", MODES) or caller.default_mode,
+                privacy=_privacy(caller, request, body.privacy),
+                messages=[],
+                params={},
+                stream=False,
+                kind="edit",
+                item=replace(body.item(), size=body.size, source=source),
+                only_provider=body.only_provider or _only(request),
+            )
+            return await router.run(gw, job, release_slot=release)
+        finally:
+            release()
 
     @app.post(AUDIO_PATH)
     async def audio_transcriptions(request: Request, caller: Annotated[App, Depends(require_app)]):
@@ -443,6 +495,7 @@ def create_app(
                         stream=False,
                         kind="transcription",
                         item=audio,
+                        only_provider=fields["only_provider"] or _only(request),
                     )
                     return await router.run(gw, job, release_slot=release)
                 finally:
@@ -456,6 +509,8 @@ def create_app(
     return app
 
 
+# Form fields that steer routing, with what each may hold.
+ROUTING_FIELDS = (("mode", MODES), ("privacy", PRIVACY_LEVELS), ("only_provider", PROVIDERS))
 AUDIO_PATH = "/v1/audio/transcriptions"
 AUDIO_FORM_OVERHEAD = 256 * 1024
 AUDIO_FIELDS = (
@@ -469,6 +524,7 @@ AUDIO_FIELDS = (
     "temperature",
     "mode",
     "privacy",
+    "only_provider",
     "diarize",
     "num_speakers",
 )
@@ -486,6 +542,50 @@ def _bad(message: str, param: str | None = None, code: str = "invalid_request") 
         A gateway error carrying the given parameter and error code.
     """
     return GatewayError(400, message, "invalid_request_error", code, extra={"param": param})
+
+
+EDIT_FIELDS = ("image", *ImageRequest.model_fields)
+
+
+async def _edit_form(form: FormData) -> tuple[ImageRequest, bytes]:
+    """Validate an image edit like an image request, plus the picture to change.
+
+    Args:
+        form: Parsed multipart data.
+
+    Returns:
+        The validated fields and the picture.
+
+    Raises:
+        GatewayError: A field or the picture is invalid.
+    """
+    fields = {}
+    for name, value in form.multi_items():
+        if name == "image[]":  # how OpenAI's SDK names a list, here of one picture
+            name = "image"
+        if name not in EDIT_FIELDS:
+            raise _bad(f"{name} is not supported by HailIQ", name)
+        if name in fields:
+            raise _bad(f"{name} must be given once", name)
+        fields[name] = value
+    upload = fields.pop("image", None)
+    if not isinstance(upload, UploadFile):
+        raise _bad("image is required: one PNG, JPEG or WebP file", "image")
+    # A form holds only text, and these two are a number and a boolean in the JSON request.
+    for name, text, value in (("n", "1", 1), ("stream", "false", False)):
+        if fields.get(name) == text:
+            fields[name] = value
+    try:
+        body = ImageRequest.model_validate(fields)
+    except ValidationError as exc:
+        # The field's name and what is wrong with it, never what was sent.
+        first = exc.errors(include_input=False, include_url=False)[0]
+        name = str(first["loc"][0]) if first["loc"] else None
+        raise _bad(f"{name}: {first['msg']}", name) from None
+    source = await upload.read()
+    if images.file_format(source) is None:
+        raise _bad("image must be a PNG, JPEG or WebP file", "image")
+    return body, source
 
 
 async def _parse_audio_form(request: Request) -> FormData:
@@ -553,9 +653,12 @@ async def _audio_form(form: FormData, max_bytes: int) -> tuple[transcribe.Audio,
     fields["model"] = text("model", 100)
     if not fields["model"]:
         raise _bad("model is required: a transcription alias such as 'whisper'", "model")
-    for name, allowed in (("mode", MODES), ("privacy", PRIVACY_LEVELS)):
+    for name, allowed in ROUTING_FIELDS:
         value = text(name, 20)
         if value is not None and value.lower() not in allowed:
+            raise _bad(f"{name} must be one of: {', '.join(allowed)}", name)
+        # Blank must not mean "any provider": the app meant to name one.
+        if name == "only_provider" and value is None and name in form:
             raise _bad(f"{name} must be one of: {', '.join(allowed)}", name)
         fields[name] = value.lower() if value else None
 
@@ -669,6 +772,21 @@ def _privacy(caller: App, request: Request, asked: str | None) -> str:
             "privacy_below_app_minimum",
         )
     return privacy
+
+
+def _only(request: Request) -> str | None:
+    """Read the header that keeps a request with one provider.
+
+    Args:
+        request: Incoming ASGI request.
+
+    Returns:
+        The provider, or None if the header was omitted.
+
+    Raises:
+        GatewayError: The header names no known provider.
+    """
+    return _header(request, "x-hailiq-only-provider", PROVIDERS)
 
 
 def _header(request: Request, name: str, allowed: tuple[str, ...]) -> str | None:

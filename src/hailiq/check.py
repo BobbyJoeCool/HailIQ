@@ -13,10 +13,12 @@ import contextlib
 import io
 import json
 import sqlite3
+import struct
 import sys
 import time
 import uuid
 import wave
+import zlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -209,6 +211,33 @@ async def _check(
     return ProbeResult(result, ms, "ok" if result == "ok" else "tool_failed")
 
 
+def blue_square_png() -> bytes:
+    """Draw a 256x256 blue square, the picture edit models are asked to change.
+
+    Returns:
+        A PNG file.
+    """
+
+    def chunk(name: bytes, data: bytes) -> bytes:
+        """Frame one part of a PNG file.
+
+        Args:
+            name: Four-letter part name.
+            data: Its contents.
+
+        Returns:
+            The part with its length and checksum.
+        """
+        return (
+            struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+        )
+
+    row = b"\x00" + b"\x20\x40\xc0" * 256  # a zero (no filter), then the pixels
+    header = struct.pack(">IIBBBBB", 256, 256, 8, 2, 0, 0, 0)  # 8 bits per color, RGB
+    parts = (b"IHDR", header), (b"IDAT", zlib.compress(row * 256)), (b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunk(*part) for part in parts)
+
+
 def _probe_item(entry: ModelEntry) -> providers.Item | None:
     """Make the smallest request that shows a model works.
 
@@ -216,8 +245,8 @@ def _probe_item(entry: ModelEntry) -> providers.Item | None:
         entry: Candidate model to test.
 
     Returns:
-        A second of silence, one word to read, or a simple picture. None for a chat model, which
-        gets a prompt instead.
+        A second of silence, one word to read, a simple picture, or a change to one. None for a
+        chat model, which gets a prompt instead.
     """
     if entry.kind == "transcription":
         return transcribe.Audio("probe.wav", silent_wav(), "verbose_json")
@@ -225,6 +254,8 @@ def _probe_item(entry: ModelEntry) -> providers.Item | None:
         return speech.Speech("OK.", entry.voices[0][0])
     if entry.kind == "image":
         return images.Image("A plain blue square")
+    if entry.kind == "edit":
+        return images.Image("Make it red", source=blue_square_png())
     return None
 
 
