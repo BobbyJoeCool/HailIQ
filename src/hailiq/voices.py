@@ -7,6 +7,7 @@ to store the clip first is told to delete it again as part of the same request.
 
 import logging
 import re
+import uuid
 from dataclasses import dataclass, field, replace
 
 import anyio
@@ -83,6 +84,24 @@ def audio_type(content: bytes) -> str | None:
     return None
 
 
+def matches(content: bytes, wanted: str) -> bool:
+    """Tell whether audio is in the format it was asked for in.
+
+    Args:
+        content: Audio from a provider.
+        wanted: Audio format, a key of speech.FORMATS.
+
+    Returns:
+        False when the first bytes belong to another format. Raw PCM has no mark of its own, so
+        it only has to lack the others'.
+    """
+    marks = {b"OggS": "opus", b"fLaC": "flac", b"RIFF": "wav", b"ID3": "mp3"}
+    found = next((kind for mark, kind in marks.items() if content.startswith(mark)), None)
+    if wanted == "pcm":
+        return found is None
+    return (found or audio_type(content)) == wanted
+
+
 def refusal(entry: ModelEntry, item: Design | Clone) -> tuple[str, str] | None:
     """Say why a model can't do this as asked, before anything is sent to it.
 
@@ -140,10 +159,13 @@ async def call(entry: ModelEntry, item: Design | Clone, caller: media.Caller) ->
         The audio.
 
     Raises:
-        Exception: The provider refused or failed (see media.post).
+        Exception: The provider refused or failed (see media.post), or sent another format.
     """
     make = _design if isinstance(item, Design) else _clone
     spoken = await make(entry, item, caller)
+    # The app is told the format it asked for, so anything else would be unplayable there.
+    if not matches(spoken.content, item.format):
+        raise media.unreadable(entry)
     if item.format == "wav":
         return replace(spoken, content=speech.with_real_length(spoken.content))
     return spoken
@@ -191,18 +213,27 @@ async def _clone(entry: ModelEntry, item: Clone, caller: media.Caller) -> speech
     """
     voices = "https://api.deepinfra.com/v1/voices"
     kind = audio_type(item.reference)
-    stored = await media.post(
-        entry,
-        caller,
-        f"{voices}/add",
-        # The name is all the account's owner would see of a clip that couldn't be deleted.
-        form={"name": "hailiq-temporary", "description": "Deleted after one request"},
-        files={"files": (f"reference.{kind}", item.reference, f"audio/{kind}")},
-    )
-    voice_id = stored.json(entry).get("voice_id")
-    if not isinstance(voice_id, str) or not _VOICE_ID.fullmatch(voice_id):
-        raise media.unreadable(entry)
+    # Unique, so the clip can be found again when the answer with its ID never arrives.
+    label = f"hailiq-temporary-{uuid.uuid4().hex}"
+    voice_id = None
+    refused = False
     try:
+        try:
+            stored = await media.post(
+                entry,
+                caller,
+                f"{voices}/add",
+                form={"name": label, "description": "Deleted after one request"},
+                files={"files": (f"reference.{kind}", item.reference, f"audio/{kind}")},
+            )
+        except media.ProviderHTTPError as error:
+            # A 4xx says nothing was stored. After a 5xx, it may have been.
+            refused = error.status_code < 500
+            raise
+        answered = stored.json(entry).get("voice_id")
+        if not isinstance(answered, str) or not _VOICE_ID.fullmatch(answered):
+            raise media.unreadable(entry)
+        voice_id = answered
         body = {"text": item.text, "voice_id": voice_id, "response_format": item.format}
         settings = {"exaggeration": item.exaggeration, "cfg": item.cfg}
         body |= {name: value for name, value in settings.items() if value is not None}
@@ -214,13 +245,44 @@ async def _clone(entry: ModelEntry, item: Clone, caller: media.Caller) -> speech
         # Shielded: a request that timed out or was given up on is cancelled, and that would
         # stop the clean-up as well.
         with anyio.CancelScope(shield=True):
-            limited = replace(caller, timeout_s=DELETE_TIMEOUT_S)
-            if not await media.delete(limited, f"{voices}/{voice_id}"):
-                log.error(
-                    "A reference clip was left at %s: delete voice %s there",
-                    entry.provider,
-                    voice_id,
-                )
+            if not refused:
+                await _forget(entry, caller, voices, label, voice_id)
     if reply.content_type == "application/json":  # audio as base64 inside JSON
         return speech.Spoken(media.decode(reply.json(entry).get("audio"), entry))
     return speech.Spoken(speech.audio(entry, reply))
+
+
+async def _forget(
+    entry: ModelEntry, caller: media.Caller, voices: str, label: str, voice_id: str | None
+) -> None:
+    """Delete a stored clip, looking it up by name when its ID is unknown.
+
+    Logs an error when the clip is, or may be, still there. Never raises for a failed call.
+
+    Args:
+        entry: Model the clip was stored for.
+        caller: Credentials and HTTP client.
+        voices: Address of the provider's stored voices.
+        label: The unique name the clip was stored under.
+        voice_id: The provider's ID for it, or None when the upload gave no usable answer.
+    """
+    limited = replace(caller, timeout_s=DELETE_TIMEOUT_S)
+    ids = [voice_id]
+    if voice_id is None:
+        listed = (await media.look_up(limited, voices) or {}).get("voices")
+        found = [v for v in listed if isinstance(v, dict)] if isinstance(listed, list) else []
+        ids = [v.get("voice_id") for v in found if v.get("name") == label]
+        ids = [i for i in ids if isinstance(i, str) and _VOICE_ID.fullmatch(i)]
+        if not ids:
+            # Not proof that it isn't there: the list may be unreadable, or the upload still
+            # being processed.
+            log.error(
+                "A reference clip may be left at %s: look for a voice named %s there",
+                entry.provider,
+                label,
+            )
+    for each in ids:
+        if not await media.delete(limited, f"{voices}/{each}"):
+            log.error(
+                "A reference clip was left at %s: delete voice %s there", entry.provider, each
+            )

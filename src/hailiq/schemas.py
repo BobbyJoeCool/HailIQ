@@ -285,6 +285,8 @@ class DesignRequest(_SpokenRequest):
 class CloneRequest(_SpokenRequest):
     """Model the text fields of a request to speak in the voice of an uploaded clip."""
 
+    # Longer than OpenAI's limit for speech; voices.refusal() knows each provider's own.
+    input: str = Field(min_length=1, max_length=max(voices.MAX_TEXTS["clone"].values()))
     # The widest range any model takes; voices.refusal() knows each provider's own.
     exaggeration: float | None = Field(None, ge=0, le=2)
     cfg: float | None = Field(None, ge=0, le=1)

@@ -7,6 +7,7 @@ documentation.
 import base64
 import json
 import logging
+import re
 from dataclasses import replace
 
 import httpx
@@ -64,6 +65,7 @@ class DeepInfra:
         self.speech = [sound(SPOKEN, "audio/wav")]
         self.added = httpx.Response(200, json={"user_id": "u", "voice_id": "v1", "name": "n"})
         self.delete_status = 200
+        self.label = None  # the name the last clip was stored under
 
     def __call__(self, request):
         """Answer one request.
@@ -81,9 +83,14 @@ class DeepInfra:
         self.calls.append(request)
         path = request.url.path
         if path == "/v1/voices/add":
-            if self.added.status_code == 200:
+            self.label = re.search(rb"hailiq-temporary-[0-9a-f]{32}", request.content)[0].decode()
+            if isinstance(self.added, Exception) or self.added.status_code != 400:
                 self.stored.add("v1")
             answer = self.added
+        elif request.method == "GET":
+            mine = [{"user_id": "u", "voice_id": v, "name": self.label} for v in self.stored]
+            other = {"user_id": "u", "voice_id": "keep", "name": "the owner's own voice"}
+            answer = httpx.Response(200, json={"voices": [other, *mine]})
         elif request.method == "DELETE":
             if self.delete_status == 200:
                 self.stored.discard(path.rsplit("/", 1)[1])
@@ -302,7 +309,155 @@ def test_unusable_voice_id(api, deep, voice_id):
     """
     deep.added = httpx.Response(200, json={"voice_id": voice_id})
     assert clone(api).status_code >= 500
+    # The clip was stored all the same, so it is found by its name and deleted.
+    assert set(deep.paths()) == {
+        "POST /v1/voices/add",
+        "GET /v1/voices",
+        "DELETE /v1/voices/v1",
+    }
+    assert deep.stored == set()
+
+
+@pytest.mark.parametrize(
+    "lost", [httpx.ReadTimeout("slow"), httpx.ReadError("cut"), httpx.Response(502, json={})]
+)
+def test_a_lost_upload_answer_still_deletes_the_clip(api, deep, lost):
+    """Find a clip by its unique name when the provider stored it but the answer never came.
+
+    Args:
+        api: API client.
+        deep: Fake DeepInfra.
+        lost: What came back instead of the voice's ID.
+    """
+    deep.added = lost
+    assert clone(api).status_code >= 500
+    assert "DELETE /v1/voices/v1" in deep.paths() and deep.stored == set()
+    assert "DELETE /v1/voices/keep" not in deep.paths()
+
+
+def test_a_clip_that_cant_be_found_is_reported_by_name(api, deep, caplog, monkeypatch):
+    """Log the name to look for when the list can't be read.
+
+    Args:
+        api: API client.
+        deep: Fake DeepInfra.
+        caplog: Captured log lines.
+        monkeypatch: Replaces the lookup.
+    """
+
+    async def unreadable(caller, url):
+        """Fail to read the list.
+
+        Args:
+            caller: Ignored.
+            url: Ignored.
+
+        Returns:
+            None, always.
+        """
+        return None
+
+    monkeypatch.setattr(voices.media, "look_up", unreadable)
+    deep.added = httpx.ReadTimeout("slow")
+    assert clone(api).status_code >= 500
+    assert f"look for a voice named {deep.label}" in caplog.text
+
+
+def test_a_refused_upload_needs_no_clean_up(api, deep):
+    """Make no further calls when the provider said it stored nothing.
+
+    Args:
+        api: API client.
+        deep: Fake DeepInfra.
+    """
+    deep.added = httpx.Response(400, json={"detail": "too short"})
+    assert clone(api).status_code >= 400
     assert set(deep.paths()) == {"POST /v1/voices/add"}
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_audio_in_another_format_is_a_failure(api, deep, as_json):
+    """Never label a WAV as the MP3 that was asked for; the next model may do better.
+
+    Args:
+        api: API client.
+        deep: Fake DeepInfra.
+        as_json: Whether the audio comes inside JSON.
+    """
+    audio = "data:audio/wav;base64," + base64.b64encode(SPOKEN).decode()
+    wrong = httpx.Response(200, json={"audio": audio}) if as_json else sound(SPOKEN)
+    deep.speech = [wrong, sound(b"ID3 an mp3")]
+    r = clone(api, response_format="mp3")
+    assert r.status_code == 200 and r.content == b"ID3 an mp3"
+    assert r.headers["x-hailiq-model"] == CLONE_B.model
+
+
+@pytest.mark.parametrize(
+    ("content", "kind"),
+    [
+        (b"ID3x", "mp3"),
+        (b"\xff\xfbx", "mp3"),
+        (b"OggSx", "opus"),
+        (b"fLaCx", "flac"),
+        (SPOKEN, "wav"),
+        (b"\x01\x00\x02\x00", "pcm"),
+    ],
+)
+def test_matches_knows_every_format(content, kind):
+    """Accept each format as itself and as no other that can be told apart.
+
+    Args:
+        content: Start of the audio.
+        kind: Its format.
+    """
+    accepted = {k for k in voices.FORMATS["deepinfra"] if voices.matches(content, k)}
+    # An MP3 without a tag starts with bytes that are also an ordinary PCM sample.
+    assert accepted - ({"pcm"} if content.startswith(b"\xff") else set()) == {kind}
+
+
+def test_clone_takes_longer_texts_than_speech(api, deep):
+    """Take as much text as the provider reads, and refuse more before the clip goes anywhere.
+
+    Args:
+        api: API client.
+        deep: Fake DeepInfra.
+    """
+    assert clone(api, input="x" * 5001).status_code == 400
+    assert deep.calls == []
+    assert clone(api, input="x" * 5000).status_code == 200
+
+
+def test_the_cap_stops_voices_before_any_call(api, deep):
+    """Refuse with 402, without uploading the clip, when the price doesn't fit under the cap.
+
+    Args:
+        api: API client.
+        deep: Fake DeepInfra.
+    """
+    api.app.state.gateway.catalog = replace(CATALOG, monthly_paid_cap_usd=0.0001)
+    for ask in (design, clone):
+        r = ask(api)
+        assert r.status_code == 402 and r.json()["error"]["code"] == "paid_cap_reached"
+    assert deep.calls == []
+
+
+def test_a_cooling_model_gets_no_clip(api, deep):
+    """Skip a model that just failed: its clip upload would be for nothing.
+
+    Args:
+        api: API client.
+        deep: Fake DeepInfra.
+    """
+    deep.speech = [httpx.Response(500, json={}), sound(SPOKEN, "audio/wav")]
+    assert clone(api).headers["x-hailiq-attempts"] == "2"
+    deep.calls.clear()
+    r = clone(api)
+    assert r.status_code == 200 and r.headers["x-hailiq-model"] == CLONE_B.model
+    assert deep.paths() == [
+        "POST /v1/voices/add",
+        "POST /v1/inference/vendor/clone-b",
+        "DELETE /v1/voices/v1",
+    ]
 
 
 @pytest.mark.parametrize(

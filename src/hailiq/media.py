@@ -252,3 +252,25 @@ async def delete(caller: Caller, url: str) -> bool:
         return reply.is_success or reply.status_code == 404
     except (httpx.HTTPError, TimeoutError):
         return False
+
+
+async def look_up(caller: Caller, url: str) -> dict[str, Any] | None:
+    """Read a JSON object about what a provider has stored.
+
+    Args:
+        caller: Credentials, time limit and HTTP client.
+        url: Address to read.
+
+    Returns:
+        The object, or None if it couldn't be read. Never raises for a failed call, for the same
+        reason as delete().
+    """
+    try:
+        with anyio.fail_after(caller.timeout_s):
+            async with caller.http() as client:
+                headers = {"Authorization": f"Bearer {caller.key}"}
+                reply = await client.get(url, headers=headers, timeout=caller.timeout_s)
+        data = reply.json() if reply.is_success else None
+    except (httpx.HTTPError, TimeoutError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
