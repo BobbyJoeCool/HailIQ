@@ -32,6 +32,9 @@ EDIT_RATIOS = {
     "1024x1536": "2:3",
 }
 
+# Cloudflare's edit models take pictures with both sides under this many pixels.
+CLOUDFLARE_MAX_SOURCE = 512
+
 
 @dataclass(frozen=True)
 class Image:
@@ -82,6 +85,11 @@ def refusal(entry: ModelEntry, image: Image) -> tuple[str, str] | None:
         # Left to itself it makes a fixed shape, not the source's, so the app has to choose.
         if image.size == "auto":
             return "image_options_unavailable", "cloudflare needs a size to edit into."
+        sides = dimensions(image.source)
+        # Checked here, so an alias with another model behind it goes on to that one.
+        if sides is None or max(sides) >= CLOUDFLARE_MAX_SOURCE:
+            limit = f"{CLOUDFLARE_MAX_SOURCE}x{CLOUDFLARE_MAX_SOURCE}"
+            return "image_options_unavailable", f"cloudflare only edits pictures under {limit}."
     elif image.size not in ("auto", *EDIT_RATIOS):
         return "image_options_unavailable", f"{entry.provider} can't edit into {image.size}."
     if entry.provider != "venice":
@@ -230,6 +238,47 @@ def file_format(content: bytes) -> str | None:
         return "jpeg"
     if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
         return "webp"
+    return None
+
+
+def dimensions(content: bytes) -> tuple[int, int] | None:
+    """Read an image's width and height from its header, without decoding it.
+
+    Args:
+        content: Image file.
+
+    Returns:
+        Width and height in pixels, or None when the header can't be read.
+    """
+    kind = file_format(content)
+    if kind == "png" and content[12:16] == b"IHDR" and len(content) >= 24:
+        return int.from_bytes(content[16:20], "big"), int.from_bytes(content[20:24], "big")
+    if kind == "webp" and len(content) >= 30:
+        # The first part's name says which of the three kinds of WebP this is.
+        if content[12:16] == b"VP8X":  # stores each side minus one, in 3 bytes
+            width, height = content[24:27], content[27:30]
+            return int.from_bytes(width, "little") + 1, int.from_bytes(height, "little") + 1
+        if content[12:16] == b"VP8L":  # each side minus one, in 14 bits after a marker byte
+            bits = int.from_bytes(content[21:25], "little")
+            return (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1
+        if content[12:16] == b"VP8 ":  # 14 bits each; the top two are a scaling hint
+            width, height = content[26:28], content[28:30]
+            return (
+                int.from_bytes(width, "little") & 0x3FFF,
+                int.from_bytes(height, "little") & 0x3FFF,
+            )
+    if kind == "jpeg":
+        at = 2
+        while at + 9 <= len(content) and content[at] == 0xFF:
+            marker = content[at + 1]
+            if marker == 0xFF:  # padding before a marker
+                at += 1
+                continue
+            # C0 to CF start the picture and hold its size, except these three, which are tables.
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                height, width = content[at + 5 : at + 7], content[at + 7 : at + 9]
+                return int.from_bytes(width, "big"), int.from_bytes(height, "big")
+            at += 2 + int.from_bytes(content[at + 2 : at + 4], "big")
     return None
 
 
