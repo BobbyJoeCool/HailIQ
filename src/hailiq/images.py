@@ -23,15 +23,13 @@ FORMATS = ("png", "jpeg", "webp")
 # Longest prompt each provider takes, in characters. DeepInfra gives no limit.
 MAX_PROMPTS = {"venice": 1500, "cloudflare": 2048}
 MAX_PROMPT = 4000
-# Venice's edit models take a shape instead of a size.
+# Venice's edit models take a shape instead of a size. 1792x1024 (7:4) isn't one of theirs.
 EDIT_RATIOS = {
     "256x256": "1:1",
     "512x512": "1:1",
     "1024x1024": "1:1",
     "1536x1024": "3:2",
     "1024x1536": "2:3",
-    "1792x1024": "16:9",
-    "1024x1792": "9:16",
 }
 
 
@@ -77,6 +75,8 @@ def refusal(entry: ModelEntry, image: Image) -> tuple[str, str] | None:
     longest = MAX_PROMPTS.get(entry.provider, MAX_PROMPT)
     if len(image.prompt) > longest:
         return "input_too_long", f"{entry.provider} takes prompts up to {longest} characters."
+    if image.source is not None and image.size not in ("auto", *EDIT_RATIOS):
+        return "image_options_unavailable", f"{entry.provider} can't edit into {image.size}."
     if entry.provider == "cloudflare" and image.size != "1024x1024":
         return "image_options_unavailable", "cloudflare only makes 1024x1024 images."
     if entry.provider != "venice":

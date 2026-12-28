@@ -415,33 +415,41 @@ def create_app(
             An OpenAI JSON response with the image as base64.
 
         Raises:
-            GatewayError: Validation or provider routing fails.
+            GatewayError: Admission, validation or provider routing fails.
         """
-        # The whole upload stays under the general request limit (BodyLimit).
+        gw: router.Gateway = app.state.gateway
+        # Taken before the upload is read, so an app at its limit can't fill memory with pictures.
+        release = gw.slots.take(caller.name)
         try:
-            form = await request.form(max_files=1, max_fields=len(EDIT_FIELDS))
-        except BodyLimitError:
-            raise
-        except HTTPException:
-            raise _bad("Send multipart/form-data with one image, a prompt and a model.") from None
-        try:
-            body, source = await _edit_form(form)
+            # The whole upload stays under the general request limit (BodyLimit).
+            try:
+                form = await request.form(max_files=1, max_fields=len(EDIT_FIELDS))
+            except BodyLimitError:
+                raise
+            except HTTPException:
+                raise _bad(
+                    "Send multipart/form-data with one image, a prompt and a model."
+                ) from None
+            try:
+                body, source = await _edit_form(form)
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await form.close()
+            job = router.Job(
+                app=caller,
+                alias=body.model,
+                mode=body.mode or _header(request, "x-hailiq-mode", MODES) or caller.default_mode,
+                privacy=_privacy(caller, request, body.privacy),
+                messages=[],
+                params={},
+                stream=False,
+                kind="edit",
+                item=replace(body.item(), size=body.size, source=source),
+                only_provider=body.only_provider or _only(request),
+            )
+            return await router.run(gw, job, release_slot=release)
         finally:
-            with anyio.CancelScope(shield=True):
-                await form.close()
-        job = router.Job(
-            app=caller,
-            alias=body.model,
-            mode=body.mode or _header(request, "x-hailiq-mode", MODES) or caller.default_mode,
-            privacy=_privacy(caller, request, body.privacy),
-            messages=[],
-            params={},
-            stream=False,
-            kind="edit",
-            item=replace(body.item(), size=body.size, source=source),
-            only_provider=body.only_provider or _only(request),
-        )
-        return await router.run(app.state.gateway, job)
+            release()
 
     @app.post(AUDIO_PATH)
     async def audio_transcriptions(request: Request, caller: Annotated[App, Depends(require_app)]):
@@ -553,6 +561,8 @@ async def _edit_form(form: FormData) -> tuple[ImageRequest, bytes]:
     """
     fields = {}
     for name, value in form.multi_items():
+        if name == "image[]":  # how OpenAI's SDK names a list, here of one picture
+            name = "image"
         if name not in EDIT_FIELDS:
             raise _bad(f"{name} is not supported by HailIQ", name)
         if name in fields:
@@ -646,6 +656,9 @@ async def _audio_form(form: FormData, max_bytes: int) -> tuple[transcribe.Audio,
     for name, allowed in ROUTING_FIELDS:
         value = text(name, 20)
         if value is not None and value.lower() not in allowed:
+            raise _bad(f"{name} must be one of: {', '.join(allowed)}", name)
+        # Blank must not mean "any provider": the app meant to name one.
+        if name == "only_provider" and value is None and name in form:
             raise _bad(f"{name} must be one of: {', '.join(allowed)}", name)
         fields[name] = value.lower() if value else None
 

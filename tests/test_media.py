@@ -952,6 +952,7 @@ def test_venice_edit(api, web, settings, caplog):
         {"content": b"not a picture"},
         {"n": "2"},
         {"size": "4096x4096"},
+        {"size": "1792x1024"},  # a shape Venice doesn't make
         {"mask": "x"},
         {"prompt": ""},
         {"prompt": ["one", "two"]},
@@ -1000,6 +1001,38 @@ def test_only_provider(api, web, provider):
     assert len(web.calls) == before
 
 
+@pytest.mark.parametrize("value", ["", "  ", "nobody"])
+def test_unusable_only_provider_on_a_transcription(api, web, transcriber, value):
+    """Refuse a blank or unknown provider instead of sending the recording to any of them.
+
+    Args:
+        api: API client.
+        web: Fake internet.
+        transcriber: Fake LiteLLM transcription.
+        value: What the app sent.
+    """
+    r = listen(api, "nova", only_provider=value)
+    assert r.status_code == 400 and r.json()["error"]["param"] == "only_provider"
+    assert web.calls == [] and transcriber.calls == []
+
+
+def test_edit_takes_a_slot_before_reading_the_upload(api, web):
+    """Turn an app at its limit away without parsing its picture, and hand slots back after errors.
+
+    Args:
+        api: API client.
+        web: Fake internet.
+    """
+    slots = api.app.state.gateway.slots
+    held = [slots.take("scribeiq") for _ in range(slots.limit)]
+    # Read first, this upload would be a 400: it isn't a picture.
+    assert repaint(api, content=b"not a picture").status_code == 429
+    for release in held:
+        release()
+    assert repaint(api, content=b"not a picture").status_code == 400
+    assert slots.busy["scribeiq"] == 0 and web.calls == []
+
+
 def test_edit_probe_is_a_picture():
     """Give the model check a real picture to change."""
     item = check._probe_item(VENICE_EDIT)
@@ -1022,6 +1055,8 @@ def test_openai_sdk(api, web):
     assert base64.b64decode(made.data[0].b64_json) == PNG and made.output_format == "png"
     web.answers["api.venice.ai"] = httpx.Response(200, content=PNG)
     edited = sdk.images.edit(model="repaint", image=("a.png", PNG), prompt="a red kite")
+    assert base64.b64decode(edited.data[0].b64_json) == PNG
+    edited = sdk.images.edit(model="repaint", image=[("a.png", PNG)], prompt="a red kite")
     assert base64.b64decode(edited.data[0].b64_json) == PNG
 
 
