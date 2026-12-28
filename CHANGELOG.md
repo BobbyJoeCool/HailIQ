@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 (Dec 27, 2026)
+
+### Before you upgrade
+- **Save `config/models.yaml` before pulling.** It is no longer in git, so pulling deletes it from
+  an existing checkout. See "Model catalog" in `deploy/OPERATIONS.md`.
+- **Free models need two things, or they are skipped.** In `models.yaml`, each free model needs a
+  `credential` whose profile (under `credentials:`) has `require_hard_zero_overage: true`;
+  `config/models.example.yaml` shows how. Then, once you have checked that the provider can't
+  bill that key, tick Free for it on the Provider keys page. The confirmation lasts 30 days, and
+  `hailiq-alert` warns before it runs out.
+- **Every paid OpenRouter model needs a `price` in `models.yaml`,** or it is skipped. The price is
+  also the most HailIQ lets a host charge.
+- **Going back to 1.1.0 takes a few steps,** for the keys, the app registry and `models.yaml`. See
+  "Going back to an older version" in `deploy/OPERATIONS.md`.
 
 ### Added
 - Text to speech: `POST /v1/audio/speech` (OpenAI format) through Azure Speech, Cloudflare,
@@ -17,6 +30,15 @@
   They need a `price`, since LiteLLM has none. Venice's own system prompt and web search are
   turned off. Tag an entry `no-train` only if Venice lists the model as private.
 - `min_p` and `repetition_penalty` on chat requests, passed to Venice and left out elsewhere.
+- A monthly budget for each app, set on the Apps page (`monthly_budget_usd` in `apps.yaml`).
+  An app's spending can also be kept out of the overall total (`counts_toward_total: false`);
+  it then needs a budget of its own. Over budget, a request that needs a paid model gets a 402
+  `app_budget_reached`. `GET /usage` and `hailiq-alert` cover app budgets too.
+- A monthly spend limit for each provider key, and a Free checkbox that marks a key as one that
+  can't be billed. A key marked Free is never used for a paid call.
+- Keys for Azure Speech, Cloudflare, Deepgram, DeepInfra, Speechify and Venice on the Provider
+  keys page, and separate paid keys for OpenRouter and Gemini (`openrouter__paid`,
+  `gemini__paid`).
 - The weekly model report on the dashboard: Overview shows the newest run's outcome with each
   failing model and why, and a Models page has the full report. It updates each time
   `hailiq-watch-models` runs, and says so when a weekly run was missed.
@@ -28,8 +50,10 @@
 - Provider balances (#38): a Balances page on the dashboard and `GET /balances` (admin key)
   show, for each provider with a key, what's left where the provider reports it: ElevenLabs'
   monthly plan credits and reset date (plus about how many minutes of transcription that
-  leaves after the reserve and uploads in flight), and OpenRouter's prepaid credit
-  (`/api/v1/credits`). Providers with no balance a normal key can read show "not reported".
+  leaves after the reserve and uploads in flight), and the prepaid credit at OpenRouter,
+  Venice, Deepgram, Speechify and DeepInfra. An OpenRouter key marked Free shows its free
+  requests left today instead. Providers with no balance to read show "not reported", and a key
+  that isn't allowed to read billing says so.
   Every row has HailIQ's logged spend there this month, counted per attempt, so a paid
   attempt that failed is charged to its own provider, not the one that answered. Readings are cached for 5 minutes (a
   failed one for 1); replacing or removing a key drops its reading. No key or provider error
@@ -44,11 +68,14 @@
   `model` naming the entry that did. Same privacy filter, modes, fallback and cooldowns as chat.
 - A `transcription:` section in `models.yaml`, kept apart from chat aliases (a chat alias
   can't be sent audio, and the reverse), with a `whisper` alias: Groq's hosted Whisper on its
-  free tier. Paid transcription models are refused for now. `transcription_timeout_seconds`
+  free tier. `transcription_timeout_seconds`
   (1800 in `models.yaml`, so ElevenLabs can finish a long episode) is the deadline for one
   audio request.
 - Audio uploads up to 25 MB (`HAILIQ_MAX_AUDIO_BYTES`); a larger file gets a 413
   `audio_too_large` that says to compress or split it. Chat keeps its 4 MB limit.
+- An upload whose name has no extension HailIQ knows is sent under the format its first bytes
+  show, so a browser recording named `blob` isn't taken for a WAV. A wrong extension is corrected
+  only for WebM, MP4, Ogg, FLAC and WAV files.
 - The request log fills `audio_seconds` for transcriptions, and `/usage` totals it. No audio,
   file name or transcript text is stored.
 - `hailiq-check-models` probes transcription models with one second of silence.
@@ -76,9 +103,16 @@
 - New dependencies: `python-multipart`, for the upload, and `tinytag` (MIT), for audio length.
 
 ### Changed
+- Paid calls set aside their worst-case cost in the database before they are sent. What has been
+  spent or set aside still counts after a restart, and months follow UTC.
+- A paid model with no known price is skipped, since the cap can't cover it. Give it a `price` in
+  `models.yaml`.
+- A provider that answers 402 (out of credit) no longer ends the request: HailIQ tries the next
+  model. A rejected paid key no longer pauses the free models of the same provider.
+- In Docker, the app registry lives at `data/apps/apps.yaml`, copied from `config/apps.yaml` on
+  first start, and `config/` is mounted read-only.
 - `config/models.yaml` is no longer in git: the model list is private, and
-  `config/models.example.yaml` shows the shape. **Pulling this deletes the file from an existing
-  checkout, so save it first**: see "Model catalog" in `deploy/OPERATIONS.md`.
+  `config/models.example.yaml` shows the shape.
   `deploy/push-models.sh` checks a catalog, sends it to the server and reloads HailIQ.
 - `hailiq-backup` also copies `models.yaml` to `data/backups/models-<date>.yaml` and keeps the
   newest 14. If one of the two can't be copied, the other still is, and the alert is sent.
