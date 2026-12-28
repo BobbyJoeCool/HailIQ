@@ -102,6 +102,9 @@ class ModelEntry:
         price: Dollars per million input and output tokens, or None to use LiteLLM's prices.
         unit_price: Dollars per unit (PRICE_UNITS) of a paid model that isn't priced by token.
         voices: For speech, pairs of the voice name apps ask for and the provider's own name.
+        approved_as: For a free voice that isn't in models.yaml (voicelist.py), the catalog model
+            on the same key whose Free confirmation covers it.
+        credits_per_character: For speech at a provider with monthly credits, what a character uses.
     """
 
     model: str  # LiteLLM model name, e.g. groq/openai/gpt-oss-120b
@@ -115,6 +118,8 @@ class ModelEntry:
     price: tuple[float, float] | None = None
     unit_price: float | None = None
     voices: tuple[tuple[str, str], ...] = ()
+    approved_as: str | None = None
+    credits_per_character: float = 1.0
 
     @property
     def provider(self) -> str:

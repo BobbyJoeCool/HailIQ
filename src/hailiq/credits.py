@@ -72,14 +72,14 @@ class CheckFailed(Exception):
 
 
 class Exhausted(Exception):
-    """The file needs more credits than are left this month (after the reserve)."""
+    """The request needs more credits than are left this month (after the reserve)."""
 
     def __init__(self, provider: str, need: int, available: int, resets: str | None):
         """Capture the requested and remaining credits in a billing period.
 
         Args:
             provider: Provider that enforces the credit budget
-            need: Credits estimated for the file
+            need: Credits estimated for the request
             available: Credits available for admission
             resets: Timestamp when the balance resets.
         """
@@ -89,7 +89,7 @@ class Exhausted(Exception):
         self.resets = resets
         when = f" They reset on {resets}." if resets else ""
         super().__init__(
-            f"This file needs about {need:,} {provider} credits, but only {available:,} are "
+            f"This request needs about {need:,} {provider} credits, but only {available:,} are "
             f"left this month after the reserve.{when}"
         )
 
@@ -288,7 +288,7 @@ class CreditGuard:
         self,
         provider: str,
         plan: CreditPlan,
-        seconds: float,
+        need: int,
         key: str,
         client: httpx.AsyncClient,
         timeout_s: float,
@@ -298,7 +298,7 @@ class CreditGuard:
         Args:
             provider: Provider with a subscription credit plan
             plan: Credit rate and protected reserve
-            seconds: Uploaded audio duration
+            need: Credits the request uses
             key: Provider API credential
             client: HTTP client for the usage check
             timeout_s: Time allowed for admission and the provider reads.
@@ -311,7 +311,6 @@ class CreditGuard:
             Exhausted: The upload and reserve exceed available credits.
             TimeoutError: The lock or usage check ran past the remaining deadline.
         """
-        need = estimate(plan, seconds)
         with anyio.fail_after(max(0.0, timeout_s)):
             await self._lock.acquire()
             try:

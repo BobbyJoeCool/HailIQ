@@ -167,8 +167,14 @@ def route_key(entry: ModelEntry, settings: Settings, catalog: Catalog) -> tuple[
     if entry.tier == "free":
         if not profile or not profile.require_hard_zero_overage or settings.keystore is None:
             return None, "billing_unverified"
-        # Only this exact model, on this exact key, for as long as the confirmation lasts.
-        verified = settings.keystore.verified_free_key(ref, entry.credential, entry.model)
+        # Only this exact model, on this exact key, for as long as the confirmation lasts. A voice
+        # read from the provider's list isn't in the confirmation by name. It counts as covered by
+        # a catalog model on the same key, but only while the operator says that key can't be
+        # charged for anything.
+        if entry.approved_as and not settings.keystore.is_free(ref):
+            return None, "billing_unverified"
+        approved = entry.approved_as or entry.model
+        verified = settings.keystore.verified_free_key(ref, entry.credential, approved)
         if verified != key:
             return None, "billing_unverified"
     elif settings.keystore is not None and settings.keystore.is_free(ref):

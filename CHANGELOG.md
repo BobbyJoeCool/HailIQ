@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- Every ready-made voice of every provider: `GET /v1/audio/voices` reads them live from Azure,
+  Cloudflare, Deepgram, DeepInfra, ElevenLabs, Speechify and Venice, and says what each one can do
+  (language, gender, styles, tags, a preview), what it costs, and whether the calling app can use
+  it. `POST /v1/audio/speech` speaks with one when `model` and `voice` are sent as listed, with an
+  optional `style`. They don't have to be in `models.yaml`, and all of them count as `may-train`.
+- Speech through ElevenLabs, with the voices in the account. It uses the plan's monthly credits
+  and leaves the transcription reserve alone.
 - Image editing through Cloudflare Workers AI, on its free tier only: models under `edit:` can be
   `cloudflare/...`. The request needs a `size`, and a picture that isn't under 512x512 goes to
   the next model behind the alias.

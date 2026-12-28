@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from . import credits as creditlib
-from . import images, media, providers, speech, transcribe, voices
+from . import images, media, providers, speech, transcribe, voicelist, voices
 from .apps import App
 from .billing import key_slot, route_key
 from .catalog import KINDS, Catalog, ModelEntry
@@ -113,6 +113,7 @@ class Job:
         item: The upload, text or prompt of a request that isn't chat, kept only for the request.
         request_id: Request correlation identifier returned to the caller.
         only_provider: The one provider the app allows this request to go to, if it named one.
+        direct: The listed voice this request names (voicelist.py), instead of an alias.
     """
 
     app: App
@@ -127,6 +128,7 @@ class Job:
     item: providers.Item | None = None  # every kind but chat; never logged
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     only_provider: str | None = None
+    direct: ModelEntry | None = None
 
 
 @dataclass
@@ -142,6 +144,7 @@ class Gateway:
         credits: Provider transcription credit admission guard.
         http: Client factory for HTTP provider metadata calls.
         audio_intake: Semaphore limiting concurrent audio intake on the host.
+        voice_lists: The ready-made voices read from each provider.
     """
 
     settings: Settings
@@ -154,6 +157,7 @@ class Gateway:
     http: Callable[[], httpx.AsyncClient] | None = None
 
     audio_intake: anyio.Semaphore = field(init=False)
+    voice_lists: voicelist.VoiceLists = field(default_factory=voicelist.VoiceLists)
 
     def __post_init__(self):
         """Create request slots, audio intake capacity and the provider credit client."""
@@ -177,7 +181,8 @@ async def candidates(gw: Gateway, job: Job) -> list[ModelEntry]:
         GatewayError: The alias is unknown or has no eligible model.
     """
     section = gw.catalog.section(job.kind)
-    entries = section.get(job.alias)
+    # A listed voice is the only candidate: another one would answer in a different voice.
+    entries = (job.direct,) if job.direct else section.get(job.alias)
     if entries is None:
         names = ", ".join(sorted(section)) or "(none configured)"
         other = next((k for k in KINDS if job.alias in gw.catalog.section(k)), None)
@@ -545,7 +550,7 @@ async def run(gw: Gateway, job: Job, *, release_slot: Callable[[], None] | None 
 
 
 async def _hold_credits(gw, job, entry, api_key, attempts, record, carry, deadline):
-    """Measure the audio file and check and reserve its provider credits before upload.
+    """Work out what a request needs and check and reserve those provider credits first.
 
     Args:
         gw: Active gateway state.
@@ -564,8 +569,12 @@ async def _hold_credits(gw, job, entry, api_key, attempts, record, carry, deadli
         TimeoutError: Credit admission ran out of time.
         GatewayError: The upload's duration could not be read.
     """
+    plan = gw.catalog.credit_plans[entry.provider]
     try:
-        seconds = job.item.seconds()
+        if isinstance(job.item, speech.Speech):
+            need = speech.credits_needed(entry, job.item)
+        else:
+            need = creditlib.estimate(plan, job.item.seconds())
     except transcribe.UnreadableAudio:
         attempts.append(Attempt(entry.model, "audio_unreadable"))
         await _save(gw, record("error", error="audio_unreadable"))
@@ -577,11 +586,10 @@ async def _hold_credits(gw, job, entry, api_key, attempts, record, carry, deadli
             "audio_unreadable",
             headers=_headers(job, entry, attempts),
         ) from None
-    plan = gw.catalog.credit_plans[entry.provider]
     try:
         async with gw.http() as client:
             return await gw.credits.hold(
-                entry.provider, plan, seconds, api_key, client, deadline - time.monotonic()
+                entry.provider, plan, need, api_key, client, deadline - time.monotonic()
             )
     except creditlib.Exhausted as exc:
         attempts.append(Attempt(entry.model, "credits_exhausted"))
@@ -707,7 +715,7 @@ async def _try_models(gw, job, chosen, attempts, record, carry, deadline, releas
                 break
 
         hold = None
-        if job.kind == "transcription" and entry.provider in gw.catalog.credit_plans:
+        if job.kind in ("transcription", "speech") and entry.provider in gw.catalog.credit_plans:
             try:
                 hold = await _hold_credits(
                     gw, job, entry, api_key, attempts, record, carry, deadline
