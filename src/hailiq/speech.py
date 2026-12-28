@@ -116,7 +116,7 @@ async def _openai_style(
         "response_format": speech.format,
         "speed": speech.speed,
     }
-    return Spoken(_audio(entry, await media.post(entry, caller, url, json_body=body)))
+    return Spoken(audio(entry, await media.post(entry, caller, url, json_body=body)))
 
 
 # Deepgram's encoding options for each format. MP3 and AAC have a fixed sample rate.
@@ -156,7 +156,7 @@ async def _deepgram(entry: ModelEntry, speech: Speech, voice: str, caller: media
         params=params,
         json_body={"text": speech.text},
     )
-    return Spoken(_audio(entry, reply))
+    return Spoken(audio(entry, reply))
 
 
 async def _cloudflare(
@@ -178,7 +178,7 @@ async def _cloudflare(
     """
     body = {"text": speech.text, "speaker": voice, **_DEEPGRAM_FORMATS[speech.format]}
     url = media.cloudflare_url(caller, _name(entry))
-    return Spoken(_audio(entry, await media.post(entry, caller, url, json_body=body)))
+    return Spoken(audio(entry, await media.post(entry, caller, url, json_body=body)))
 
 
 _AZURE_FORMATS = {
@@ -236,7 +236,7 @@ async def _azure(entry: ModelEntry, speech: Speech, voice: str, caller: media.Ca
         },
         content=body.encode(),
     )
-    return Spoken(_audio(entry, reply))
+    return Spoken(audio(entry, reply))
 
 
 _SPEECHIFY_FORMATS = {
@@ -281,7 +281,7 @@ async def _speechify(entry: ModelEntry, speech: Speech, voice: str, caller: medi
     )
 
 
-def _audio(entry: ModelEntry, reply: media.Reply) -> bytes:
+def audio(entry: ModelEntry, reply: media.Reply) -> bytes:
     """Take the audio from a reply that should be nothing but audio.
 
     Args:
@@ -385,7 +385,7 @@ def units(entry: ModelEntry, speech: Speech, spoken: Spoken | None = None) -> fl
     return (characters(entry, speech) if billed is None else billed) / 1e6
 
 
-def _with_real_length(content: bytes) -> bytes:
+def with_real_length(content: bytes) -> bytes:
     """Replace the placeholder length in a WAV header with the real one.
 
     Some providers write the header before they know how long the speech will be, and leave a
@@ -434,5 +434,5 @@ async def call(entry: ModelEntry, speech: Speech, caller: media.Caller) -> Spoke
     voice = dict(entry.voices)[speech.voice]
     spoken = await ADAPTERS[entry.provider].send(entry, speech, voice, caller)
     if speech.format == "wav":
-        return replace(spoken, content=_with_real_length(spoken.content))
+        return replace(spoken, content=with_real_length(spoken.content))
     return spoken

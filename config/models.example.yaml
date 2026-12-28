@@ -137,3 +137,15 @@ image:
 edit:
   repaint:
     - { model: venice/qwen-edit-uncensored, tier: paid, credential: venice_paid, data: no-train, price: { image: 0.04 } }
+
+# A description to a clip of a made-up voice: POST /v1/audio/voices/design.
+# price is per million characters of text (checked Dec 27, 2026).
+design:
+  voice-design:
+    - { model: deepinfra/Qwen/Qwen3-TTS-VoiceDesign, tier: paid, credential: deepinfra_paid, price: { characters: 20 } }
+
+# A clip and a text to that text in the clip's voice: POST /v1/audio/speech/clone.
+# The DeepInfra key needs the voice scope too, because each clip is stored there and then deleted.
+clone:
+  voice-clone:
+    - { model: deepinfra/ResembleAI/chatterbox-multilingual, tier: paid, credential: deepinfra_paid, price: { characters: 1 } }

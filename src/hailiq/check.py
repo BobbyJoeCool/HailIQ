@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import io
 import json
+import math
 import sqlite3
 import struct
 import sys
@@ -25,7 +26,7 @@ from typing import Any
 import anyio
 import httpx
 
-from . import images, media, providers, speech, transcribe
+from . import images, media, providers, speech, transcribe, voices
 from .billing import key_slot, route_key
 from .catalog import Catalog, ModelEntry, load_catalog
 from .config import Settings, get_settings
@@ -238,6 +239,30 @@ def blue_square_png() -> bytes:
     return b"\x89PNG\r\n\x1a\n" + b"".join(chunk(*part) for part in parts)
 
 
+def humming_wav(seconds: int = 6, rate: int = 16000) -> bytes:
+    """Build a low hum, the clip that models which copy a voice are asked to speak like.
+
+    Silence would do for a transcription, but there is no voice in it to copy.
+
+    Args:
+        seconds: Duration in seconds. Cloning models want a few.
+        rate: Sample rate in hertz.
+
+    Returns:
+        A mono 16-bit WAV file.
+    """
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        # 125 Hz, about the pitch of a man's voice. It fits a whole number of times in a second,
+        # so one second can be repeated without a click.
+        second = (int(8000 * math.sin(2 * math.pi * 125 * i / rate)) for i in range(rate))
+        w.writeframes(struct.pack(f"<{rate}h", *second) * seconds)
+    return buf.getvalue()
+
+
 def _probe_item(entry: ModelEntry) -> providers.Item | None:
     """Make the smallest request that shows a model works.
 
@@ -245,8 +270,8 @@ def _probe_item(entry: ModelEntry) -> providers.Item | None:
         entry: Candidate model to test.
 
     Returns:
-        A second of silence, one word to read, a simple picture, or a change to one. None for a
-        chat model, which gets a prompt instead.
+        A second of silence, one word to read, a simple picture, a change to one, a voice to
+        design or a clip to speak like. None for a chat model, which gets a prompt instead.
     """
     if entry.kind == "transcription":
         return transcribe.Audio("probe.wav", silent_wav(), "verbose_json")
@@ -256,6 +281,10 @@ def _probe_item(entry: ModelEntry) -> providers.Item | None:
         return images.Image("A plain blue square")
     if entry.kind == "edit":
         return images.Image("Make it red", source=blue_square_png())
+    if entry.kind == "design":
+        return voices.Design("OK.", "A calm adult voice")
+    if entry.kind == "clone":
+        return voices.Clone("OK.", humming_wav())
     return None
 
 

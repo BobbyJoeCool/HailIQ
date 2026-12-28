@@ -14,6 +14,7 @@ import re
 import signal
 import sqlite3
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Annotated
@@ -25,7 +26,7 @@ from pydantic import ValidationError
 from starlette.datastructures import FormData, UploadFile
 from starlette.exceptions import HTTPException
 
-from . import __version__, admin, images, providers, router, transcribe
+from . import __version__, admin, images, providers, router, transcribe, voices
 from .apps import MODES, PRIVACY_LEVELS, App, AppRegistry
 from .auth import require_admin, require_app
 from .balances import balances_report
@@ -35,7 +36,14 @@ from .config import PROVIDERS, Settings, get_settings
 from .cooldown import Cooldowns
 from .db import Ledger, parse_since
 from .errors import BodyLimit, BodyLimitError, GatewayError, SafeHTTP, install_handlers
-from .schemas import ChatCompletionRequest, ImageRequest, SpeechRequest
+from .schemas import (
+    ChatCompletionRequest,
+    CloneRequest,
+    DesignRequest,
+    ImageRequest,
+    MediaRequest,
+    SpeechRequest,
+)
 from .usage import usage_report
 
 log = logging.getLogger("hailiq")
@@ -268,11 +276,11 @@ def create_app(
             return await balances_report(state.gateway, state.settings, state.balances, client)
 
     @app.get("/v1/models")
-    async def list_models(_: Annotated[App, Depends(require_app)]):
+    async def list_models(caller: Annotated[App, Depends(require_app)]):
         """List the aliases of every kind and their catalog metadata.
 
         Args:
-            _: Authenticated app authorized to view the model list.
+            caller: Authenticated app authorized to view the model list.
 
         Returns:
             An OpenAI-compatible model list with HailIQ routing details.
@@ -280,6 +288,8 @@ def create_app(
         gw: router.Gateway = app.state.gateway
         return {
             "object": "list",
+            # The list is the same for every app; this says whether the paid entries are for it.
+            "paid_allowed": caller.paid_allowed,
             "data": [
                 {
                     "id": alias,
@@ -334,24 +344,25 @@ def create_app(
         )
         return await router.run(app.state.gateway, job)
 
-    async def run_media(
-        body: SpeechRequest | ImageRequest, request: Request, caller: App, kind: str
-    ):
-        """Resolve request policy and dispatch a speech or image job through the gateway.
+    def media_job(
+        body: MediaRequest, item: providers.Item, request: Request, caller: App, kind: str
+    ) -> router.Job:
+        """Resolve request policy for a speech, voice or image job.
 
         Args:
             body: Validated request.
+            item: What the provider call needs from it.
             request: Incoming request with optional HailIQ headers.
             caller: Authenticated app whose defaults and permissions apply.
-            kind: Endpoint kind, `speech` or `image`.
+            kind: Endpoint kind, one of catalog.KINDS.
 
         Returns:
-            The audio or the image reply.
+            The job, ready to run.
 
         Raises:
-            GatewayError: Policy validation or provider routing fails.
+            GatewayError: Policy validation fails.
         """
-        job = router.Job(
+        return router.Job(
             app=caller,
             alias=body.model,
             mode=body.mode or _header(request, "x-hailiq-mode", MODES) or caller.default_mode,
@@ -360,10 +371,66 @@ def create_app(
             params={},
             stream=False,
             kind=kind,
-            item=body.item(),
+            item=item,
             only_provider=body.only_provider or _only(request),
         )
+
+    async def run_media(
+        body: SpeechRequest | ImageRequest | DesignRequest, request: Request, caller: App, kind: str
+    ):
+        """Dispatch a speech, image or voice design job through the gateway.
+
+        Args:
+            body: Validated request.
+            request: Incoming request with optional HailIQ headers.
+            caller: Authenticated app whose defaults and permissions apply.
+            kind: Endpoint kind, `speech`, `image` or `design`.
+
+        Returns:
+            The audio or the image reply.
+
+        Raises:
+            GatewayError: Policy validation or provider routing fails.
+        """
+        job = media_job(body, body.item(), request, caller, kind)
         return await router.run(app.state.gateway, job)
+
+    async def run_upload(request: Request, caller: App, kind: str, read: FormReader, wanted: str):
+        """Read a form with one file and dispatch its job through the gateway.
+
+        Args:
+            request: Multipart upload with optional HailIQ headers.
+            caller: Authenticated app whose defaults and permissions apply.
+            kind: Endpoint kind, `edit` or `clone`.
+            read: Validates the form.
+            wanted: What the form should hold, for the error when it isn't one.
+
+        Returns:
+            The audio or the image reply.
+
+        Raises:
+            GatewayError: Admission, validation or provider routing fails.
+        """
+        gw: router.Gateway = app.state.gateway
+        # Taken before the upload is read, so an app at its limit can't fill memory with files.
+        release = gw.slots.take(caller.name)
+        try:
+            # The whole upload stays under the general request limit (BodyLimit).
+            try:
+                form = await request.form(max_files=1, max_fields=MAX_FORM_FIELDS)
+            except BodyLimitError:
+                raise
+            except HTTPException:
+                raise _bad(f"Send multipart/form-data with {wanted}.") from None
+            try:
+                body, item = await read(form)
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await form.close()
+            job = media_job(body, item, request, caller, kind)
+            return await router.run(gw, job, release_slot=release)
+        finally:
+            release()
 
     @app.post("/v1/audio/speech")
     async def audio_speech(
@@ -383,6 +450,42 @@ def create_app(
             GatewayError: Policy validation or provider routing fails.
         """
         return await run_media(body, request, caller, "speech")
+
+    @app.post("/v1/audio/voices/design")
+    async def voice_design(
+        body: DesignRequest, request: Request, caller: Annotated[App, Depends(require_app)]
+    ):
+        """Make up a voice from a description, and return a clip of it reading a text.
+
+        Args:
+            body: Validated request.
+            request: Incoming request with optional HailIQ headers.
+            caller: Authenticated app whose defaults and permissions apply.
+
+        Returns:
+            The audio file.
+
+        Raises:
+            GatewayError: Policy validation or provider routing fails.
+        """
+        return await run_media(body, request, caller, "design")
+
+    @app.post("/v1/audio/speech/clone")
+    async def speech_clone(request: Request, caller: Annotated[App, Depends(require_app)]):
+        """Read a text out loud in the voice of an uploaded clip.
+
+        Args:
+            request: Multipart upload with optional HailIQ headers.
+            caller: Authenticated app whose defaults and permissions apply.
+
+        Returns:
+            The audio file.
+
+        Raises:
+            GatewayError: Admission, validation or provider routing fails.
+        """
+        wanted = "one reference clip, an input and a model"
+        return await run_upload(request, caller, "clone", _clone_form, wanted)
 
     @app.post("/v1/images/generations")
     async def image_generations(
@@ -417,39 +520,8 @@ def create_app(
         Raises:
             GatewayError: Admission, validation or provider routing fails.
         """
-        gw: router.Gateway = app.state.gateway
-        # Taken before the upload is read, so an app at its limit can't fill memory with pictures.
-        release = gw.slots.take(caller.name)
-        try:
-            # The whole upload stays under the general request limit (BodyLimit).
-            try:
-                form = await request.form(max_files=1, max_fields=len(EDIT_FIELDS))
-            except BodyLimitError:
-                raise
-            except HTTPException:
-                raise _bad(
-                    "Send multipart/form-data with one image, a prompt and a model."
-                ) from None
-            try:
-                body, source = await _edit_form(form)
-            finally:
-                with anyio.CancelScope(shield=True):
-                    await form.close()
-            job = router.Job(
-                app=caller,
-                alias=body.model,
-                mode=body.mode or _header(request, "x-hailiq-mode", MODES) or caller.default_mode,
-                privacy=_privacy(caller, request, body.privacy),
-                messages=[],
-                params={},
-                stream=False,
-                kind="edit",
-                item=replace(body.item(), size=body.size, source=source),
-                only_provider=body.only_provider or _only(request),
-            )
-            return await router.run(gw, job, release_slot=release)
-        finally:
-            release()
+        wanted = "one image, a prompt and a model"
+        return await run_upload(request, caller, "edit", _edit_form, wanted)
 
     @app.post(AUDIO_PATH)
     async def audio_transcriptions(request: Request, caller: Annotated[App, Depends(require_app)]):
@@ -544,48 +616,90 @@ def _bad(message: str, param: str | None = None, code: str = "invalid_request") 
     return GatewayError(400, message, "invalid_request_error", code, extra={"param": param})
 
 
-EDIT_FIELDS = ("image", *ImageRequest.model_fields)
+MAX_FORM_FIELDS = 20  # more than any form here has; the names are checked one by one
+# Turns a parsed form into the validated fields and what the provider call needs.
+FormReader = Callable[[FormData], Awaitable[tuple[MediaRequest, providers.Item]]]
 
 
-async def _edit_form(form: FormData) -> tuple[ImageRequest, bytes]:
+async def _file_form[Body: MediaRequest](
+    form: FormData, file_field: str, schema: type[Body], missing: str
+) -> tuple[Body, bytes]:
+    """Validate a form like the JSON request it stands for, plus the one file it carries.
+
+    Args:
+        form: Parsed multipart data.
+        file_field: Name of the file's field.
+        schema: Request model for the other fields.
+        missing: What to tell an app that sent no file.
+
+    Returns:
+        The validated fields and the file.
+
+    Raises:
+        GatewayError: A field is invalid, or the file is missing.
+    """
+    fields = {}
+    for name, value in form.multi_items():
+        if name == f"{file_field}[]":  # how OpenAI's SDK names a list, here of one file
+            name = file_field
+        if name not in (file_field, *schema.model_fields):
+            raise _bad(f"{name} is not supported by HailIQ", name)
+        if name in fields:
+            raise _bad(f"{name} must be given once", name)
+        fields[name] = value
+    upload = fields.pop(file_field, None)
+    if not isinstance(upload, UploadFile):
+        raise _bad(missing, file_field)
+    # A form holds only text, and these two are a number and a boolean in the JSON request.
+    for name, text, value in (("n", "1", 1), ("stream", "false", False)):
+        if fields.get(name) == text:
+            fields[name] = value
+    try:
+        body = schema.model_validate(fields)
+    except ValidationError as exc:
+        # The field's name and what is wrong with it, never what was sent.
+        first = exc.errors(include_input=False, include_url=False)[0]
+        name = str(first["loc"][0]) if first["loc"] else None
+        raise _bad(f"{name}: {first['msg']}", name) from None
+    return body, await upload.read()
+
+
+async def _edit_form(form: FormData) -> tuple[ImageRequest, images.Image]:
     """Validate an image edit like an image request, plus the picture to change.
 
     Args:
         form: Parsed multipart data.
 
     Returns:
-        The validated fields and the picture.
+        The validated fields and the edit to make.
 
     Raises:
         GatewayError: A field or the picture is invalid.
     """
-    fields = {}
-    for name, value in form.multi_items():
-        if name == "image[]":  # how OpenAI's SDK names a list, here of one picture
-            name = "image"
-        if name not in EDIT_FIELDS:
-            raise _bad(f"{name} is not supported by HailIQ", name)
-        if name in fields:
-            raise _bad(f"{name} must be given once", name)
-        fields[name] = value
-    upload = fields.pop("image", None)
-    if not isinstance(upload, UploadFile):
-        raise _bad("image is required: one PNG, JPEG or WebP file", "image")
-    # A form holds only text, and these two are a number and a boolean in the JSON request.
-    for name, text, value in (("n", "1", 1), ("stream", "false", False)):
-        if fields.get(name) == text:
-            fields[name] = value
-    try:
-        body = ImageRequest.model_validate(fields)
-    except ValidationError as exc:
-        # The field's name and what is wrong with it, never what was sent.
-        first = exc.errors(include_input=False, include_url=False)[0]
-        name = str(first["loc"][0]) if first["loc"] else None
-        raise _bad(f"{name}: {first['msg']}", name) from None
-    source = await upload.read()
+    missing = "image is required: one PNG, JPEG or WebP file"
+    body, source = await _file_form(form, "image", ImageRequest, missing)
     if images.file_format(source) is None:
         raise _bad("image must be a PNG, JPEG or WebP file", "image")
-    return body, source
+    return body, replace(body.item(), size=body.size, source=source)
+
+
+async def _clone_form(form: FormData) -> tuple[CloneRequest, voices.Clone]:
+    """Validate a request to speak like a clip.
+
+    Args:
+        form: Parsed multipart data.
+
+    Returns:
+        The validated fields and the speech to make.
+
+    Raises:
+        GatewayError: A field or the clip is invalid.
+    """
+    missing = "reference is required: one WAV or MP3 file of the voice"
+    body, reference = await _file_form(form, "reference", CloneRequest, missing)
+    if voices.audio_type(reference) is None:
+        raise _bad("reference must be a WAV or MP3 file", "reference")
+    return body, body.item(reference)
 
 
 async def _parse_audio_form(request: Request) -> FormData:

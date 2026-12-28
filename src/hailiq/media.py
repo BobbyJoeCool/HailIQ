@@ -1,4 +1,4 @@
-"""HTTP calls to providers that LiteLLM has no usable adapter for (speech, images, some audio).
+"""HTTP calls to providers LiteLLM has no usable adapter for (speech, voices, images, some audio).
 
 Every call has a deadline, never follows a redirect (it would hand the key to another host) and
 stops reading a reply that is too large. Failures are raised as errors providers.classify()
@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+import anyio
 import httpx
 import litellm
 
@@ -173,6 +174,8 @@ async def post(
     params: dict[str, str] | None = None,
     json_body: dict[str, Any] | None = None,
     content: bytes | None = None,
+    form: dict[str, str] | None = None,
+    files: dict[str, tuple[str, bytes, str]] | None = None,
 ) -> Reply:
     """Send one request to a provider and read its answer.
 
@@ -184,6 +187,8 @@ async def post(
         params: Query parameters.
         json_body: Body to send as JSON.
         content: Body to send as it is, instead of JSON.
+        form: Text fields to send along with files.
+        files: Files to upload as a form, instead of JSON: name, bytes and media type by field.
 
     Returns:
         The provider's answer.
@@ -196,6 +201,8 @@ async def post(
     """
     headers = headers or {"Authorization": f"Bearer {caller.key}"}
     body = {"json": json_body} if content is None else {"content": content}
+    if files is not None:
+        body = {"data": form, "files": files}
     try:
         async with (
             caller.http() as client,
@@ -223,3 +230,47 @@ async def post(
         raise litellm.APIConnectionError(
             message="the connection failed", llm_provider=entry.provider, model=entry.model
         ) from None
+
+
+async def delete(caller: Caller, url: str) -> bool:
+    """Delete something a provider stored for a request.
+
+    Args:
+        caller: Credentials, time limit and HTTP client.
+        url: Address of the stored item.
+
+    Returns:
+        Whether it is gone. Never raises for a failed call: the request it belongs to has its own
+        outcome, which this must not replace.
+    """
+    try:
+        # HTTP timeouts count from the last byte, so a slow trickle would never hit them.
+        with anyio.fail_after(caller.timeout_s):
+            async with caller.http() as client:
+                headers = {"Authorization": f"Bearer {caller.key}"}
+                reply = await client.delete(url, headers=headers, timeout=caller.timeout_s)
+        return reply.is_success or reply.status_code == 404
+    except (httpx.HTTPError, TimeoutError):
+        return False
+
+
+async def look_up(caller: Caller, url: str) -> dict[str, Any] | None:
+    """Read a JSON object about what a provider has stored.
+
+    Args:
+        caller: Credentials, time limit and HTTP client.
+        url: Address to read.
+
+    Returns:
+        The object, or None if it couldn't be read. Never raises for a failed call, for the same
+        reason as delete().
+    """
+    try:
+        with anyio.fail_after(caller.timeout_s):
+            async with caller.http() as client:
+                headers = {"Authorization": f"Bearer {caller.key}"}
+                reply = await client.get(url, headers=headers, timeout=caller.timeout_s)
+        data = reply.json() if reply.is_success else None
+    except (httpx.HTTPError, TimeoutError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
