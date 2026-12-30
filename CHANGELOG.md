@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `config/models.example.yaml` has a `gemini-transcribe` transcription alias. ScribeIQ's Gemini
+  engine asks for it by that name, and its Deepgram engine for `nova`.
+
 ## 1.4.0 (Dec 28, 2026)
 
 ### Before you upgrade

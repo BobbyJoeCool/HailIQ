@@ -105,6 +105,9 @@ transcription:
     - { model: groq/whisper-large-v3-turbo, tier: free, credential: groq_free, capabilities: [prompt] }
   scribe:
     - { model: elevenlabs/scribe_v3, tier: free, credential: elevenlabs_free, capabilities: [diarization, num_speakers] }
+  # Free, but Google may train on the audio. Labels speakers on files up to 15 minutes.
+  gemini-transcribe:
+    - { model: gemini/gemini-transcribe-1, tier: free, credential: gemini_free, capabilities: [diarization] }
   whisper-hosts:
     - { model: cloudflare/@cf/openai/whisper-large-v3-turbo, tier: free, credential: cloudflare_free, capabilities: [prompt] }
     - { model: deepinfra/openai/whisper-large-v3-turbo, tier: paid, credential: deepinfra_paid, capabilities: [prompt], price: { minute: 0.0002 } }
